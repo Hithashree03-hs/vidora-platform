@@ -1,0 +1,1 @@
+ALTER TABLE "Comment" ADD COLUMN "revisionVersion" INTEGER NOT NULL DEFAULT 0;

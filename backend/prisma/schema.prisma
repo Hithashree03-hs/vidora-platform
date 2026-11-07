@@ -1,0 +1,363 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum SubscriptionPlan {
+  FREE
+  BRONZE
+  SILVER
+  GOLD
+}
+
+enum SubscriptionStatus {
+  PENDING
+  ACTIVE
+  CANCELLED
+  EXPIRED
+  FAILED
+}
+
+enum BillingPeriod {
+  MONTHLY
+  QUARTERLY
+  YEARLY
+}
+
+enum CommentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum CommentReactionType {
+  LIKE
+  DISLIKE
+}
+
+enum CommentReportReason {
+  SPAM
+  HARASSMENT
+  OFFENSIVE
+  OTHER
+}
+
+enum CommentReportStatus {
+  OPEN
+  RESOLVED
+  DISMISSED
+}
+
+enum DownloadStatus {
+  AUTHORIZED
+  STREAMING
+  COMPLETED
+  FAILED
+}
+
+enum ThemePreference {
+  AUTO
+  LIGHT
+  DARK
+}
+
+model User {
+  id           String           @id @default(cuid())
+  name         String
+  username     String           @unique @db.VarChar(32)
+  email        String           @unique
+  passwordHash String
+  plan         SubscriptionPlan @default(FREE)
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+  avatarUrl    String?
+  location     String?
+  theme        ThemePreference   @default(AUTO)
+  preferredLanguage String        @default("en") @db.VarChar(35)
+
+  enrollments   Enrollment[]
+  progress      LessonProgress[]
+  comments      Comment[]
+  reactions     CommentReaction[]
+  reports       CommentReport[]
+  commentRevisions CommentRevision[]
+  moderationActions CommentModerationAction[]
+  mentions      CommentMention[]
+  loginRecords LoginRecord[]
+  loginChallenges LoginChallenge[]
+  trustedDevices TrustedDevice[]
+  subscriptions Subscription[]
+  downloads     Download[]
+}
+
+model Course {
+  id          String   @id @default(cuid())
+  title       String   @unique
+  description String   @db.Text
+  category    String
+  thumbnail   String?
+  published   Boolean  @default(false)
+  minimumPlan SubscriptionPlan @default(FREE)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  lessons     Lesson[]
+  enrollments Enrollment[]
+}
+
+model Lesson {
+  id          String   @id @default(cuid())
+  title       String
+  description String?  @db.Text
+  videoUrl    String?
+  youtubeVideoId String? @db.VarChar(11)
+  externalLearningUrl String?
+  captionUrl  String?
+  captionLanguage String?
+  durationSec Int      @default(0)
+  position    Int
+  courseId    String
+  createdAt   DateTime @default(now())
+
+  course    Course           @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  progress  LessonProgress[]
+  downloads Download[]
+  comments  Comment[]
+
+  @@unique([courseId, position])
+}
+
+model Enrollment {
+  id        String   @id @default(cuid())
+  userId    String
+  courseId  String
+  createdAt DateTime @default(now())
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, courseId])
+}
+
+model LessonProgress {
+  id             String   @id @default(cuid())
+  userId         String
+  lessonId       String
+  watchedSeconds Int      @default(0)
+  completed      Boolean  @default(false)
+  lastWatchedAt  DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, lessonId])
+}
+
+model Comment {
+  id        String        @id @default(cuid())
+  content   String        @db.Text
+  language  String        @default("und") @db.VarChar(35)
+  status    CommentStatus @default(PENDING)
+  userId    String
+  lessonId  String?
+  parentId  String?
+  editedAt  DateTime?
+  deletedAt DateTime?
+  revisionVersion Int           @default(0)
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lesson Lesson? @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  parent  Comment? @relation("CommentReplies", fields: [parentId], references: [id], onDelete: SetNull)
+  replies Comment[] @relation("CommentReplies")
+  reactions CommentReaction[]
+  reports CommentReport[]
+  revisions CommentRevision[]
+  moderationActions CommentModerationAction[]
+  mentions CommentMention[]
+
+  @@index([lessonId, status, createdAt])
+  @@index([userId, createdAt])
+}
+
+model CommentReaction {
+  id        String              @id @default(cuid())
+  commentId String
+  userId    String
+  type      CommentReactionType
+  createdAt DateTime            @default(now())
+  updatedAt DateTime            @updatedAt
+
+  comment Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([commentId, userId])
+  @@index([commentId, type])
+}
+
+model CommentReport {
+  id         String               @id @default(cuid())
+  commentId  String
+  reporterId String
+  reason     CommentReportReason
+  details    String?              @db.VarChar(500)
+  status     CommentReportStatus  @default(OPEN)
+  createdAt  DateTime             @default(now())
+  reviewedAt DateTime?
+  reviewedBy String?
+
+  comment  Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  reporter User    @relation(fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@unique([commentId, reporterId])
+  @@index([status, createdAt])
+}
+
+model CommentRevision {
+  id        String   @id @default(cuid())
+  commentId String
+  editorId  String
+  content   String   @db.Text
+  language  String   @default("und") @db.VarChar(35)
+  createdAt DateTime @default(now())
+
+  comment Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  editor  User    @relation(fields: [editorId], references: [id], onDelete: Cascade)
+
+  @@index([commentId, createdAt])
+}
+
+model CommentModerationAction {
+  id        String        @id @default(cuid())
+  commentId String
+  actorId   String
+  action    CommentStatus
+  reason    String?       @db.VarChar(500)
+  createdAt DateTime      @default(now())
+
+  comment Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  actor   User    @relation(fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([commentId, createdAt])
+}
+
+model CommentMention {
+  id        String   @id @default(cuid())
+  commentId String
+  userId    String
+  createdAt DateTime @default(now())
+
+  comment Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([commentId, userId])
+}
+
+model Subscription {
+  id                String             @id @default(cuid())
+  userId            String
+  plan              SubscriptionPlan
+  billingPeriod     BillingPeriod       @default(MONTHLY)
+  status            SubscriptionStatus @default(PENDING)
+  amountPaise       Int                @default(0)
+  currency          String             @default("INR")
+  razorpayOrderId   String?            @unique
+  razorpayPaymentId String?            @unique
+  razorpaySignature String?
+  invoiceNumber     String?             @unique
+  renewalEnabled    Boolean             @default(false)
+  nextRenewalAt     DateTime?
+  startedAt         DateTime?
+  expiresAt         DateTime?
+  cancelledAt       DateTime?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([expiresAt])
+}
+
+model Download {
+  id              String         @id @default(cuid())
+  userId          String
+  lessonId        String
+  plan            SubscriptionPlan @default(FREE)
+  status          DownloadStatus @default(AUTHORIZED)
+  ipAddress       String?
+  browser         String?
+  operatingSystem String?
+  deviceInfo      String?
+  fileSizeBytes   BigInt?
+  createdAt       DateTime       @default(now())
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([lessonId])
+}
+
+model LoginRecord {
+  id              String   @id @default(cuid())
+  userId          String
+  ipAddress       String?
+  browser         String?
+  operatingSystem String?
+  deviceType      String?
+  city            String?
+  state           String?
+  country         String?
+  successful      Boolean  @default(false)
+  verified        Boolean  @default(false)
+  event           String
+  createdAt       DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+model LoginChallenge {
+  id              String   @id @default(cuid())
+  userId          String
+  codeHash        String
+  deviceHash      String
+  ipAddress       String?
+  browser         String?
+  operatingSystem String?
+  deviceType      String?
+  expiresAt       DateTime
+  attempts        Int      @default(0)
+  verifiedAt      DateTime?
+  createdAt       DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
+model TrustedDevice {
+  id              String   @id @default(cuid())
+  userId          String
+  deviceHash      String
+  ipAddress       String?
+  browser         String?
+  operatingSystem String?
+  deviceType      String?
+  trustedUntil    DateTime
+  lastSeenAt      DateTime @default(now())
+  createdAt       DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, deviceHash])
+  @@index([userId, trustedUntil])
+}

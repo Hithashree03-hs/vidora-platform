@@ -1,0 +1,2 @@
+ALTER TYPE "DownloadStatus" ADD VALUE 'STREAMING';
+ALTER TYPE "DownloadStatus" ADD VALUE 'COMPLETED';
