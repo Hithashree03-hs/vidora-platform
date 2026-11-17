@@ -6,6 +6,7 @@ const { prismaMock } = vi.hoisted(() => ({
     enrollment: { findUnique: vi.fn() },
     user: { findUnique: vi.fn() },
     comment: { findFirst: vi.fn() },
+    commentTranslation: { findUnique: vi.fn(), upsert: vi.fn() },
   },
 }));
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
@@ -24,6 +25,8 @@ describe("comment translation integration", () => {
     prismaMock.enrollment.findUnique.mockResolvedValue({ id: "enrollment-1" });
     prismaMock.comment.findFirst.mockResolvedValue({ content: "Namaste", language: "hi" });
     prismaMock.user.findUnique.mockResolvedValue({ preferredLanguage: "fr" });
+    prismaMock.commentTranslation.findUnique.mockResolvedValue(null);
+    prismaMock.commentTranslation.upsert.mockResolvedValue({});
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ translatedText: "Bonjour" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
   });

@@ -1,14 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { prismaMock } = vi.hoisted(() => ({
+const { prismaMock, watchUsageMock } = vi.hoisted(() => ({
   prismaMock: {
     lesson: { findUnique: vi.fn() },
     enrollment: { findUnique: vi.fn() },
-    lessonProgress: { upsert: vi.fn() },
+    lessonProgress: { findUnique: vi.fn().mockResolvedValue(null), upsert: vi.fn() },
+    subscription: { findMany: vi.fn().mockResolvedValue([]) },
   },
+  watchUsageMock: { record: vi.fn().mockResolvedValue({ plan: "FREE", watchedSeconds: 0, limitSeconds: 7200, remainingSeconds: 7200, nextResetTime: new Date("2026-10-22T18:30:00.000Z").toISOString() }) },
 }));
 
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
+vi.mock("../src/services/watch-usage.service.js", () => ({
+  recordWatchActivity: watchUsageMock.record,
+  getWatchUsageForUser: vi.fn(),
+}));
 
 import { CourseAccessError, saveLessonProgress } from "../src/services/course.service.js";
 

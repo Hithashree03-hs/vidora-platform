@@ -28,6 +28,10 @@ import {
 
 } from "./razorpay.service.js";
 
+import { hasCurrentPaidSubscriptionAccess } from "./subscription-access.js";
+import { getMonthlyDownloadLimit } from "./download.service.js";
+import { getPlanEntitlements } from "./plan-entitlements.js";
+
 
 
 
@@ -142,11 +146,22 @@ export function addBillingMonths(start: Date, months: number): Date {
 
 export async function getSubscriptionPlans() {
 
-  return Object.entries(SUBSCRIPTION_PLANS).map(([id, plan]) => ({
+  return Object.entries(SUBSCRIPTION_PLANS).map(([id, plan]) => {
+
+    const monthlyDownloadLimit = getMonthlyDownloadLimit(id as keyof typeof SUBSCRIPTION_PLANS);
+    const entitlements = getPlanEntitlements(id);
+
+    return {
 
     id,
 
     ...plan,
+
+    downloadsPerMonth: Number.isFinite(monthlyDownloadLimit) ? monthlyDownloadLimit : null,
+    dailyWatchMinutes: entitlements.dailyWatchMinutes,
+    maxStreamingQuality: entitlements.maxStreamingQuality,
+    priorityContent: entitlements.priorityContent,
+    adFree: entitlements.adFree,
 
     priceRupees: plan.amountPaise / 100,
 
@@ -166,7 +181,9 @@ export async function getSubscriptionPlans() {
 
         })),
 
-  }));
+  };
+
+  });
 
 }
 
@@ -194,7 +211,7 @@ export async function getCurrentSubscription(userId: string) {
 
     },
 
-    orderBy: { expiresAt: "desc" },
+    orderBy: [{ startedAt: "desc" }, { createdAt: "desc" }],
 
   });
 
@@ -202,7 +219,7 @@ export async function getCurrentSubscription(userId: string) {
 
   const current = subscriptions.find(
 
-    (subscription) => subscription.plan !== SubscriptionPlan.FREE,
+    (subscription) => hasCurrentPaidSubscriptionAccess(subscription, now),
 
   );
 
@@ -231,6 +248,8 @@ export async function getCurrentSubscription(userId: string) {
     plan: current.plan,
 
     status: current.status,
+
+    paymentStatus: current.razorpayPaymentId ? "VERIFIED" : "DEMO",
 
     expiresAt: current.expiresAt,
 
@@ -366,8 +385,6 @@ export async function createSubscriptionOrder(
 
   }
 
-
-
   const offer = getSubscriptionOffer(planName as Exclude<keyof typeof SUBSCRIPTION_PLANS, "FREE">, billingPeriod as keyof typeof BILLING_OPTIONS);
 
   const reservation = await prisma.$transaction(async (tx) => {
@@ -380,15 +397,31 @@ export async function createSubscriptionOrder(
 
       orderBy: { createdAt: "desc" },
 
-      take: 2,
+      take: 5,
 
     });
 
-    if (pending.length > 1) throw new Error("SUBSCRIPTION_ORDERS_REQUIRE_REVIEW");
+    const staleIds: string[] = [];
+    const validPending: typeof pending = [];
+    for (const p of pending) {
+      if (!p.razorpayOrderId) {
+        staleIds.push(p.id);
+      } else {
+        validPending.push(p);
+      }
+    }
+    if (staleIds.length > 0) {
+      await tx.subscription.updateMany({
+        where: { id: { in: staleIds } },
+        data: { status: SubscriptionStatus.FAILED },
+      });
+    }
 
-    if (pending.length === 1) {
+    if (validPending.length > 1) throw new Error("SUBSCRIPTION_ORDERS_REQUIRE_REVIEW");
 
-      const existing = pending[0];
+    if (validPending.length === 1) {
+
+      const existing = validPending[0];
 
       if (existing.plan !== planName || existing.billingPeriod !== billingPeriod || !existing.razorpayOrderId) {
 

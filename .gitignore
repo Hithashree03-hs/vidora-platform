@@ -6,7 +6,21 @@ coverage/
 .env.*
 !.env.example
 !.env.test.example
+# Local signing keys and certificate bundles
+*.pem
+*.key
+*.p12
+*.pfx
 *.log
 .DS_Store
 Thumbs.db
 *.tsbuildinfo
+
+# Local QA data and generated media artifacts
+scratch/
+uploads/
+backend/uploads/
+generated-videos/
+video-generator/__pycache__/
+*.py[cod]
+vidora-webrtc-review.zip

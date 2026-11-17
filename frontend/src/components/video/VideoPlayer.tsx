@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { PointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent, TouchEvent } from "react";
 import { formatMediaDuration } from "./mediaDuration";
 import {
   getPlaybackResolutionLabel,
@@ -7,70 +7,555 @@ import {
   getSeekPreviewTime,
   playbackSpeeds,
   shouldSeekToSavedPosition,
+  getPlaybackStateLabel,
+  getStoredAudioPreferences,
+  storeAudioPreferences,
+  type AudioPreferences,
+  type NetworkPlaybackStatus,
+  getRetryDelayMs,
+  isRecoverablePlaybackError,
+  getRecoveryStreamUrl,
+  getPlaybackStatusDisplay,
+  MAX_RETRY_ATTEMPTS,
+  type VideoQualityOption,
+  filterAvailableQualities,
+  resolveEffectiveQuality,
+  getDisplayQualityLabel,
+  shouldDowngradeQualityOnStall,
+  quantizePreviewTime,
+  getSeekOffset,
+  seekVideoElement,
+  SEEK_BACKWARD_SECONDS,
+  SEEK_FORWARD_SECONDS,
 } from "./playbackControls";
+import {
+  exitCrossBrowserFullscreen,
+  exitCrossBrowserPictureInPicture,
+  isCurrentlyFullscreen,
+  isCurrentlyPictureInPicture,
+  requestCrossBrowserFullscreen,
+  requestCrossBrowserPictureInPicture,
+  resolveTouchTapAction,
+} from "./crossBrowserMedia";
+import { handlePlayerSeekKeydown, registerPlayerKeyboardListener } from "./playerKeyboard";
+import { normalizeSubtitleTracks, syncSubtitleTextTrackModes, type SubtitleTrackOption } from "./subtitleTracks";
+import {
+  hasMediaSourceChanged,
+  getRecoveryPosition,
+  getNextRecoveryAttempt,
+  isPlaybackWaitingForData,
+  shouldTreatMediaEventAsBuffering,
+} from "./mediaReadiness";
 
 const formatTime = (seconds: number) => formatMediaDuration(seconds) ?? "--:--";
 const speeds = playbackSpeeds;
 
+export interface VideoPlayerProps {
+  src: string;
+  title: string;
+  captionUrl?: string | null;
+  captionLanguage?: string | null;
+  subtitles?: SubtitleTrackOption[];
+  startAt?: number;
+  completed?: boolean;
+  playbackBlockedMessage?: string;
+  qualities?: VideoQualityOption[];
+  defaultQuality?: string;
+  previewThumbnailUrlTemplate?: string | null;
+  hasStaticThumbnails?: boolean;
+  onQualityChange?: (qualityId: string) => void;
+  onProgress: (seconds: number, mediaDurationSeconds: number) => void;
+  onDurationChange: (seconds: number) => void;
+  onEnded: (durationSeconds: number, mediaDurationSeconds: number) => void;
+  onPrevious?: () => void;
+  hasPrevious?: boolean;
+  onNext?: () => void;
+  hasNext?: boolean;
+}
+
 export default function VideoPlayer({
-  src, title, captionUrl, captionLanguage = "en", startAt = 0, onProgress, onDurationChange, onEnded, onNext,
-}: { src: string; title: string; captionUrl?: string | null; captionLanguage?: string | null; startAt?: number; onProgress: (seconds: number) => void; onDurationChange: (seconds: number) => void; onEnded: (durationSeconds: number) => void; onNext?: () => void }) {
+  src,
+  title,
+  captionUrl,
+  captionLanguage,
+  subtitles,
+  startAt = 0,
+  completed = false,
+  playbackBlockedMessage,
+  qualities,
+  defaultQuality,
+  previewThumbnailUrlTemplate,
+  hasStaticThumbnails = false,
+  onQualityChange,
+  onProgress,
+  onDurationChange,
+  onEnded,
+  onPrevious,
+  hasPrevious,
+  onNext,
+  hasNext,
+}: VideoPlayerProps) {
   const video = useRef<HTMLVideoElement>(null);
-  const previewVideo = useRef<HTMLVideoElement>(null);
   const shell = useRef<HTMLDivElement>(null);
+  const previousSourceRef = useRef(src);
+  const availableSubtitleTracks = useMemo(
+    () => normalizeSubtitleTracks(subtitles, { url: captionUrl, language: captionLanguage }),
+    [captionLanguage, captionUrl, subtitles],
+  );
+  const lastSelectedSubtitleLanguageRef = useRef<string | null>(null);
+
+  const initialAudioRef = useRef<AudioPreferences | null>(null);
+  if (!initialAudioRef.current) {
+    initialAudioRef.current = getStoredAudioPreferences();
+  }
+
+  const availableQualities = useMemo(() => {
+    const filtered = filterAvailableQualities(qualities);
+    if (filtered.length > 0) return filtered;
+    return [{ id: "1080p", label: "1080p", resolution: "1920x1080", src }];
+  }, [qualities, src]);
+
+  const [selectedQuality, setSelectedQuality] = useState<string>(() => {
+    if (defaultQuality && availableQualities.some((q) => q.id === defaultQuality)) {
+      return defaultQuality;
+    }
+    const hasAuto = availableQualities.some((q) => q.id === "auto");
+    return hasAuto ? "auto" : availableQualities[0]?.id || "1080p";
+  });
+
+  const effectiveQualityOption = useMemo(() => {
+    return resolveEffectiveQuality(selectedQuality, availableQualities, false);
+  }, [selectedQuality, availableQualities]);
+
+  const [activeSrc, setActiveSrc] = useState(() => {
+    return effectiveQualityOption ? effectiveQualityOption.src : src;
+  });
+  const activeSrcRef = useRef(activeSrc);
+  activeSrcRef.current = activeSrc;
+
+  const [qualityFallbackNotice, setQualityFallbackNotice] = useState<string | null>(null);
+
+  const [hoverPreview, setHoverPreview] = useState<{
+    time: number;
+    leftPercent: number;
+    thumbnailUrl: string | null;
+  } | null>(null);
+
+  const thumbnailCacheRef = useRef<Map<number, string>>(new Map());
+  const thumbnailAbortRef = useRef<AbortController | null>(null);
+  const thumbnailTimerRef = useRef<number | null>(null);
+
+  const isQualitySwitchingRef = useRef<boolean>(false);
+  const qualitySwitchRestoreTimeRef = useRef<number>(0);
+  const qualitySwitchWasPlayingRef = useRef<boolean>(false);
+  const previousWorkingQualityRef = useRef<string>(selectedQuality);
+  const stallCountRef = useRef<number>(0);
+
   const [playing, setPlaying] = useState(false);
-  const [muted, setMuted] = useState(false);
-  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(initialAudioRef.current.muted);
+  const [volume, setVolume] = useState(initialAudioRef.current.volume);
   const [speed, setSpeed] = useState<number>(1);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isLive, setIsLive] = useState(false);
   const [buffered, setBuffered] = useState(0);
   const [resolution, setResolution] = useState("unavailable");
-  const [previewSupported, setPreviewSupported] = useState(false);
-  const [previewReady, setPreviewReady] = useState(false);
-  const [preview, setPreview] = useState<{ time: number; leftPercent: number } | null>(null);
   const [theater, setTheater] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [countdown, setCountdown] = useState<number | null>(null);
-  const [hasCaptions, setHasCaptions] = useState(false);
-  const [captionsOn, setCaptionsOn] = useState(false);
+  const [selectedSubtitleLanguage, setSelectedSubtitleLanguage] = useState<string | null>(null);
+  const [subtitleMenuOpen, setSubtitleMenuOpen] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
   const [playbackError, setPlaybackError] = useState("");
+
+  useEffect(() => {
+    if (!playbackBlockedMessage) return;
+    video.current?.pause();
+    setPlaying(false);
+    setIsBuffering(false);
+    setPlaybackError("");
+    setCountdown(null);
+  }, [playbackBlockedMessage]);
+
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== "undefined" ? navigator.onLine : true));
+  const [networkStatus, setNetworkStatus] = useState<NetworkPlaybackStatus>("connecting");
+  const [retryAttempt, setRetryAttempt] = useState<number>(0);
+  const [isRetrying, setIsRetrying] = useState<boolean>(false);
+
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPiP, setIsPiP] = useState(false);
+  const [seekFeedback, setSeekFeedback] = useState<{ direction: "forward" | "backward"; text: string; key: number } | null>(null);
+
   const hideTimer = useRef<number | null>(null);
   const seekSaveTimer = useRef<number | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const stallTimerRef = useRef<number | null>(null);
+  const isDataStarvedRef = useRef<boolean>(false);
+  const seekFeedbackTimerRef = useRef<number | null>(null);
+  const keyboardHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  const singleTapTimerRef = useRef<number | null>(null);
+  const lastTouchCoord = useRef<{ x: number; y: number; time: number } | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const isInteractingWithControlsRef = useRef<boolean>(false);
+
+  const retryCountRef = useRef<number>(0);
+  const isRetryingRef = useRef<boolean>(false);
+  const wasPlayingRef = useRef<boolean>(false);
+  const savedPositionRef = useRef<number>(startAt || 0);
+  const isRecoveringRef = useRef<boolean>(false);
   const lastReportedTime = useRef<number | null>(null);
   const lastPeriodicTime = useRef(0);
   const hasStarted = useRef(false);
   const ended = useRef(false);
+
+  const isPreviousDisabled = !onPrevious || (hasPrevious !== undefined && !hasPrevious);
+  const isNextDisabled = !onNext || (hasNext !== undefined && !hasNext);
+
   const onProgressRef = useRef(onProgress);
   const onDurationChangeRef = useRef(onDurationChange);
+  const onPreviousRef = useRef(onPrevious);
   const onNextRef = useRef(onNext);
   const onEndedRef = useRef(onEnded);
+  const isPreviousDisabledRef = useRef(isPreviousDisabled);
+  const isNextDisabledRef = useRef(isNextDisabled);
+
   onProgressRef.current = onProgress;
   onDurationChangeRef.current = onDurationChange;
+  onPreviousRef.current = onPrevious;
   onNextRef.current = onNext;
   onEndedRef.current = onEnded;
+  isPreviousDisabledRef.current = isPreviousDisabled;
+  isNextDisabledRef.current = isNextDisabled;
 
   const submitProgress = useCallback((position: number, force = false) => {
     if (!Number.isFinite(position) || position < 0) return;
     const last = lastReportedTime.current;
     if (last !== null && Math.abs(position - last) < 1 && !force) return;
     lastReportedTime.current = position;
-    onProgressRef.current(position);
+    const mediaDuration = video.current?.duration ?? 0;
+    onProgressRef.current(position, Number.isFinite(mediaDuration) ? mediaDuration : 0);
   }, []);
 
   const show = useCallback(() => {
     setShowControls(true);
     if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
     hideTimer.current = window.setTimeout(() => {
-      if (!video.current?.paused && !shell.current?.querySelector(".vidora-player-controls :focus")) setShowControls(false);
+      const isFocused = Boolean(shell.current?.querySelector(".vidora-player-controls :focus"));
+      const isInteracting = isInteractingWithControlsRef.current;
+      if (!video.current?.paused && !isFocused && !isInteracting) {
+        setShowControls(false);
+      }
     }, 3000);
+  }, []);
+
+  const clearStallTimer = useCallback(() => {
+    if (stallTimerRef.current !== null) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+    isDataStarvedRef.current = false;
+  }, []);
+
+  const executeRecovery = useCallback(async (isManual = false) => {
+    if (isRetryingRef.current) return;
+    const attempt = getNextRecoveryAttempt(retryCountRef.current, isManual);
+    if (!isManual && attempt > MAX_RETRY_ATTEMPTS) {
+      setNetworkStatus("playback-failed");
+      setPlaybackError("Playback failed after multiple retry attempts. Please check your connection and click Retry Playback.");
+      setIsBuffering(false);
+      setPlaying(false);
+      return;
+    }
+    clearStallTimer();
+    isRetryingRef.current = true;
+    setIsRetrying(true);
+    setNetworkStatus("retrying");
+
+    const element = video.current;
+    if (element) {
+      savedPositionRef.current = getRecoveryPosition(element.currentTime, savedPositionRef.current);
+      if (isManual) {
+        wasPlayingRef.current = true;
+      }
+    }
+    isRecoveringRef.current = true;
+
+    retryCountRef.current = attempt;
+    setRetryAttempt(attempt);
+
+    const recoveryUrl = getRecoveryStreamUrl(activeSrcRef.current, attempt);
+
+    if (element) {
+      try {
+        element.pause();
+      } catch (err) {
+        console.error("Video stream recovery load error:", err);
+      }
+    }
+    // Updating React's src prop is the single source reload. Setting element.src
+    // and calling load() here as well can restart the same media request twice.
+    setActiveSrc(recoveryUrl);
+  }, []);
+
+  const triggerInterruptionRecovery = useCallback((errorMessage?: string, permanent = false) => {
+    if (isRetryingRef.current || retryTimerRef.current !== null) return;
+    clearStallTimer();
+
+    if (video.current) {
+      if (!video.current.paused) {
+        wasPlayingRef.current = true;
+      }
+      savedPositionRef.current = getRecoveryPosition(video.current.currentTime, savedPositionRef.current);
+    }
+
+    const currentOnline = typeof navigator !== "undefined" ? navigator.onLine : true;
+    if (!currentOnline) {
+      setNetworkStatus("connection-lost");
+      setPlaybackError("Connection lost. Waiting for internet connection to restore…");
+      return;
+    }
+
+    const recoverable = !permanent && isRecoverablePlaybackError(errorMessage, currentOnline);
+    if (!recoverable) {
+      setNetworkStatus("playback-failed");
+      setPlaybackError(errorMessage || "Playback failed. Stream is unavailable or access was denied.");
+      setIsBuffering(false);
+      setPlaying(false);
+      setIsRetrying(false);
+      isRetryingRef.current = false;
+      return;
+    }
+
+    const currentAttempt = retryCountRef.current;
+    if (currentAttempt >= MAX_RETRY_ATTEMPTS) {
+      setNetworkStatus("playback-failed");
+      setPlaybackError(errorMessage || "Playback failed after multiple retry attempts. Please check your network and click Retry Playback.");
+      setIsBuffering(false);
+      setPlaying(false);
+      setIsRetrying(false);
+      isRetryingRef.current = false;
+      return;
+    }
+
+    const nextAttempt = getNextRecoveryAttempt(currentAttempt);
+    const delayMs = getRetryDelayMs(nextAttempt) ?? 1000;
+
+    setNetworkStatus("retrying");
+    setRetryAttempt(nextAttempt);
+    setPlaybackError(`Playback interrupted. Retrying automatically in ${delayMs / 1000}s (attempt ${nextAttempt} of ${MAX_RETRY_ATTEMPTS})…`);
+    setIsBuffering(true);
+
+    retryTimerRef.current = window.setTimeout(() => {
+      retryTimerRef.current = null;
+      void executeRecovery(false);
+    }, delayMs);
+  }, [clearStallTimer, executeRecovery]);
+
+  const handleMediaStarvation = useCallback((
+    eventType: "waiting" | "stalled",
+    errorMessage: string,
+  ) => {
+    const element = video.current;
+    if (!element || !shouldTreatMediaEventAsBuffering(eventType, element.paused, element.readyState)) return;
+
+    setIsBuffering(true);
+    setNetworkStatus("buffering");
+    if (eventType === "waiting") setShowControls(true);
+
+    if (!isDataStarvedRef.current) {
+      isDataStarvedRef.current = true;
+      if (selectedQuality === "auto" && !isQualitySwitchingRef.current) {
+        stallCountRef.current += 1;
+        const targetDowngrade = shouldDowngradeQualityOnStall(
+          stallCountRef.current,
+          effectiveQualityOption?.id || "1080p",
+          availableQualities,
+        );
+        if (targetDowngrade) {
+          const downgradeOption = availableQualities.find((q) => q.id === targetDowngrade);
+          if (downgradeOption) {
+            isQualitySwitchingRef.current = true;
+            qualitySwitchRestoreTimeRef.current = element.currentTime || time;
+            qualitySwitchWasPlayingRef.current = !element.paused;
+            clearStallTimer();
+            setActiveSrc(downgradeOption.src);
+            return;
+          }
+        }
+      }
+    }
+
+    if (stallTimerRef.current === null) {
+      stallTimerRef.current = window.setTimeout(() => {
+        stallTimerRef.current = null;
+        const current = video.current;
+        if (!current || !isPlaybackWaitingForData(current.paused, current.readyState)) {
+          isDataStarvedRef.current = false;
+          if (current) {
+            setIsBuffering(false);
+            if (!current.paused) {
+              setPlaying(true);
+              setNetworkStatus("playing");
+            }
+          }
+          return;
+        }
+        if (isRetryingRef.current && isRecoveringRef.current) {
+          isRetryingRef.current = false;
+          isRecoveringRef.current = false;
+          setIsRetrying(false);
+        }
+        triggerInterruptionRecovery(errorMessage);
+      }, 6000);
+    }
+  }, [availableQualities, clearStallTimer, effectiveQualityOption?.id, selectedQuality, time, triggerInterruptionRecovery]);
+
+  const handleManualRetry = useCallback(() => {
+    if (playbackBlockedMessage) return;
+    if (isRetryingRef.current) return;
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    retryCountRef.current = 0;
+    setRetryAttempt(0);
+    setPlaybackError("");
+    void executeRecovery(true);
+  }, [executeRecovery, playbackBlockedMessage]);
+
+  const showSeekFeedback = useCallback((direction: "forward" | "backward") => {
+    if (seekFeedbackTimerRef.current !== null) {
+      window.clearTimeout(seekFeedbackTimerRef.current);
+    }
+    setSeekFeedback({
+      direction,
+      text: direction === "forward"
+        ? "+" + SEEK_FORWARD_SECONDS + "s ⏭"
+        : "⏮ −" + SEEK_BACKWARD_SECONDS + "s",
+      key: Date.now(),
+    });
+    seekFeedbackTimerRef.current = window.setTimeout(() => {
+      setSeekFeedback(null);
+      seekFeedbackTimerRef.current = null;
+    }, 650);
+  }, []);
+
+  const seek = useCallback((by: number) => {
+    const element = video.current;
+    if (!element) return;
+    seekVideoElement(element, by, duration);
+  }, [duration]);
+
+  const togglePlay = useCallback(async () => {
+    if (playbackBlockedMessage) return;
+    const element = video.current;
+    if (!element) return;
+    if (element.paused) {
+      try {
+        await element.play();
+        setPlaybackError("");
+      } catch {
+        triggerInterruptionRecovery("Playback could not start. Check your connection or click Retry Playback.");
+        setShowControls(true);
+      }
+    } else {
+      element.pause();
+    }
+  }, [playbackBlockedMessage, triggerInterruptionRecovery]);
+
+  const fullscreen = useCallback(async () => {
+    const element = video.current;
+    const container = shell.current;
+    if (!container) return;
+
+    try {
+      if (isCurrentlyFullscreen(element)) {
+        await exitCrossBrowserFullscreen(element);
+        setIsFullscreen(false);
+      } else {
+        await requestCrossBrowserFullscreen(element, container);
+        setIsFullscreen(true);
+      }
+      setPlaybackError("");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Fullscreen is not available in this browser or was blocked.";
+      setPlaybackError(msg);
+    }
+  }, []);
+
+  const pictureInPicture = useCallback(async () => {
+    const element = video.current;
+    if (!element) return;
+
+    try {
+      if (isCurrentlyPictureInPicture(element)) {
+        await exitCrossBrowserPictureInPicture(element);
+        setIsPiP(false);
+      } else {
+        await requestCrossBrowserPictureInPicture(element);
+        setIsPiP(true);
+      }
+      setPlaybackError("");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Picture-in-picture is not supported in this browser.";
+      setPlaybackError(msg);
+    }
+  }, []);
+
+  // Synchronize fullscreen & PiP state with native browser events
+  useEffect(() => {
+    const element = video.current;
+
+    const updateFullscreenState = () => {
+      setIsFullscreen(isCurrentlyFullscreen(video.current));
+    };
+
+    const handleEnterPiP = () => setIsPiP(true);
+    const handleLeavePiP = () => setIsPiP(false);
+    const handlePresentationMode = () => {
+      if (element) {
+        setIsPiP((element as any).webkitPresentationMode === "picture-in-picture");
+        setIsFullscreen(Boolean((element as any).webkitDisplayingFullscreen));
+      }
+    };
+
+    document.addEventListener("fullscreenchange", updateFullscreenState);
+    document.addEventListener("webkitfullscreenchange", updateFullscreenState);
+    document.addEventListener("mozfullscreenchange", updateFullscreenState);
+    document.addEventListener("MSFullscreenChange", updateFullscreenState);
+
+    if (element) {
+      element.addEventListener("enterpictureinpicture", handleEnterPiP);
+      element.addEventListener("leavepictureinpicture", handleLeavePiP);
+      element.addEventListener("webkitbeginfullscreen", updateFullscreenState);
+      element.addEventListener("webkitendfullscreen", updateFullscreenState);
+      element.addEventListener("webkitpresentationmodechanged", handlePresentationMode);
+    }
+
+    return () => {
+      document.removeEventListener("fullscreenchange", updateFullscreenState);
+      document.removeEventListener("webkitfullscreenchange", updateFullscreenState);
+      document.removeEventListener("mozfullscreenchange", updateFullscreenState);
+      document.removeEventListener("MSFullscreenChange", updateFullscreenState);
+
+      if (element) {
+        element.removeEventListener("enterpictureinpicture", handleEnterPiP);
+        element.removeEventListener("leavepictureinpicture", handleLeavePiP);
+        element.removeEventListener("webkitbeginfullscreen", updateFullscreenState);
+        element.removeEventListener("webkitendfullscreen", updateFullscreenState);
+        element.removeEventListener("webkitpresentationmodechanged", handlePresentationMode);
+      }
+    };
   }, []);
 
   useEffect(() => () => {
     if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
     if (seekSaveTimer.current !== null) window.clearTimeout(seekSaveTimer.current);
+    if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+    if (stallTimerRef.current !== null) window.clearTimeout(stallTimerRef.current);
+    if (seekFeedbackTimerRef.current !== null) window.clearTimeout(seekFeedbackTimerRef.current);
+    if (singleTapTimerRef.current !== null) window.clearTimeout(singleTapTimerRef.current);
+
     const element = video.current;
     if (element && hasStarted.current && !ended.current && lastReportedTime.current !== null &&
       Math.abs(element.currentTime - lastReportedTime.current) >= 1) {
@@ -78,59 +563,211 @@ export default function VideoPlayer({
     }
   }, [submitProgress]);
 
+  // startAt is a resume point, not a source identity. Parent progress updates
+  // change it while watching; only a source change should reset and reload media.
   useEffect(() => {
-    setPreview(null);
-    setPreviewReady(false);
-    setPreviewSupported(false);
+    if (!hasMediaSourceChanged(previousSourceRef.current, src)) return;
+    previousSourceRef.current = src;
+
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (stallTimerRef.current !== null) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+    if (seekFeedbackTimerRef.current !== null) {
+      window.clearTimeout(seekFeedbackTimerRef.current);
+      seekFeedbackTimerRef.current = null;
+    }
+    if (singleTapTimerRef.current !== null) {
+      window.clearTimeout(singleTapTimerRef.current);
+      singleTapTimerRef.current = null;
+    }
+
+    retryCountRef.current = 0;
+    setRetryAttempt(0);
+    setIsRetrying(false);
+    isRetryingRef.current = false;
+    isRecoveringRef.current = false;
+    wasPlayingRef.current = false;
+    isDataStarvedRef.current = false;
+    setActiveSrc(src);
+
+    const element = video.current;
+    setHoverPreview(null);
+    thumbnailCacheRef.current.forEach((url) => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    });
+    thumbnailCacheRef.current.clear();
+    setTime(startAt || 0);
+    savedPositionRef.current = startAt || 0;
+    setDuration(0);
+    setBuffered(0);
+    setPlaying(false);
+    setIsBuffering(true);
+    setNetworkStatus("connecting");
+    setPlaybackError("");
+    setCountdown(null);
+    hasStarted.current = false;
+    ended.current = false;
+    lastReportedTime.current = null;
+    lastPeriodicTime.current = startAt || 0;
+
+    if (element) element.pause();
   }, [src]);
 
+  useEffect(() => {
+    const handleOffline = () => {
+      setIsOnline(false);
+      setNetworkStatus("connection-lost");
+      setPlaybackError("Connection lost. Waiting for internet connection to restore…");
+      const element = video.current;
+      if (element) {
+        if (!element.paused) wasPlayingRef.current = true;
+        savedPositionRef.current = getRecoveryPosition(element.currentTime, savedPositionRef.current);
+        if (!element.paused) element.pause();
+      }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      if (stallTimerRef.current !== null) {
+        window.clearTimeout(stallTimerRef.current);
+        stallTimerRef.current = null;
+      }
+      isDataStarvedRef.current = false;
+      if (isRetryingRef.current || isRecoveringRef.current) {
+        isRetryingRef.current = false;
+        isRecoveringRef.current = false;
+        setIsRetrying(false);
+      }
+    };
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      if (networkStatus === "connection-lost" || playbackError) {
+        setPlaybackError("Connection restored. Reconnecting video stream…");
+        void executeRecovery(false);
+      }
+    };
+
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("online", handleOnline);
+    return () => {
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [executeRecovery, networkStatus, playbackError]);
+
   const updatePreview = (event: PointerEvent<HTMLDivElement>) => {
-    const element = previewVideo.current;
     const rect = event.currentTarget.getBoundingClientRect();
     const previewTime = getSeekPreviewTime(event.clientX, rect.left, rect.width, duration);
-    if (previewTime === null || !previewSupported || !element || element.seekable.length === 0) {
-      setPreview(null);
+    if (previewTime === null || duration <= 0) {
+      setHoverPreview(null);
       return;
     }
     const safeTime = Math.min(previewTime, Math.max(0, duration - 0.1));
-    if (Math.abs(element.currentTime - safeTime) >= 1) {
-      setPreviewReady(false);
-      try { element.currentTime = safeTime; }
-      catch { setPreviewSupported(false); setPreview(null); return; }
+    const leftPercent = Math.max(10, Math.min(90, ((event.clientX - rect.left) / rect.width) * 100));
+
+    if (!hasStaticThumbnails || !previewThumbnailUrlTemplate) {
+      setHoverPreview({ time: safeTime, leftPercent, thumbnailUrl: null });
+      return;
     }
-    setPreview({ time: safeTime, leftPercent: Math.max(10, Math.min(90, ((event.clientX - rect.left) / rect.width) * 100)) });
+
+    const quantized = quantizePreviewTime(safeTime, 2);
+    const cached = thumbnailCacheRef.current.get(quantized);
+    if (cached) {
+      setHoverPreview({ time: safeTime, leftPercent, thumbnailUrl: cached });
+      return;
+    }
+
+    setHoverPreview({ time: safeTime, leftPercent, thumbnailUrl: null });
+
+    if (thumbnailTimerRef.current !== null) {
+      window.clearTimeout(thumbnailTimerRef.current);
+    }
+
+    thumbnailTimerRef.current = window.setTimeout(() => {
+      thumbnailAbortRef.current?.abort();
+      const controller = new AbortController();
+      thumbnailAbortRef.current = controller;
+
+      const targetThumbUrl = previewThumbnailUrlTemplate.replace("{time}", String(quantized));
+      fetch(targetThumbUrl, { signal: controller.signal })
+        .then((res) => {
+          if (!res.ok) throw new Error("Thumbnail unavailable");
+          return res.blob();
+        })
+        .then((blob) => {
+          const objectUrl = URL.createObjectURL(blob);
+          thumbnailCacheRef.current.set(quantized, objectUrl);
+          setHoverPreview((prev) => {
+            if (!prev) return null;
+            return { ...prev, thumbnailUrl: objectUrl };
+          });
+        })
+        .catch(() => {
+          // Keep lightweight timestamp preview without broken thumbnail
+        });
+    }, 50);
   };
 
-  const refreshPreviewAvailability = (element: HTMLVideoElement) => {
-    setPreviewSupported(Number.isFinite(element.duration) && element.duration > 0 && element.seekable.length > 0);
+  const handlePointerLeaveTimeline = () => {
+    if (thumbnailTimerRef.current !== null) {
+      window.clearTimeout(thumbnailTimerRef.current);
+      thumbnailTimerRef.current = null;
+    }
+    thumbnailAbortRef.current?.abort();
+    setHoverPreview(null);
   };
+
+  const handleQualityChange = useCallback((newQualityId: string) => {
+    if (newQualityId === selectedQuality) return;
+    const targetOption = availableQualities.find((q) => q.id === newQualityId);
+    if (!targetOption) return;
+
+    const element = video.current;
+    const currentPos = element ? element.currentTime : time;
+    const wasPlaying = element ? (!element.paused && !element.ended) : playing;
+
+    isQualitySwitchingRef.current = true;
+    qualitySwitchRestoreTimeRef.current = currentPos;
+    qualitySwitchWasPlayingRef.current = wasPlaying;
+    previousWorkingQualityRef.current = selectedQuality;
+    setQualityFallbackNotice(null);
+
+    setSelectedQuality(newQualityId);
+    onQualityChange?.(newQualityId);
+
+    const effective = resolveEffectiveQuality(newQualityId, availableQualities, false);
+    setActiveSrc(effective ? effective.src : targetOption.src);
+  }, [selectedQuality, availableQualities, time, playing, onQualityChange]);
+
+  useEffect(() => {
+    return () => {
+      thumbnailAbortRef.current?.abort();
+      if (thumbnailTimerRef.current !== null) {
+        window.clearTimeout(thumbnailTimerRef.current);
+      }
+      thumbnailCacheRef.current.forEach((url) => {
+        try { URL.revokeObjectURL(url); } catch {}
+      });
+      thumbnailCacheRef.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (!video.current) return;
     video.current.volume = volume;
     video.current.muted = muted;
+    storeAudioPreferences({ volume, muted });
   }, [muted, volume]);
-
-  useEffect(() => {
-    const element = video.current;
-    if (!element) return;
-    if (element.readyState >= 1) {
-      const dur = element.duration;
-      const finiteDuration = Number.isFinite(dur) && dur > 0 ? dur : null;
-      if (finiteDuration !== null && shouldSeekToSavedPosition(startAt, finiteDuration)) {
-        if (Math.abs(element.currentTime - startAt) >= 1) {
-          try {
-            element.currentTime = startAt;
-            setTime(startAt);
-            lastPeriodicTime.current = startAt;
-            lastReportedTime.current = startAt;
-          } catch {
-            // Browser prevented seeking before user interaction or media ready
-          }
-        }
-      }
-    }
-  }, [src, startAt]);
 
   useEffect(() => {
     if (countdown === null) return;
@@ -139,213 +776,722 @@ export default function VideoPlayer({
     return () => window.clearTimeout(timer);
   }, [countdown]);
 
-  const togglePlay = useCallback(async () => {
-    const element = video.current;
-    if (!element) return;
-    if (element.paused) {
-      try { await element.play(); setPlaybackError(""); }
-      catch { setPlaybackError("Playback could not start. Check the video source and browser media permissions."); setShowControls(true); }
-    } else element.pause();
-  }, []);
-
-  const seek = useCallback((by: number) => {
-    const element = video.current;
-    if (!element) return;
-    if (duration > 0) {
-      element.currentTime = Math.max(0, Math.min(duration, element.currentTime + by));
-      return;
-    }
-    const seekable = element.seekable;
-    if (seekable.length) {
-      element.currentTime = Math.max(seekable.start(0), Math.min(seekable.end(seekable.length - 1), element.currentTime + by));
-    }
-  }, [duration]);
-
   const setPlaybackSpeed = useCallback((next: number) => {
     setSpeed(next);
     if (video.current) video.current.playbackRate = next;
   }, []);
 
-  const fullscreen = useCallback(async () => {
-    if (!shell.current) return;
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await shell.current.requestFullscreen();
-      setPlaybackError("");
-    } catch { setPlaybackError("Fullscreen is not available in this browser or was blocked."); }
-  }, []);
+  const activeSubtitleTrack = availableSubtitleTracks.find(
+    (track) => track.language.toLowerCase() === selectedSubtitleLanguage?.toLowerCase(),
+  );
 
-  const pictureInPicture = useCallback(async () => {
-    const element = video.current;
-    if (!element || !document.pictureInPictureEnabled || typeof element.requestPictureInPicture !== "function") {
-      setPlaybackError("Picture-in-picture is not supported for this video in your browser.");
-      return;
+  const applySubtitleSelection = useCallback(() => {
+    const textTracks = video.current?.textTracks;
+    if (textTracks) {
+      syncSubtitleTextTrackModes(textTracks, availableSubtitleTracks, selectedSubtitleLanguage);
     }
-    try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else await element.requestPictureInPicture();
-      setPlaybackError("");
-    } catch { setPlaybackError("Picture-in-picture could not be started in this browser."); }
-  }, []);
-
-  const toggleCaptions = useCallback(() => {
-    const tracks = video.current?.textTracks;
-    if (!tracks?.length) return;
-    const next = !captionsOn;
-    for (let index = 0; index < tracks.length; index += 1) tracks[index].mode = next ? "showing" : "disabled";
-    setCaptionsOn(next);
-  }, [captionsOn]);
+  }, [availableSubtitleTracks, selectedSubtitleLanguage]);
 
   useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const tag = target?.tagName ?? "";
-      const typingTarget = ["INPUT", "TEXTAREA", "SELECT", "BUTTON", "A"].includes(tag) ||
-        target?.isContentEditable || Boolean(target?.closest('[contenteditable="true"], [role="textbox"]'));
-      if (!video.current || !shell.current?.contains(document.activeElement) || typingTarget ||
-        event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
+    applySubtitleSelection();
+  }, [activeSrc, applySubtitleSelection]);
 
-      let handled = true;
-      if (event.code === "Space") void togglePlay();
-      else if (event.key === "ArrowLeft") seek(event.shiftKey ? -30 : -10);
-      else if (event.key === "ArrowRight") seek(event.shiftKey ? 30 : 10);
-      else if (event.key === "ArrowUp") setVolume((current) => Math.min(1, current + 0.05));
-      else if (event.key === "ArrowDown") setVolume((current) => Math.max(0, current - 0.05));
-      else if (event.key.toLowerCase() === "m") setMuted((current) => !current);
-      else if (event.key.toLowerCase() === "f") void fullscreen();
-      else if (event.key.toLowerCase() === "p") void pictureInPicture();
-      else if (event.key.toLowerCase() === "t") setTheater((current) => !current);
-      else if (event.key.toLowerCase() === "c" && hasCaptions) toggleCaptions();
-      else if (event.key === "[") setPlaybackSpeed(getPlaybackSpeedAfterShortcut(speed, -1));
-      else if (event.key === "]") setPlaybackSpeed(getPlaybackSpeedAfterShortcut(speed, 1));
-      else if (event.key.toLowerCase() === "n" && onNextRef.current && !event.repeat) onNextRef.current();
-      else handled = false;
-      if (handled) {
-        event.preventDefault();
+  const selectSubtitleLanguage = useCallback((language: string | null) => {
+    if (language && !availableSubtitleTracks.some((track) => track.language === language)) return;
+    if (language) lastSelectedSubtitleLanguageRef.current = language;
+    setSelectedSubtitleLanguage(language);
+    setSubtitleMenuOpen(false);
+    show();
+  }, [availableSubtitleTracks, show]);
+
+  const toggleCaptions = useCallback(() => {
+    if (!availableSubtitleTracks.length) return;
+    if (activeSubtitleTrack) {
+      setSelectedSubtitleLanguage(null);
+      return;
+    }
+    const preferred = availableSubtitleTracks.find(
+      (track) => track.language.toLowerCase() === lastSelectedSubtitleLanguageRef.current?.toLowerCase(),
+    );
+    setSelectedSubtitleLanguage(preferred?.language ?? availableSubtitleTracks[0]?.language ?? null);
+  }, [activeSubtitleTrack, availableSubtitleTracks]);
+
+  keyboardHandlerRef.current = (event: KeyboardEvent) => {
+    const isInsidePlayer = Boolean(shell.current?.contains(document.activeElement));
+    const isBodyActive = document.activeElement === document.body || document.activeElement === null;
+    const isPlayerFocused = isInsidePlayer || isBodyActive;
+
+    const didSeek = handlePlayerSeekKeydown(
+      event,
+      video.current,
+      isPlayerFocused,
+      duration,
+    );
+    if (didSeek) {
+      show();
+      return;
+    }
+
+    const target = event.target as HTMLElement | null;
+    const tag = target?.tagName ?? "";
+    const typingTarget = ["INPUT", "TEXTAREA", "SELECT"].includes(tag) ||
+      target?.isContentEditable || Boolean(target?.closest('[contenteditable="true"], [role="textbox"]'));
+    if (!video.current || !isPlayerFocused || typingTarget ||
+      event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
+
+    let handled = true;
+    if (event.code === "Space") void togglePlay();
+    else if (event.key === "ArrowUp") setVolume((current) => Math.min(1, Math.round((current + 0.05) * 100) / 100));
+    else if (event.key === "ArrowDown") setVolume((current) => Math.max(0, Math.round((current - 0.05) * 100) / 100));
+    else if (event.key.toLowerCase() === "m") setMuted((current) => !current);
+    else if (event.key.toLowerCase() === "f") void fullscreen();
+    else if (event.key.toLowerCase() === "p") void pictureInPicture();
+    else if (event.key.toLowerCase() === "t") setTheater((current) => !current);
+    else if (event.key.toLowerCase() === "c" && availableSubtitleTracks.length > 0) toggleCaptions();
+    else if (event.key === "[") setPlaybackSpeed(getPlaybackSpeedAfterShortcut(speed, -1));
+    else if (event.key === "]") setPlaybackSpeed(getPlaybackSpeedAfterShortcut(speed, 1));
+    else if (event.key.toLowerCase() === "n" && event.shiftKey && onPreviousRef.current && !isPreviousDisabledRef.current && !event.repeat) {
+      onPreviousRef.current();
+    } else if (event.key.toLowerCase() === "n" && !event.shiftKey && onNextRef.current && !isNextDisabledRef.current && !event.repeat) {
+      onNextRef.current();
+    } else handled = false;
+
+    if (handled) {
+      event.preventDefault();
+      show();
+    }
+  };
+
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => keyboardHandlerRef.current(event);
+    return registerPlayerKeyboardListener(window, listener);
+  }, []);
+
+  // Touch gesture interactions on the video player
+  const handleTouchStart = (event: TouchEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest(".vidora-player-controls") || target?.closest("button, input, select, a")) {
+      isInteractingWithControlsRef.current = true;
+      show();
+      return;
+    }
+    isInteractingWithControlsRef.current = false;
+    const touch = event.changedTouches[0];
+    lastTouchCoord.current = { x: touch.clientX, y: touch.clientY, time: Date.now() };
+  };
+
+  const handleTouchEnd = (event: TouchEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest(".vidora-player-controls") || target?.closest("button, input, select, a")) {
+      isInteractingWithControlsRef.current = false;
+      show();
+      return;
+    }
+
+    if (!shell.current || !lastTouchCoord.current) return;
+    const touch = event.changedTouches[0];
+    const dx = touch.clientX - lastTouchCoord.current.x;
+    const dy = touch.clientY - lastTouchCoord.current.y;
+    const distance = Math.hypot(dx, dy);
+
+    if (distance > 15) return; // Swiped/scrolled, not a tap
+
+    const rect = shell.current.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const relativeX = Math.max(0, Math.min(1, (touch.clientX - rect.left) / rect.width));
+    const now = Date.now();
+
+    const isDoubleTap = Boolean(
+      lastTapRef.current &&
+      now - lastTapRef.current.time < 300 &&
+      Math.hypot(touch.clientX - lastTapRef.current.x, touch.clientY - lastTapRef.current.y) < 45
+    );
+
+    if (isDoubleTap) {
+      if (singleTapTimerRef.current !== null) {
+        window.clearTimeout(singleTapTimerRef.current);
+        singleTapTimerRef.current = null;
+      }
+      lastTapRef.current = null;
+
+      const action = resolveTouchTapAction(relativeX, true);
+      if (action.type === "seek-backward") {
+        seek(action.seconds);
+        showSeekFeedback("backward");
+        show();
+      } else if (action.type === "seek-forward") {
+        seek(action.seconds);
+        showSeekFeedback("forward");
+        show();
+      } else if (action.type === "toggle-play") {
+        void togglePlay();
         show();
       }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [fullscreen, hasCaptions, pictureInPicture, seek, setPlaybackSpeed, show, speed, toggleCaptions, togglePlay]);
+    } else {
+      lastTapRef.current = { time: now, x: touch.clientX, y: touch.clientY };
+      if (singleTapTimerRef.current !== null) {
+        window.clearTimeout(singleTapTimerRef.current);
+      }
+      singleTapTimerRef.current = window.setTimeout(() => {
+        singleTapTimerRef.current = null;
+        lastTapRef.current = null;
+        setShowControls((prev) => !prev);
+      }, 300);
+    }
+  };
 
-  return <div ref={shell} tabIndex={0} aria-label="Video player. Focus here to use keyboard shortcuts." className={`vidora-player${theater ? " theater" : ""}`} onMouseMove={show} onTouchStart={show} onBlur={show} onMouseLeave={() => { if (playing && !shell.current?.querySelector(".vidora-player-controls :focus")) setShowControls(false); }}>
-    <video
-      ref={video}
-      src={src}
-      crossOrigin="anonymous"
-      playsInline
-      preload="metadata"
-      onLoadStart={() => setIsBuffering(true)}
-      onPlay={(event) => {
-        const position = event.currentTarget.currentTime;
-        hasStarted.current = true;
-        ended.current = false;
-        lastPeriodicTime.current = position;
-        submitProgress(position, true);
-        setPlaying(true);
-        setIsBuffering(false);
-        setCountdown(null);
-        show();
-      }}
-      onPlaying={() => setIsBuffering(false)}
-      onPause={(event) => {
-        setPlaying(false);
-        setIsBuffering(false);
-        setShowControls(true);
-        if (!ended.current) submitProgress(event.currentTarget.currentTime);
-      }}
-      onLoadedMetadata={(event) => {
-        const element = event.currentTarget;
-        setPlaybackError("");
-        const actualDuration = element.duration;
-        const finiteDuration = Number.isFinite(actualDuration) && actualDuration > 0 ? actualDuration : null;
-        setDuration(finiteDuration ?? 0);
-        setIsLive(actualDuration === Number.POSITIVE_INFINITY);
-        onDurationChangeRef.current(finiteDuration ?? 0);
-        setResolution(getPlaybackResolutionLabel(element.videoWidth, element.videoHeight));
-        setHasCaptions(element.textTracks.length > 0);
-        if (finiteDuration !== null && shouldSeekToSavedPosition(startAt, finiteDuration)) {
-          try {
-            element.currentTime = startAt;
-            setTime(startAt);
-            lastPeriodicTime.current = startAt;
-            lastReportedTime.current = startAt;
-          } catch {
-            // Browser prevented seeking before user interaction or media ready
-          }
+  return (
+    <div
+      ref={shell}
+      tabIndex={0}
+      aria-label="Video player. Focus here to use keyboard shortcuts."
+      className={`vidora-player${theater ? " theater" : ""}${isFullscreen ? " fullscreen" : ""}`}
+      onMouseMove={show}
+      onClick={() => {
+        if (shell.current && !shell.current.contains(document.activeElement)) {
+          shell.current.focus({ preventScroll: true });
         }
       }}
-      onLoadedData={() => setIsBuffering(false)}
-      onCanPlay={() => setIsBuffering(false)}
-      onTimeUpdate={(event) => {
-        const element = event.currentTarget;
-        setTime(element.currentTime);
-        if (element.currentTime - lastPeriodicTime.current >= 10) {
-          lastPeriodicTime.current = element.currentTime;
-          submitProgress(element.currentTime);
+      onTouchStart={handleTouchStart}
+      onTouchEnd={handleTouchEnd}
+      onBlur={show}
+      onMouseLeave={() => {
+        if (playing && !shell.current?.querySelector(".vidora-player-controls :focus")) {
+          setShowControls(false);
         }
       }}
-      onSeeking={() => { if (seekSaveTimer.current !== null) window.clearTimeout(seekSaveTimer.current); }}
-      onSeeked={(event) => {
-        const position = event.currentTarget.currentTime;
-        lastPeriodicTime.current = position;
-        seekSaveTimer.current = window.setTimeout(() => {
-          seekSaveTimer.current = null;
-          submitProgress(position);
-        }, 750);
-      }}
-      onProgress={(event) => {
-        const element = event.currentTarget;
-        if (element.buffered.length) setBuffered(element.buffered.end(element.buffered.length - 1));
-      }}
-      onWaiting={(event) => { if (!event.currentTarget.paused) setIsBuffering(true); setShowControls(true); }}
-      onStalled={(event) => { if (!event.currentTarget.paused) setIsBuffering(true); }}
-      onEnded={(event) => {
-        ended.current = true;
-        setIsBuffering(false);
-        if (seekSaveTimer.current !== null) {
-          window.clearTimeout(seekSaveTimer.current);
-          seekSaveTimer.current = null;
-        }
-        const finalPosition = duration || event.currentTarget.currentTime;
-        lastReportedTime.current = finalPosition;
-        lastPeriodicTime.current = finalPosition;
-        onEndedRef.current(finalPosition);
-        setCountdown(onNextRef.current ? 5 : null);
-      }}
-      onError={() => { setIsBuffering(false); setPlaybackError("This hosted video could not be loaded. Check the lesson media URL and try again."); setShowControls(true); }}
-      muted={muted}
-      style={{ width: "100%", maxHeight: theater ? "90vh" : "70vh", display: "block" }}
     >
-      {captionUrl && <track kind="captions" src={captionUrl} srcLang={captionLanguage ?? "en"} label={captionLanguage ?? "Captions"} onLoad={() => setHasCaptions(true)} />}
-    </video>
-    {isBuffering && !playbackError && <div className="vidora-player-loading" role="status" aria-live="polite"><span className="vidora-player-spinner" aria-hidden="true" /><span>{isLive ? "Connecting to live video…" : "Loading video…"}</span></div>}
-    {playbackError && <p role="alert" style={{ position: "absolute", top: 10, left: 10, right: 10, margin: 0, padding: "8px 10px", color: "#fff", background: "#7f1d1ddd", borderRadius: 6 }}>{playbackError}</p>}
-    {countdown !== null && <div role="status" style={{ position: "absolute", top: 16, right: 16, background: "#111d", padding: 12 }}>Next lesson in {countdown}s <button onClick={() => setCountdown(null)}>Cancel</button> <button onClick={() => { setCountdown(null); onNextRef.current?.(); }}>Play next</button></div>}
-    {showControls && <div className="vidora-player-controls" style={{ position: "absolute", bottom: 0, left: 0, right: 0, padding: 12, background: "linear-gradient(transparent,#000d)" }}>
-      <div className="vidora-player-duration">{formatTime(time)} / {duration > 0 ? formatTime(duration) : (isLive ? "Live" : "Duration unavailable")} / {duration > 0 ? `−${formatTime(Math.max(0, duration - time))}` : "--:--"}</div>
-      <div>{title} · Source resolution: {resolution} {video.current && !video.current.paused ? "· Playing" : "· Paused"}</div>
-      <div className="vidora-player-timeline" style={{ position: "relative", height: 18 }} onPointerMove={updatePreview} onPointerLeave={() => { setPreview(null); setPreviewReady(false); }}>
-        <video ref={previewVideo} src={src} crossOrigin="anonymous" muted playsInline preload="metadata" aria-hidden="true" tabIndex={-1}
-          onLoadedMetadata={(event) => refreshPreviewAvailability(event.currentTarget)}
-          onLoadedData={(event) => refreshPreviewAvailability(event.currentTarget)}
-          onCanPlay={(event) => refreshPreviewAvailability(event.currentTarget)}
-          onProgress={(event) => refreshPreviewAvailability(event.currentTarget)}
-          onSeeked={() => setPreviewReady(true)} onError={() => { setPreviewSupported(false); setPreview(null); }}
-          style={{ position: "absolute", display: preview && previewReady ? "block" : "none", left: `${preview?.leftPercent ?? 50}%`, bottom: 18, transform: "translateX(-50%)", width: 160, aspectRatio: "16 / 9", objectFit: "contain", background: "#000", pointerEvents: "none", zIndex: 5 }} />
-        {preview && previewReady && <span aria-label={`Preview at ${formatTime(preview.time)}`} style={{ position: "absolute", left: `${preview.leftPercent}%`, bottom: 18, transform: "translateX(-50%)", zIndex: 6, color: "white", background: "#111d", padding: "2px 5px", fontSize: 11, pointerEvents: "none" }}>{formatTime(preview.time)}</span>}
-        <div className="vidora-player-timeline-track" /><div className="vidora-player-timeline-buffered" style={{ width: `${duration ? buffered / duration * 100 : 0}%` }} /><div className="vidora-player-timeline-played" style={{ width: `${duration ? time / duration * 100 : 0}%` }} /><input aria-label="Seek video" type="range" min={0} max={duration} step={0.1} value={Math.min(time, duration)} disabled={duration <= 0} onChange={(event) => { if (video.current) video.current.currentTime = Number(event.target.value); }} />
+      <video
+        ref={video}
+        src={activeSrc}
+        crossOrigin="anonymous"
+        playsInline
+        preload="metadata"
+        onLoadStart={() => {
+          clearStallTimer();
+          isDataStarvedRef.current = false;
+          setIsBuffering(true);
+          if (!isRetryingRef.current) {
+            setNetworkStatus("connecting");
+          }
+        }}
+        onPlay={(event) => {
+          const position = event.currentTarget.currentTime;
+          hasStarted.current = true;
+          ended.current = false;
+          lastPeriodicTime.current = position;
+          if (duration > 0 && position > 0) {
+            submitProgress(position, true);
+          }
+          setPlaying(true);
+          setCountdown(null);
+          show();
+        }}
+        onPlaying={() => {
+          stallCountRef.current = 0;
+          isDataStarvedRef.current = false;
+          setIsBuffering(false);
+          setNetworkStatus("playing");
+          setPlaybackError("");
+          setRetryAttempt(0);
+          retryCountRef.current = 0;
+          isRetryingRef.current = false;
+          setIsRetrying(false);
+          isRecoveringRef.current = false;
+          clearStallTimer();
+        }}
+        onPause={(event) => {
+          clearStallTimer();
+          setPlaying(false);
+          setIsBuffering(false);
+          if (networkStatus === "playing") {
+            setNetworkStatus("paused");
+          }
+          setShowControls(true);
+          if (!ended.current && !isQualitySwitchingRef.current) submitProgress(event.currentTarget.currentTime);
+        }}
+        onLoadedMetadata={(event) => {
+          const element = event.currentTarget;
+          applySubtitleSelection();
+          setPlaybackError("");
+          element.volume = volume;
+          element.muted = muted;
+          element.playbackRate = speed;
+          const actualDuration = element.duration;
+          const finiteDuration = Number.isFinite(actualDuration) && actualDuration > 0 ? actualDuration : null;
+          setDuration(finiteDuration ?? 0);
+          setIsLive(actualDuration === Number.POSITIVE_INFINITY);
+          onDurationChangeRef.current(finiteDuration ?? 0);
+          setResolution(getPlaybackResolutionLabel(element.videoWidth, element.videoHeight));
+
+          if (isQualitySwitchingRef.current) {
+            const restoreTime = qualitySwitchRestoreTimeRef.current;
+            if (Number.isFinite(restoreTime) && restoreTime > 0) {
+              try {
+                element.currentTime = Math.min(restoreTime, (finiteDuration || restoreTime));
+                setTime(element.currentTime);
+                lastPeriodicTime.current = element.currentTime;
+                lastReportedTime.current = element.currentTime;
+              } catch {
+                // ignore
+              }
+            }
+            if (qualitySwitchWasPlayingRef.current && (typeof navigator === "undefined" || navigator.onLine)) {
+              void element.play().catch(() => undefined);
+            }
+            isQualitySwitchingRef.current = false;
+            return;
+          }
+
+          const targetSeekTime = isRecoveringRef.current ? savedPositionRef.current : startAt;
+
+          if (finiteDuration !== null && shouldSeekToSavedPosition(targetSeekTime, finiteDuration, completed)) {
+            try {
+              element.currentTime = targetSeekTime;
+              setTime(targetSeekTime);
+              lastPeriodicTime.current = targetSeekTime;
+              lastReportedTime.current = targetSeekTime;
+            } catch {
+              // Browser prevented seeking before user interaction or media ready
+            }
+          } else if (!targetSeekTime || targetSeekTime <= 0 || completed) {
+            try {
+              element.currentTime = 0;
+              setTime(0);
+              lastPeriodicTime.current = 0;
+              lastReportedTime.current = 0;
+            } catch {
+              // ignore
+            }
+          }
+
+          if (isRecoveringRef.current) {
+            isRecoveringRef.current = false;
+            setIsRetrying(false);
+            isRetryingRef.current = false;
+            setPlaybackError("");
+            if (wasPlayingRef.current && (typeof navigator === "undefined" || navigator.onLine)) {
+              void element.play().catch(() => undefined);
+            }
+          }
+        }}
+        onLoadedData={(event) => {
+          if (!isDataStarvedRef.current) {
+            setIsBuffering(false);
+            if (event.currentTarget.paused) setNetworkStatus("paused");
+          }
+        }}
+        onCanPlay={(event) => {
+          clearStallTimer();
+          isDataStarvedRef.current = false;
+          setIsBuffering(false);
+          if (event.currentTarget.paused) setNetworkStatus("paused");
+          applySubtitleSelection();
+        }}
+        onTimeUpdate={(event) => {
+          if (isQualitySwitchingRef.current) return;
+          const element = event.currentTarget;
+          setTime(element.currentTime);
+          if (!element.paused && !element.seeking && element.readyState >= 3) {
+            clearStallTimer();
+            setPlaying(true);
+            setIsBuffering(false);
+            setNetworkStatus("playing");
+          }
+          if (element.currentTime - lastPeriodicTime.current >= 10) {
+            lastPeriodicTime.current = element.currentTime;
+            submitProgress(element.currentTime);
+          }
+        }}
+        onSeeking={() => {
+          if (seekSaveTimer.current !== null) window.clearTimeout(seekSaveTimer.current);
+        }}
+        onSeeked={(event) => {
+          if (isQualitySwitchingRef.current) return;
+          const position = event.currentTarget.currentTime;
+          lastPeriodicTime.current = position;
+          seekSaveTimer.current = window.setTimeout(() => {
+            seekSaveTimer.current = null;
+            submitProgress(position);
+          }, 750);
+        }}
+        onProgress={(event) => {
+          const element = event.currentTarget;
+          if (element.buffered.length) setBuffered(element.buffered.end(element.buffered.length - 1));
+        }}
+        onWaiting={() => handleMediaStarvation("waiting", "Playback stalled due to network delay.")}
+        onStalled={() => handleMediaStarvation("stalled", "Stream stalled waiting for video data.")}
+        onEnded={(event) => {
+          if (isQualitySwitchingRef.current) return;
+          ended.current = true;
+          setIsBuffering(false);
+          if (seekSaveTimer.current !== null) {
+            window.clearTimeout(seekSaveTimer.current);
+            seekSaveTimer.current = null;
+          }
+          const actualDuration = event.currentTarget.duration;
+          const mediaDuration = Number.isFinite(actualDuration) && actualDuration > 0 ? actualDuration : duration;
+          const finalPosition = mediaDuration || event.currentTarget.currentTime;
+          lastReportedTime.current = finalPosition;
+          lastPeriodicTime.current = finalPosition;
+          onEndedRef.current(finalPosition, mediaDuration);
+          setCountdown(onNextRef.current && !isNextDisabledRef.current ? 5 : null);
+        }}
+        onError={(event) => {
+          if (isQualitySwitchingRef.current && previousWorkingQualityRef.current) {
+            const fallbackId = previousWorkingQualityRef.current;
+            const fallbackOption = availableQualities.find((q) => q.id === fallbackId) || availableQualities[0];
+            if (fallbackOption && fallbackOption.id !== selectedQuality) {
+              setQualityFallbackNotice(`Rendition ${selectedQuality} unavailable. Restoring ${fallbackOption.label}…`);
+              isQualitySwitchingRef.current = true;
+              setSelectedQuality(fallbackOption.id);
+              setActiveSrc(fallbackOption.src);
+              return;
+            }
+          }
+          const error = event.currentTarget.error;
+          const msg = error?.message || "This hosted video stream encountered an error.";
+          if (isRecoveringRef.current) {
+            isRecoveringRef.current = false;
+            isRetryingRef.current = false;
+            setIsRetrying(false);
+          }
+          setIsBuffering(false);
+          setPlaying(false);
+          triggerInterruptionRecovery(msg);
+          setShowControls(true);
+        }}
+        muted={muted}
+        style={{ width: "100%", maxHeight: theater ? "90vh" : "70vh", display: "block" }}
+      >
+        {availableSubtitleTracks.map((track) => (
+          <track
+            key={track.id}
+            kind="subtitles"
+            src={track.url}
+            srcLang={track.language}
+            label={track.label}
+            onLoad={applySubtitleSelection}
+          />
+        ))}
+      </video>
+
+      {/* Screen-reader accessible live status announcement */}
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {getPlaybackStatusDisplay(
+          networkStatus === "connecting" && playing && !isBuffering ? "playing" : networkStatus,
+        )}
       </div>
-      <div className="vidora-player-actions" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <button type="button" aria-label={playing ? "Pause video" : "Play video"} onClick={() => void togglePlay()}>{playing ? "Pause" : "Play"}</button><button type="button" aria-label="Back 10 seconds" onClick={() => seek(-10)}>−10s</button><button type="button" aria-label="Forward 10 seconds" onClick={() => seek(10)}>+10s</button>
-        <button type="button" onClick={() => setMuted((current) => !current)}>{muted ? "Unmute" : "Mute"}</button>
-        <input aria-label="Volume" type="range" min={0} max={1} step={0.01} value={muted ? 0 : volume} onChange={(event) => { setVolume(Number(event.target.value)); setMuted(false); }} />
-        <select aria-label="Playback speed" value={speed} onChange={(event) => setPlaybackSpeed(Number(event.target.value))}>{speeds.map((item) => <option key={item} value={item}>{item}×</option>)}</select>
-        {hasCaptions && <button type="button" onClick={toggleCaptions}>{captionsOn ? "Captions off" : "Captions on"}</button>}
-        <button type="button" onClick={() => setTheater((current) => !current)}>{theater ? "Exit theater" : "Theater"}</button><button type="button" onClick={() => void pictureInPicture()}>PiP</button><button type="button" onClick={() => void fullscreen()}>Fullscreen</button>
-      </div>
-      <details className="vidora-player-shortcuts"><summary>Keyboard shortcuts</summary><p>Space play/pause · ←/→ seek 10s · Shift+←/→ seek 30s · ↑/↓ volume · M mute · [/] speed · F fullscreen · P picture-in-picture · T theater · C captions · N next lesson</p></details>
-    </div>}
-  </div>;
+
+      {/* Touch Seek Visual Feedback Indicator */}
+      {seekFeedback && (
+        <div
+          key={seekFeedback.key}
+          className={`vidora-player-seek-feedback ${seekFeedback.direction}`}
+          aria-hidden="true"
+        >
+          {seekFeedback.text}
+        </div>
+      )}
+
+      {isBuffering && !playbackError && (
+        <div className="vidora-player-loading" role="status" aria-live="polite">
+          <span className="vidora-player-spinner" aria-hidden="true" />
+          <span>
+            {(isLive || networkStatus === "connecting") && !playing
+              ? isLive ? "Connecting to live video…" : "Connecting to video…"
+              : "Buffering video…"}
+          </span>
+        </div>
+      )}
+
+      {/* Accessible Recovery Overlay with Retry Playback button */}
+      {!playbackBlockedMessage && (Boolean(playbackError) || networkStatus === "connection-lost" || networkStatus === "playback-failed" || networkStatus === "playback-interrupted") && (
+        <div
+          className="vidora-player-recovery-overlay"
+          role="alert"
+          aria-live="assertive"
+        >
+          <p className="vidora-player-recovery-msg">
+            {playbackError || (networkStatus === "connection-lost" ? "Internet connection lost." : "Playback interrupted.")}
+          </p>
+          <button
+            type="button"
+            className="vidora-player-retry-btn"
+            aria-label="Retry playback"
+            disabled={isRetrying}
+            onClick={handleManualRetry}
+          >
+            {isRetrying ? "Retrying…" : "🔄 Retry Playback"}
+          </button>
+        </div>
+      )}
+
+      {playbackBlockedMessage && (
+        <div className="vidora-player-recovery-overlay" role="alert" aria-live="assertive">
+          <p className="vidora-player-recovery-msg">{playbackBlockedMessage}</p>
+          <small>Your allowance refreshes at midnight IST.</small>
+        </div>
+      )}
+
+      {countdown !== null && (
+        <div role="status" style={{ position: "absolute", top: 16, right: 16, background: "#111d", padding: 12 }}>
+          Next lesson in {countdown}s{" "}
+          <button type="button" onClick={() => setCountdown(null)}>Cancel</button>{" "}
+          <button type="button" onClick={() => { setCountdown(null); onNextRef.current?.(); }}>Play next</button>
+        </div>
+      )}
+
+      {showControls && (
+        <div
+          className="vidora-player-controls"
+          onPointerDown={() => { isInteractingWithControlsRef.current = true; show(); }}
+          onPointerUp={() => { isInteractingWithControlsRef.current = false; show(); }}
+          onTouchStart={() => { isInteractingWithControlsRef.current = true; show(); }}
+          onTouchEnd={() => { isInteractingWithControlsRef.current = false; show(); }}
+        >
+          <div className="vidora-player-duration">
+            {formatTime(time)} / {duration > 0 ? formatTime(duration) : (isLive ? "Live" : "Duration unavailable")} / {duration > 0 ? `−${formatTime(Math.max(0, duration - time))}` : "--:--"}
+          </div>
+
+          <div className="vidora-player-info">
+            {title} · Quality: {getDisplayQualityLabel(selectedQuality, effectiveQualityOption)}{" "}
+            {resolution !== "unavailable" ? `(${resolution})` : ""}{" "}
+            {getPlaybackStateLabel({
+              playbackError: Boolean(playbackError),
+              isBuffering,
+              resolution,
+              duration,
+              playing,
+              isOnline,
+              networkStatus,
+              retryAttempt,
+            })}
+          </div>
+
+          {qualityFallbackNotice && (
+            <div className="vidora-player-quality-notice" role="status" aria-live="polite">
+              {qualityFallbackNotice}
+            </div>
+          )}
+
+          <div
+            className="vidora-player-timeline"
+            style={{ position: "relative", height: 18 }}
+            onPointerMove={updatePreview}
+            onPointerLeave={handlePointerLeaveTimeline}
+          >
+            {hoverPreview && (
+              <div
+                className="vidora-player-preview-card"
+                role="tooltip"
+                aria-label={`Preview at ${formatTime(hoverPreview.time)}`}
+                style={{
+                  position: "absolute",
+                  left: `${hoverPreview.leftPercent}%`,
+                  bottom: 24,
+                  transform: "translateX(-50%)",
+                  pointerEvents: "none",
+                  zIndex: 6,
+                }}
+              >
+                {hoverPreview.thumbnailUrl && (
+                  <img
+                    src={hoverPreview.thumbnailUrl}
+                    alt={`Preview at ${formatTime(hoverPreview.time)}`}
+                    className="vidora-player-preview-thumb"
+                  />
+                )}
+                <span className="vidora-player-preview-time">
+                  {formatTime(hoverPreview.time)}
+                </span>
+              </div>
+            )}
+            <div className="vidora-player-timeline-track" />
+            <div className="vidora-player-timeline-buffered" style={{ width: `${duration ? (buffered / duration) * 100 : 0}%` }} />
+            <div className="vidora-player-timeline-played" style={{ width: `${duration ? (time / duration) * 100 : 0}%` }} />
+            <input
+              role="slider"
+              aria-label="Seek video"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(duration)}
+              aria-valuenow={Math.round(time)}
+              aria-valuetext={`${formatTime(time)} of ${duration > 0 ? formatTime(duration) : "--:--"}`}
+              type="range"
+              min={0}
+              max={duration}
+              step={0.1}
+              value={Math.min(time, duration)}
+              disabled={duration <= 0}
+              onFocus={show}
+              onPointerDown={() => { isInteractingWithControlsRef.current = true; show(); }}
+              onPointerUp={() => { isInteractingWithControlsRef.current = false; show(); }}
+              onChange={(event) => {
+                if (video.current) video.current.currentTime = Number(event.target.value);
+              }}
+            />
+          </div>
+
+          <div className="vidora-player-actions" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              aria-label="Previous lesson"
+              disabled={isPreviousDisabled}
+              onClick={onPrevious}
+              title={isPreviousDisabled ? "No previous lesson" : "Previous lesson"}
+            >
+              ⏮ Prev
+            </button>
+            <button
+              type="button"
+              aria-label={playing ? "Pause video" : "Play video"}
+              aria-pressed={playing}
+              disabled={Boolean(playbackBlockedMessage)}
+              onClick={() => void togglePlay()}
+            >
+              {playing ? "Pause" : "Play"}
+            </button>
+            <button
+              type="button"
+              aria-label="Next lesson"
+              disabled={isNextDisabled}
+              onClick={onNext}
+              title={isNextDisabled ? "No next lesson" : "Next lesson"}
+            >
+              Next ⏭
+            </button>
+            <button type="button" aria-label={"Back " + SEEK_BACKWARD_SECONDS + " seconds"} onClick={() => seek(getSeekOffset("backward"))}>−{SEEK_BACKWARD_SECONDS}s</button>
+            <button type="button" aria-label={"Forward " + SEEK_FORWARD_SECONDS + " seconds"} onClick={() => seek(getSeekOffset("forward"))}>+{SEEK_FORWARD_SECONDS}s</button>
+            <button
+              type="button"
+              aria-label={muted ? "Unmute audio" : "Mute audio"}
+              aria-pressed={muted}
+              onClick={() => setMuted((current) => !current)}
+            >
+              {muted ? "Unmute" : "Mute"}
+            </button>
+            <div className="vidora-player-volume">
+              <input
+                role="slider"
+                aria-label="Volume"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={muted ? 0 : Math.round(volume * 100)}
+                aria-valuetext={`${muted ? 0 : Math.round(volume * 100)}% volume`}
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={muted ? 0 : volume}
+                onFocus={show}
+                onPointerDown={() => { isInteractingWithControlsRef.current = true; show(); }}
+                onPointerUp={() => { isInteractingWithControlsRef.current = false; show(); }}
+                onChange={(event) => {
+                  setVolume(Number(event.target.value));
+                  setMuted(false);
+                }}
+              />
+            </div>
+            <select
+              aria-label="Playback speed"
+              value={speed}
+              onFocus={show}
+              onChange={(event) => setPlaybackSpeed(Number(event.target.value))}
+            >
+              {speeds.map((item) => (
+                <option key={item} value={item}>
+                  {item}x
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Video quality"
+              value={selectedQuality}
+              onFocus={show}
+              onChange={(event) => handleQualityChange(event.target.value)}
+              title="Select video quality"
+            >
+              {availableQualities.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.id === "auto" ? getDisplayQualityLabel("auto", effectiveQualityOption) : item.label}
+                </option>
+              ))}
+            </select>
+            <div className="vidora-player-subtitles">
+              <button
+                type="button"
+                className="vidora-player-subtitles-button"
+                aria-label="Subtitles"
+                aria-haspopup="menu"
+                aria-expanded={subtitleMenuOpen}
+                aria-pressed={Boolean(activeSubtitleTrack)}
+                title="Subtitles and closed captions"
+                onFocus={show}
+                onClick={() => setSubtitleMenuOpen((open) => !open)}
+              >
+                CC / Subtitles
+              </button>
+              {subtitleMenuOpen && (
+                <div className="vidora-player-subtitles-menu" role="menu" aria-label="Subtitle languages">
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={!activeSubtitleTrack}
+                    onClick={() => selectSubtitleLanguage(null)}
+                  >
+                    Off
+                  </button>
+                  {availableSubtitleTracks.map((track) => (
+                    <button
+                      key={track.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={activeSubtitleTrack?.language === track.language}
+                      onClick={() => selectSubtitleLanguage(track.language)}
+                    >
+                      {track.label}
+                    </button>
+                  ))}
+                  {availableSubtitleTracks.length === 0 && (
+                    <p role="status">No subtitles available</p>
+                  )}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              aria-label={theater ? "Exit theater mode" : "Enter theater mode"}
+              aria-pressed={theater}
+              onClick={() => setTheater((current) => !current)}
+            >
+              {theater ? "Exit theater" : "Theater"}
+            </button>
+            <button
+              type="button"
+              aria-label={isPiP ? "Exit picture-in-picture" : "Enter picture-in-picture"}
+              aria-pressed={isPiP}
+              onClick={() => void pictureInPicture()}
+            >
+              {isPiP ? "Exit PiP" : "PiP"}
+            </button>
+            <button
+              type="button"
+              aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+              aria-pressed={isFullscreen}
+              onClick={() => void fullscreen()}
+            >
+              {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+            </button>
+          </div>
+
+          <details className="vidora-player-shortcuts">
+            <summary>Keyboard shortcuts</summary>
+            <p>
+              Space play/pause · ← or Ctrl+← seek {SEEK_BACKWARD_SECONDS}s · → or Ctrl+→ seek {SEEK_FORWARD_SECONDS}s · ↑/↓ volume · M mute · [/] speed · F fullscreen · P picture-in-picture · T theater · C subtitles · N next lesson · Shift+N previous lesson · Mobile: double tap left to seek −{SEEK_BACKWARD_SECONDS}s and right to seek +{SEEK_FORWARD_SECONDS}s
+            </p>
+          </details>
+        </div>
+      )}
+    </div>
+  );
 }

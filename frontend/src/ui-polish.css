@@ -1,0 +1,407 @@
+/* Shared finishing styles for the Vidora workspace. */
+.vidora {
+  --surface-shadow: 0 18px 48px rgba(3, 8, 20, 0.14);
+  --surface-highlight: color-mix(in srgb, var(--accent) 9%, transparent);
+  background-attachment: fixed;
+}
+
+.vidora.light {
+  --surface-shadow: 0 16px 42px rgba(42, 52, 85, 0.07);
+  --surface-highlight: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
+.sidebar {
+  width: 258px;
+  padding: 27px 17px 18px;
+  box-shadow: 12px 0 36px rgba(4, 9, 22, 0.05);
+}
+
+.brand { margin-bottom: 39px; }
+.nav-item-group { gap: 4px; }
+.sidebar nav { gap: 6px; }
+.nav-section-label { margin-top: 17px; }
+.nav-item { min-height: 46px; border-radius: 12px; }
+.nav-item.active { box-shadow: inset 3px 0 var(--accent), 0 9px 24px rgba(8, 10, 24, .14); }
+
+.topbar {
+  min-height: 74px;
+  height: auto;
+  padding: 12px clamp(22px, 4vw, 58px);
+  background: color-mix(in srgb, var(--bg) 74%, transparent);
+}
+
+.topbar-context { display: grid; gap: 4px; min-width: 0; }
+.topbar-context > span { color: var(--muted); font-size: 9px; font-weight: 700; letter-spacing: 1.35px; }
+.topbar-context > strong { overflow: hidden; color: var(--text); font: 600 14px 'Space Grotesk', sans-serif; text-overflow: ellipsis; white-space: nowrap; }
+.top-actions { margin-left: auto; gap: 12px; }
+.theme-toggle-group { gap: 8px; }
+.theme-button { min-height: 40px; padding: 9px 13px; border-radius: 11px; font-size: 12px; font-weight: 600; }
+.avatar.small { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 13%, transparent); }
+
+.page-content { padding-top: clamp(28px, 4vw, 46px); }
+.welcome-row { align-items: end; margin-bottom: 25px; }
+.welcome-row h1, .subpage h1 { line-height: 1.14; }
+.welcome-row p, .subpage > .muted { max-width: 720px; font-size: 14px; }
+.subpage { display: grid; align-content: start; gap: 14px; }
+.subpage > h1 { margin: 0; }
+.subpage > .eyebrow { margin-bottom: 1px; }
+.subpage > p { margin-bottom: 0; }
+.subpage .section-heading { margin-bottom: 3px; }
+
+.panel, .stat-card, .plan-card, .course-card, .download-history-card,
+.download-history-item, .subscription-record-card, .lesson-comment,
+.security-section, .prejoin-card {
+  border-radius: 18px;
+  box-shadow: var(--surface-shadow);
+}
+
+.panel { backdrop-filter: blur(18px); }
+.stat-card, .course-card, .plan-card, .lesson-comment,
+.download-history-item, .subscription-record-card {
+  transition: transform 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+.course-card:hover, .plan-card:hover, .download-history-item:hover,
+.subscription-record-card:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+  box-shadow: 0 22px 48px rgba(4, 8, 20, .17);
+}
+
+.course-card { display: flex; flex-direction: column; }
+.course-art { min-height: 154px; }
+.course-thumbnail { width: 100%; height: 100%; object-fit: cover; }
+.course-body { display: flex; flex: 1; flex-direction: column; align-items: stretch; gap: 9px; }
+.course-body h3 { min-height: 0; margin: 0; line-height: 1.4; }
+.course-body > p { display: -webkit-box; overflow: hidden; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.course-body .continue-button { margin-top: auto; }
+.stats-grid { gap: 16px; }
+.stat-card { min-height: 168px; align-content: start; }
+
+.continue-button, .lesson-download-btn, .primary-button,
+.upgrade-card button, .security-dashboard button,
+.calls-page button, .text-button, .theme-button {
+  -webkit-tap-highlight-color: transparent;
+}
+.continue-button { min-height: 44px; padding: 10px 14px; font-size: 12px; }
+.text-button { min-height: 38px; padding: 8px 10px; border-radius: 9px; font-size: 12px; font-weight: 650; }
+.text-button:hover { background: var(--surface-highlight); }
+.primary-button, .upgrade-card button { min-height: 45px; border-radius: 11px; font-size: 12px; }
+
+.vidora .page-content input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+.vidora .page-content select,
+.vidora .page-content textarea {
+  border-radius: 11px;
+  color: var(--text);
+}
+.vidora .page-content input::placeholder,
+.vidora .page-content textarea::placeholder { color: color-mix(in srgb, var(--muted) 76%, transparent); }
+.vidora .page-content :is(input, select, textarea, button, a):focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--accent) 58%, white);
+  outline-offset: 3px;
+}
+.search-input { max-width: 560px; margin: 6px 0 12px; }
+.plan-comparison-scroll { border: 1px solid var(--border); border-radius: 14px; }
+.plan-comparison table { min-width: 560px; }
+.plan-comparison th, .plan-comparison td { padding: 13px 15px; }
+
+.downloads-page, .security-page, .calls-page { gap: 16px; }
+.downloads-overview, .downloads-courses-panel, .download-history-panel,
+.subscription-history-panel, .plan-comparison { border-radius: 20px; }
+.downloads-quota-grid { gap: 16px; }
+.quota-card { border-radius: 16px; }
+.download-history-item { border-radius: 15px; }
+.subscription-toolbar { padding: 14px 16px; border: 1px solid var(--border); border-radius: 15px; background: color-mix(in srgb, var(--panel) 84%, transparent); }
+.plans-grid { align-items: stretch; gap: 17px; }
+.plan-card { min-height: 320px; padding: 22px; }
+.plan-feature-list { line-height: 1.6; }
+.plan-feature-list li { align-items: flex-start; color: var(--text); font-size: 11px; line-height: 1.5; }
+.plan-feature-check { flex: 0 0 17px; }
+.plan-card .continue-button { margin-top: auto; }
+.plan-card { min-height: 390px; }
+.plan-card-featured { transform: translateY(-4px); }
+.plan-card-featured:hover { transform: translateY(-6px); }
+.plan-comparison tbody tr:nth-child(even) { background: color-mix(in srgb, var(--panel2) 42%, transparent); }
+.plan-comparison tbody td { font-variant-numeric: tabular-nums; }
+
+.watch-quota-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 200px);
+  align-items: center;
+  gap: 12px 18px;
+  margin: 0 0 14px;
+  padding: 13px 15px;
+  border: 1px solid color-mix(in srgb, var(--accent-cool) 25%, var(--border));
+  border-radius: 14px;
+  background: linear-gradient(105deg, color-mix(in srgb, var(--accent) 9%, var(--panel)), color-mix(in srgb, var(--accent-cool) 7%, var(--panel)));
+}
+.watch-quota-copy { display: grid; gap: 4px; min-width: 0; }
+.watch-quota-copy .downloads-kicker { margin: 0; }
+.watch-quota-copy strong { color: var(--text); font-size: 13px; }
+.watch-quota-copy small { color: var(--muted); font-size: 10px; }
+.watch-quota-bar progress { width: 100%; height: 8px; accent-color: var(--accent-cool); }
+.watch-quota-exhausted { border-color: rgba(248, 113, 113, .42); background: linear-gradient(105deg, rgba(248, 113, 113, .10), color-mix(in srgb, var(--panel) 88%, transparent)); }
+.watch-quota-exhausted .watch-quota-copy strong { color: #fca5a5; }
+
+.security-dashboard { gap: 16px; }
+.security-dashboard > .panel, .security-section { padding: 20px; border: 1px solid var(--border); border-radius: 17px; background: color-mix(in srgb, var(--panel) 91%, transparent); }
+.security-record { border-radius: 12px; }
+.security-dashboard .security-section > h2, .security-dashboard .security-section > h3 { font-size: 18px; }
+
+.calls-page .call-lobby { padding: clamp(20px, 3vw, 30px); border-radius: 21px; }
+.call-lobby-start, .call-lobby-join, .call-control-group { border-radius: 16px; }
+.calls-page .call-controls button, .calls-page .call-secondary-button,
+.calls-page .call-participant-actions button, .calls-page .call-chat-form button,
+.calls-page .call-emoji-shortcuts button { min-height: 42px; border-radius: 11px; }
+.calls-page .panel { border-radius: 18px; }
+.calls-page .call-participant { border-radius: 12px; transition: background 150ms ease; }
+.calls-page .call-participant:hover { background: color-mix(in srgb, var(--panel2) 52%, transparent); }
+
+.video-page-header { padding-bottom: 3px; }
+.video-player-wrapper { border-radius: 20px; }
+.video-page-comments > .panel { border-radius: 19px; }
+.lesson-row { padding: 17px 4px; }
+
+/* Keep the tracker as a focused page inside the workspace, not a second app shell. */
+.project-tracker {
+  min-height: auto !important;
+  margin: 0;
+  padding: clamp(18px, 3vw, 36px) !important;
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  background:
+    radial-gradient(ellipse at 88% 0%, rgba(45, 212, 191, .10), transparent 34rem),
+    radial-gradient(ellipse at 0% 36%, rgba(139, 92, 246, .17), transparent 38rem),
+    linear-gradient(145deg, #10192a, #0b1220 58%, #121226) !important;
+  box-shadow: var(--surface-shadow);
+  font-family: inherit !important;
+}
+.project-tracker-ambience { display: none !important; }
+.project-tracker > div:nth-child(2) { width: 100% !important; max-width: 1280px !important; }
+.project-tracker > div:nth-child(2) > div:nth-child(2) { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)) !important; }
+.project-tracker > div:nth-child(2) > div:nth-child(4) { grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)) !important; }
+.project-tracker input { max-width: 100%; min-height: 42px; }
+
+footer { margin-top: 40px; padding: 18px 0 8px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
+footer span { color: var(--text); }
+
+@media (max-width: 900px) {
+  .sidebar { width: 226px; }
+  .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .page-content { padding-right: 24px; padding-left: 24px; }
+}
+
+@media (max-width: 700px) {
+  .sidebar { width: 100%; padding: 11px 14px 9px; box-shadow: 0 10px 24px rgba(4, 9, 22, .08); }
+  .topbar { position: relative; min-height: 60px; padding: 9px 14px; }
+  .topbar-context > span { display: none; }
+  .topbar-context > strong { max-width: 34vw; font-size: 12px; }
+  .top-actions { width: auto; gap: 7px; }
+  .theme-button { min-height: 38px; padding: 8px 10px; font-size: 11px; }
+  .page-content { padding: 24px 16px 28px; }
+  .welcome-row { align-items: flex-start; }
+  .subpage { gap: 12px; }
+  .panel { padding: 17px; }
+  .stats-grid, .course-grid, .bottom-grid, .plans-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .plan-card { min-height: 290px; padding: 18px; }
+  .plan-card { min-height: 370px; }
+  .plan-card-featured { transform: none; }
+}
+
+@media (max-width: 520px) {
+  .topbar { align-items: flex-start; gap: 8px; }
+  .top-actions { flex-wrap: wrap; justify-content: flex-end; }
+  .theme-auto-btn { display: none; }
+  .page-content { padding-right: 14px; padding-left: 14px; }
+  .welcome-row h1, .subpage h1 { font-size: clamp(27px, 8vw, 34px); }
+  .stats-grid, .course-grid, .bottom-grid, .plans-grid { grid-template-columns: 1fr; }
+  .stat-card { min-height: 0; }
+  .course-art { min-height: 170px; }
+  .plan-card { min-height: 0; }
+  .watch-quota-bar { grid-template-columns: 1fr; }
+  .subscription-toolbar { align-items: stretch; flex-direction: column; }
+  .security-fields { grid-template-columns: 1fr; }
+  .project-tracker { padding: 16px !important; border-radius: 17px; }
+  .project-tracker > div:nth-child(2) { max-width: 100% !important; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stat-card, .course-card, .plan-card, .download-history-item,
+  .subscription-record-card, .calls-page .call-participant { transition: none !important; }
+  .stat-card:hover, .course-card:hover, .plan-card:hover,
+  .download-history-item:hover, .subscription-record-card:hover { transform: none; }
+}
+
+/* Clear, legible native menus in both the light workspace and video player. */
+.vidora .page-content select option {
+  color: var(--text);
+  background: var(--panel);
+}
+.vidora .page-content .vidora-player-actions select {
+  color: #f8fafc;
+  background: #121a2a;
+  border-color: #61708b;
+  color-scheme: dark;
+}
+.vidora .page-content .vidora-player-actions select option {
+  color: #f8fafc;
+  background: #111827;
+}
+.vidora .page-content .vidora-player-actions select:focus-visible {
+  border-color: #a78bfa;
+  outline: 2px solid #a78bfa;
+  outline-offset: 2px;
+}
+
+/* Course allowance is useful context, so keep it readable and actionable. */
+.download-quota-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 22px;
+  padding: 17px 20px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  border-radius: 16px;
+  background: linear-gradient(115deg, color-mix(in srgb, var(--accent) 9%, var(--panel)), var(--panel));
+}
+.download-quota-main { display: grid; gap: 5px; }
+.download-quota-label { color: var(--muted); font-size: 10px; font-weight: 800; letter-spacing: .13em; }
+.download-quota-main strong { color: var(--text); font-size: 16px; }
+.download-quota-main small { color: var(--danger, #dc2626); font-size: 12px; }
+.download-quota-plan { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 12px; }
+.download-quota-plan strong { padding: 7px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); color: var(--text); font-size: 11px; letter-spacing: .06em; }
+.download-quota-refresh,
+.comment-moderation-load-button {
+  min-height: 38px;
+  padding: 8px 13px;
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  color: var(--accent-strong, var(--accent));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 140ms ease, transform 140ms ease, border-color 140ms ease;
+}
+.download-quota-refresh:hover:not(:disabled),
+.comment-moderation-load-button:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 17%, var(--panel));
+}
+.download-quota-refresh:disabled,
+.comment-moderation-load-button:disabled { cursor: wait; opacity: .65; }
+
+@media (max-width: 600px) {
+  .download-quota-bar { align-items: flex-start; flex-direction: column; padding: 15px; }
+  .download-quota-plan { flex-wrap: wrap; }
+}
+
+/* A consistent violet, teal and sky palette across every workspace page. */
+.vidora .page-content .panel {
+  border-color: color-mix(in srgb, var(--accent) 16%, var(--border));
+  box-shadow: var(--surface-shadow);
+}
+.vidora.light .page-content .panel {
+  background:
+    radial-gradient(ellipse at 100% 0%, rgba(99, 102, 241, .065), transparent 29rem),
+    linear-gradient(145deg, #ffffff 0%, #fdfcff 62%, #f4fbff 100%);
+}
+.vidora:not(.light) .page-content .panel {
+  background:
+    radial-gradient(ellipse at 100% 0%, rgba(139, 92, 246, .13), transparent 30rem),
+    linear-gradient(145deg, #111827 0%, #111827 64%, #10212a 100%);
+}
+.vidora .page-content .security-section {
+  border-color: color-mix(in srgb, var(--accent) 17%, var(--border));
+  box-shadow: 0 12px 30px rgba(53, 64, 111, .07);
+}
+.vidora.light .page-content .security-section {
+  background: linear-gradient(135deg, #ffffff 0%, #fcfbff 70%, #f4fbff 100%);
+}
+.vidora:not(.light) .page-content .security-section {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--panel) 92%, #6952ce), var(--panel) 65%, #10212a);
+}
+
+.vidora .page-content .comments-toolbar {
+  border-color: color-mix(in srgb, var(--accent) 21%, var(--border));
+  background: linear-gradient(115deg, color-mix(in srgb, var(--accent) 7%, var(--panel2)), color-mix(in srgb, #14b8a6 5%, var(--panel2)));
+}
+.vidora .page-content .lesson-comment {
+  border-color: color-mix(in srgb, var(--accent) 18%, var(--border));
+  background: linear-gradient(145deg, color-mix(in srgb, var(--panel) 96%, var(--accent)), var(--panel) 72%, color-mix(in srgb, var(--panel) 96%, #14b8a6));
+  box-shadow: 0 10px 26px rgba(28, 39, 84, .07);
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+.vidora .page-content .lesson-comment:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+  box-shadow: 0 15px 32px rgba(28, 39, 84, .11);
+}
+.vidora .page-content .lesson-comment-reply {
+  border-left-color: color-mix(in srgb, #14b8a6 68%, var(--accent));
+}
+.vidora .page-content .comment-actions button {
+  transition: transform 140ms ease, background 140ms ease, border-color 140ms ease;
+}
+.vidora .page-content .comment-actions button:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+.vidora .page-content #preferred-language:focus-visible {
+  border-color: #8b5cf6;
+  box-shadow: 0 0 0 4px rgba(139, 92, 246, .15);
+}
+
+.mention-notifications .notification-popover {
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border));
+  background:
+    radial-gradient(ellipse at 100% 0%, rgba(99, 102, 241, .10), transparent 18rem),
+    var(--panel);
+  box-shadow: 0 20px 48px rgba(24, 32, 66, .22);
+}
+.notification-popover > div:first-child {
+  padding-bottom: 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 16%, var(--border));
+}
+.notification-card {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+  border-radius: 12px;
+  background: linear-gradient(120deg, var(--panel2), color-mix(in srgb, var(--panel2) 93%, var(--accent)));
+  transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+.notification-card.is-unread {
+  border-left-color: #6366f1;
+  background: linear-gradient(120deg, color-mix(in srgb, #6366f1 10%, var(--panel2)), color-mix(in srgb, #14b8a6 6%, var(--panel2)));
+}
+.notification-card:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  box-shadow: 0 8px 20px rgba(25, 35, 72, .12);
+}
+.notifications-empty {
+  display: grid;
+  justify-items: center;
+  gap: 7px;
+  margin: 14px 0 4px;
+  padding: 24px 18px;
+  border: 1px solid color-mix(in srgb, var(--accent) 17%, var(--border));
+  border-radius: 14px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 8%, var(--panel)), color-mix(in srgb, #14b8a6 7%, var(--panel)));
+  color: var(--text);
+  text-align: center;
+}
+.notifications-empty-icon { color: var(--accent); font-size: 22px; }
+.notifications-empty strong { font-size: 13px; }
+.notifications-empty p { max-width: 330px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+
+@media (prefers-reduced-motion: reduce) {
+  .vidora .page-content .lesson-comment,
+  .vidora .page-content .comment-actions button,
+  .notification-card { transition: none !important; }
+  .vidora .page-content .lesson-comment:hover,
+  .vidora .page-content .comment-actions button:hover,
+  .notification-card:hover { transform: none; }
+}

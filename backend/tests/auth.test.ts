@@ -28,17 +28,29 @@ const { prismaMock } = vi.hoisted(() => ({
       update: vi.fn(),
       updateMany: vi.fn(),
     },
+    session: {
+      create: vi.fn(),
+      findUnique: vi.fn(),
+      findMany: vi.fn(),
+      update: vi.fn(),
+      updateMany: vi.fn(),
+      deleteMany: vi.fn(),
+    },
   },
 }));
 
 const { sendLoginOtpMock } = vi.hoisted(() => ({ sendLoginOtpMock: vi.fn() }));
 
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
-vi.mock("../src/services/email.service.js", () => ({ sendLoginOtp: sendLoginOtpMock }));
+vi.mock("../src/services/email.service.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/services/email.service.js")>()),
+  sendLoginOtp: sendLoginOtpMock,
+}));
 
 import { getLoginTheme, loginUser, registerUser, verifyLoginOtp } from "../src/services/auth.service.js";
 import { requireAuth } from "../src/middleware/auth.js";
 import authRoutes from "../src/routes/auth.routes.js";
+import { OtpEmailDeliveryError } from "../src/services/email.service.js";
 
 const TEST_SECRET = "test-secret-for-authentication-tests-only-32";
 const TEST_PASSWORD = "correct horse battery staple";
@@ -47,6 +59,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   process.env.JWT_SECRET = TEST_SECRET;
   process.env.NODE_ENV = "test";
+  delete process.env.DEV_OTP_ENABLED;
+  delete process.env.DEV_OTP_RECIPIENT;
   sendLoginOtpMock.mockResolvedValue(undefined);
   prismaMock.loginRecord.count.mockResolvedValue(0);
   prismaMock.loginRecord.findFirst.mockResolvedValue(null);
@@ -56,6 +70,26 @@ beforeEach(() => {
   prismaMock.trustedDevice.update.mockResolvedValue({});
   prismaMock.loginChallenge.updateMany.mockResolvedValue({ count: 1 });
   prismaMock.loginChallenge.update.mockResolvedValue({});
+  prismaMock.session.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
+    id: "mock-session-id",
+    userId: data.userId ?? "user-1",
+    ipAddress: data.ipAddress ?? null,
+    userAgent: data.userAgent ?? null,
+    browser: data.browser ?? null,
+    operatingSystem: data.operatingSystem ?? null,
+    deviceType: data.deviceType ?? null,
+    createdAt: new Date(),
+    lastSeenAt: new Date(),
+    expiresAt: new Date(Date.now() + 3600_000),
+    revokedAt: null,
+  }));
+  prismaMock.session.findUnique.mockResolvedValue({
+    id: "mock-session-id",
+    userId: "user-1",
+    revokedAt: null,
+    expiresAt: new Date(Date.now() + 3600_000),
+    lastSeenAt: new Date(),
+  });
 });
 
 describe("authentication", () => {
@@ -65,13 +99,15 @@ describe("authentication", () => {
     expect(getLoginTheme("AUTO")).toBe("DARK");
   });
 
-  it("keeps password and OTP verification required without returning the code", async () => {
+  it("keeps new-device OTP verification required and sends to the registered email", async () => {
     const user = {
       id: "local-user", name: "Local Learner", email: "local@example.test",
       passwordHash: await bcrypt.hash(TEST_PASSWORD, 12), plan: "FREE", theme: "AUTO",
     };
     prismaMock.user.findUnique.mockResolvedValue(user);
     prismaMock.loginChallenge.create.mockResolvedValue({ id: "local-challenge" });
+    process.env.NODE_ENV = "production";
+    process.env.DEV_OTP_ENABLED = "true";
 
     const result = await loginUser({ email: user.email, password: TEST_PASSWORD });
 
@@ -102,6 +138,92 @@ describe("authentication", () => {
     expect(response.body.data).toMatchObject({ verificationRequired: true, challengeId: "http-challenge" });
     expect(JSON.stringify(response.body)).not.toMatch(/\b\d{6}\b/u);
     expect(response.body.data).not.toHaveProperty("token");
+    expect(sendLoginOtpMock).toHaveBeenCalledWith(user.email, user.name, expect.stringMatching(/^\d{6}$/u));
+  });
+
+  it("returns the authenticated user's current email and role from the profile endpoint", async () => {
+    const profile = {
+      id: "profile-admin",
+      name: "Profile Admin",
+      username: "profile_admin",
+      email: "profile-admin@example.test",
+      plan: "FREE",
+      role: "ADMIN",
+    };
+    prismaMock.user.findUnique.mockResolvedValue(profile);
+    prismaMock.session.findUnique.mockResolvedValue({
+      id: "mock-session-id",
+      userId: profile.id,
+      revokedAt: null,
+      expiresAt: new Date(Date.now() + 3600_000),
+      lastSeenAt: new Date(),
+    });
+    const token = jwt.sign({ sub: profile.id, sid: "mock-session-id" }, TEST_SECRET);
+    const app = express();
+    app.use(express.json());
+    app.use("/auth", authRoutes);
+
+    const response = await request(app)
+      .get("/auth/me")
+      .set("Authorization", `Bearer ${token}`);
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.user).toEqual(profile);
+    expect(prismaMock.user.findUnique).toHaveBeenCalledWith({
+      where: { id: profile.id },
+      select: { id: true, name: true, username: true, email: true, plan: true, role: true },
+    });
+  });
+
+  it("requires authentication before returning the current profile", async () => {
+    const app = express();
+    app.use("/auth", authRoutes);
+
+    const response = await request(app).get("/auth/me");
+
+    expect(response.status).toBe(401);
+    expect(prismaMock.user.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("keeps OTP verification mandatory in production when DEV_OTP_ENABLED is true", async () => {
+    const user = {
+      id: "production-user", name: "Production Learner", email: "production@example.test",
+      passwordHash: await bcrypt.hash(TEST_PASSWORD, 12), plan: "FREE", theme: "AUTO",
+    };
+    process.env.NODE_ENV = "production";
+    process.env.DEV_OTP_ENABLED = "true";
+    prismaMock.user.findUnique.mockResolvedValue(user);
+    prismaMock.loginChallenge.create.mockResolvedValue({ id: "production-challenge" });
+    sendLoginOtpMock.mockResolvedValue({ deliveredTo: user.email });
+
+    const result = await loginUser({ email: user.email, password: TEST_PASSWORD });
+
+    expect(result).toMatchObject({ verificationRequired: true, challengeId: "production-challenge" });
+    expect(result).not.toHaveProperty("token");
+    expect(JSON.stringify(result)).not.toMatch(/\b\d{6}\b/u);
+    expect(result).not.toHaveProperty("code");
+    expect(sendLoginOtpMock).toHaveBeenCalledWith(user.email, user.name, expect.stringMatching(/^\d{6}$/u));
+  });
+
+  it("returns a sanitized SMTP authentication error without exposing SMTP details or the OTP", async () => {
+    const user = {
+      id: "smtp-auth-user", name: "SMTP Learner", email: "smtp-auth@example.test",
+      passwordHash: await bcrypt.hash(TEST_PASSWORD, 12), plan: "FREE", theme: "AUTO",
+    };
+    prismaMock.user.findUnique.mockResolvedValue(user);
+    prismaMock.loginChallenge.create.mockResolvedValue({ id: "smtp-auth-challenge" });
+    prismaMock.loginChallenge.delete.mockResolvedValue({});
+    sendLoginOtpMock.mockRejectedValue(new OtpEmailDeliveryError("OTP_SMTP_AUTH_FAILED"));
+    const app = express();
+    app.use(express.json());
+    app.use("/auth", authRoutes);
+
+    const response = await request(app).post("/auth/login").send({ email: user.email, password: TEST_PASSWORD });
+
+    expect(response.status).toBe(503);
+    expect(response.body.message).toContain("could not authenticate");
+    expect(JSON.stringify(response.body)).not.toMatch(/EAUTH|mock-app-password|\b\d{6}\b/u);
+    expect(response.body).not.toHaveProperty("data.token");
   });
 
   it("returns 503 when OTP delivery is unavailable instead of issuing a login token", async () => {
@@ -112,7 +234,7 @@ describe("authentication", () => {
     prismaMock.user.findUnique.mockResolvedValue(user);
     prismaMock.loginChallenge.create.mockResolvedValue({ id: "delivery-challenge" });
     prismaMock.loginChallenge.delete.mockResolvedValue({});
-    sendLoginOtpMock.mockRejectedValue(new Error("OTP_EMAIL_NOT_CONFIGURED"));
+    sendLoginOtpMock.mockRejectedValue(new OtpEmailDeliveryError("OTP_EMAIL_NOT_CONFIGURED"));
     const app = express();
     app.use(express.json());
     app.use("/auth", authRoutes);
@@ -171,7 +293,7 @@ describe("authentication", () => {
   it("rejects expired, exhausted, and replayed OTP challenges", async () => {
     const user = {
       id: "otp-safety-user", name: "OTP Learner", email: "otp-safety@example.test",
-      passwordHash: await bcrypt.hash(TEST_PASSWORD, 12), plan: "FREE", theme: "AUTO",
+      passwordHash: await bcrypt.hash(TEST_PASSWORD, 12), plan: "FREE", theme: "LIGHT",
     };
     prismaMock.user.findUnique.mockResolvedValue(user);
     prismaMock.loginChallenge.create.mockResolvedValue({ id: "single-use-challenge" });
@@ -189,6 +311,8 @@ describe("authentication", () => {
       .mockResolvedValueOnce({ count: 0 }); // verifyLoginOtp #2: replay rejected
 
     const verified = await verifyLoginOtp({ challengeId: login.challengeId, code, trustDevice: false });
+    expect(verified.themePreference).toBe("LIGHT");
+    expect(verified.theme).toBe("LIGHT");
     expect(jwt.verify(verified.token, TEST_SECRET)).toMatchObject({ sub: user.id });
     await expect(verifyLoginOtp({ challengeId: login.challengeId, code, trustDevice: false })).rejects.toThrow("OTP_CHALLENGE_INVALID");
 
@@ -198,7 +322,9 @@ describe("authentication", () => {
     await expect(verifyLoginOtp({ challengeId: login.challengeId, code, trustDevice: false })).rejects.toThrow("OTP_CHALLENGE_INVALID");
   });
 
-  it("hashes the registration password and requires OTP before returning a token", async () => {
+  it("sends registration OTP to the entered address and requires verification", async () => {
+    process.env.NODE_ENV = "development";
+    process.env.DEV_OTP_ENABLED = "true";
     let storedUser: Record<string, unknown> | null = null;
     let storedChallenge: Record<string, unknown> | null = null;
     prismaMock.user.findUnique.mockImplementation(async ({ where }: { where: { email: string } }) =>
@@ -261,7 +387,7 @@ describe("authentication", () => {
     const users = new Map<string, Record<string, unknown>>();
     let nextUserId = 0;
     let nextChallengeId = 0;
-    const deliveryError = new Error("OTP_EMAIL_NOT_CONFIGURED");
+    const deliveryError = new OtpEmailDeliveryError("OTP_RECIPIENT_REJECTED", 403);
     prismaMock.user.findUnique.mockImplementation(async ({ where }: { where: { email: string } }) =>
       users.get(where.email) ?? null,
     );
@@ -293,6 +419,80 @@ describe("authentication", () => {
     expect(retryResult).toMatchObject({ verificationRequired: true, challengeId: "challenge-2" });
     expect([...users.values()]).toHaveLength(1);
     expect([...users.values()][0].id).toBe("user-2");
+  });
+
+  it("returns a useful sanitized recipient error and removes the pending registration", async () => {
+    const user = {
+      id: "resend-user", name: "Resend Learner", username: "resend_learner", email: "resend@example.test",
+      passwordHash: await bcrypt.hash(TEST_PASSWORD, 12), plan: "FREE", theme: "AUTO", createdAt: new Date(),
+    };
+    prismaMock.user.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce(user);
+    prismaMock.user.create.mockResolvedValue(user);
+    prismaMock.user.deleteMany.mockResolvedValue({ count: 1 });
+    prismaMock.loginChallenge.create.mockResolvedValue({ id: "resend-challenge" });
+    prismaMock.loginChallenge.delete.mockResolvedValue({});
+    sendLoginOtpMock.mockRejectedValue(new OtpEmailDeliveryError("OTP_RECIPIENT_REJECTED", 403));
+    const app = express();
+    app.use(express.json());
+    app.use("/auth", authRoutes);
+
+    const response = await request(app).post("/auth/register").send({
+      name: user.name, email: user.email, password: TEST_PASSWORD,
+    });
+
+    expect(response.status).toBe(502);
+    expect(response.body.message).toContain("rejected this recipient");
+    expect(response.body.message).toContain("will not redirect OTPs");
+    expect(JSON.stringify(response.body)).not.toMatch(/\b\d{6}\b/u);
+    expect(prismaMock.user.deleteMany).toHaveBeenCalledWith({ where: { id: user.id } });
+  });
+
+  it("allows only a password-matched existing unverified account to retry OTP delivery", async () => {
+    const user = {
+      id: "unverified-user", name: "Retry Learner", username: "retry_learner", email: "retry-existing@example.test",
+      passwordHash: await bcrypt.hash(TEST_PASSWORD, 12), plan: "FREE", theme: "AUTO", createdAt: new Date(),
+    };
+    prismaMock.user.findUnique.mockResolvedValue(user);
+    prismaMock.loginRecord.findFirst.mockResolvedValue(null);
+    prismaMock.loginChallenge.create.mockResolvedValue({ id: "retry-existing-challenge" });
+    const deliveryError = new OtpEmailDeliveryError("OTP_RECIPIENT_REJECTED", 403);
+    sendLoginOtpMock.mockRejectedValueOnce(deliveryError).mockResolvedValueOnce({ deliveredTo: user.email });
+
+    await expect(registerUser({
+      name: user.name, email: user.email, password: "incorrect password",
+    })).rejects.toThrow("EMAIL_ALREADY_REGISTERED");
+    expect(sendLoginOtpMock).not.toHaveBeenCalled();
+
+    await expect(registerUser({
+      name: user.name, email: user.email, password: TEST_PASSWORD,
+    })).rejects.toBe(deliveryError);
+    expect(prismaMock.user.deleteMany).not.toHaveBeenCalled();
+
+    const result = await registerUser({
+      name: user.name, email: user.email, password: TEST_PASSWORD,
+    });
+
+    expect(result).toMatchObject({ verificationRequired: true, challengeId: "retry-existing-challenge" });
+    expect(result).not.toHaveProperty("token");
+    expect(prismaMock.user.create).not.toHaveBeenCalled();
+    expect(prismaMock.user.deleteMany).not.toHaveBeenCalled();
+    expect(sendLoginOtpMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not allow registration retry to replace an already verified account", async () => {
+    const user = {
+      id: "verified-user", name: "Verified Learner", email: "verified@example.test",
+      passwordHash: await bcrypt.hash(TEST_PASSWORD, 12), plan: "FREE", theme: "AUTO",
+    };
+    prismaMock.user.findUnique.mockResolvedValue(user);
+    prismaMock.loginRecord.findFirst.mockResolvedValue({ id: "verified-login" });
+
+    await expect(registerUser({
+      name: user.name, email: user.email, password: TEST_PASSWORD,
+    })).rejects.toThrow("EMAIL_ALREADY_REGISTERED");
+
+    expect(sendLoginOtpMock).not.toHaveBeenCalled();
+    expect(prismaMock.user.create).not.toHaveBeenCalled();
   });
 
   it("preserves the OTP delivery error if registration cleanup fails", async () => {
@@ -346,7 +546,7 @@ describe("authentication", () => {
       .set("Authorization", "Bearer invalid-token");
     expect(invalid.status).toBe(401);
 
-    const token = jwt.sign({ sub: "user-1" }, TEST_SECRET);
+    const token = jwt.sign({ sub: "user-1", sid: "mock-session-id" }, TEST_SECRET);
     const authenticated = await request(app)
       .get("/protected")
       .set("Authorization", `Bearer ${token}`);

@@ -1,3 +1,4 @@
+import type { VideoQualityOption } from "../components/video/playbackControls";
 
 const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim();
 export const API_BASE_URL = (configuredApiBaseUrl || "http://localhost:5000/api/v1").replace(/\/+$/u, "");
@@ -9,9 +10,14 @@ export interface CourseLesson {
   durationSec: number;
   position: number;
   videoUrl?: string | null;
+  qualities?: VideoQualityOption[];
+  previewThumbnailUrlTemplate?: string | null;
+  hasStaticThumbnails?: boolean;
   downloadAvailable?: boolean;
   youtubeVideoId?: string | null;
+  youtubeVerified?: boolean;
   externalLearningUrl?: string | null;
+  fileSizeBytes?: number | null;
 }
 
 export interface Course {

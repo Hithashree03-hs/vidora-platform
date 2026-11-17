@@ -1,0 +1,99 @@
+WEBVTT
+
+NOTE Narration captions aligned to the audio for UI/UX Design Fundamentals — Wireframes and Prototypes
+
+1
+00:00:00.326 --> 00:00:04.130
+Welcome back to UI/UX Design Fundamentals on Vidora.
+
+2
+00:00:05.229 --> 00:00:10.241
+In this lesson, we will explore wireframes and prototypes: the bridge
+
+3
+00:00:10.241 --> 00:00:13.431
+between initial research and interactive digital products.
+
+4
+00:00:14.498 --> 00:00:19.081
+You will learn how to design intuitive screen layouts and validate user
+
+5
+00:00:19.081 --> 00:00:19.463
+flows.
+
+6
+00:00:21.040 --> 00:00:23.035
+Wireframing occurs in stages.
+
+7
+00:00:24.085 --> 00:00:28.811
+We begin with low-fidelity sketches and grayscale block diagrams to align
+
+8
+00:00:28.811 --> 00:00:30.958
+on layout and information hierarchy.
+
+9
+00:00:32.061 --> 00:00:36.516
+As confidence grows, we transition into high-fidelity wireframes and
+
+10
+00:00:36.516 --> 00:00:40.476
+clickable prototypes to simulate the real user experience.
+
+11
+00:00:42.080 --> 00:00:45.805
+Effective wireframes rely on deliberate visual hierarchy.
+
+12
+00:00:46.903 --> 00:00:51.044
+By applying proven reading patterns, generous whitespace, and consistent
+
+13
+00:00:51.044 --> 00:00:56.565
+grid systems, you guide the user's attention seamlessly to key calls to
+
+14
+00:00:56.565 --> 00:00:58.865
+action without causing cognitive fatigue.
+
+15
+00:01:00.523 --> 00:01:03.765
+A prototype is a simulation of the finished product.
+
+16
+00:01:04.826 --> 00:01:08.673
+By connecting wireframes with transitions and micro-interactions, you can
+
+17
+00:01:08.673 --> 00:01:13.374
+place a realistic product model in front of real users, uncovering
+
+18
+00:01:13.374 --> 00:01:17.648
+friction points and validating navigation flows before writing a single
+
+19
+00:01:17.648 --> 00:01:19.358
+line of frontend code.
+
+20
+00:01:20.919 --> 00:01:26.003
+To conclude this lesson: wireframes and prototypes empower you to design
+
+21
+00:01:26.003 --> 00:01:28.777
+with intentionality and validate assumptions early.
+
+22
+00:01:29.905 --> 00:01:36.971
+In our next lesson, we will put our prototypes to the test with real users
+
+23
+00:01:36.971 --> 00:01:38.855
+in Usability and Testing.
+
+24
+00:01:39.795 --> 00:01:40.200
+Thank you for learning with Vidora!

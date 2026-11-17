@@ -61,3 +61,16 @@ function createYouTubePlayerVars(origin: string) {
     playsinline: "1",
   };
 }
+
+export const VERIFIED_YOUTUBE_LESSON_MIRRORS: Readonly<Record<string, string>> = Object.freeze({});
+
+export function isVerifiedMatchingYouTubeVideo(
+  lessonId: string | null | undefined,
+  youtubeVideoId: string | null | undefined,
+  backendVerified?: boolean,
+): boolean {
+  if (backendVerified === true) return true;
+  if (backendVerified === false) return false;
+  if (!lessonId || !youtubeVideoId) return false;
+  return VERIFIED_YOUTUBE_LESSON_MIRRORS[lessonId] === youtubeVideoId;
+}

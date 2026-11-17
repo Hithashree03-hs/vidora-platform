@@ -3,10 +3,10 @@ import jwt from "jsonwebtoken";
 
 const { prismaMock } = vi.hoisted(() => ({
   prismaMock: {
-    download: { findFirst: vi.fn(), update: vi.fn(), count: vi.fn() },
+    download: { findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn(), count: vi.fn() },
     enrollment: { findUnique: vi.fn() },
     user: { findUnique: vi.fn() },
-    subscription: { findFirst: vi.fn() },
+    subscription: { findMany: vi.fn() },
   },
 }));
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
@@ -36,8 +36,9 @@ describe("signed download authorization", () => {
     prismaMock.download.findFirst.mockResolvedValue(record);
     prismaMock.enrollment.findUnique.mockResolvedValue({ id: "enrollment-1" });
     prismaMock.user.findUnique.mockResolvedValue({ id: "user-1", plan: "FREE" });
-    prismaMock.subscription.findFirst.mockResolvedValue(null);
+    prismaMock.subscription.findMany.mockResolvedValue([]);
     prismaMock.download.count.mockResolvedValue(0);
+    prismaMock.download.updateMany.mockResolvedValue({ count: 1 });
     fetchMock.mockResolvedValue(new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.close(); } }), {
       status: 200, headers: { "content-type": "video/mp4" },
     }));
@@ -81,6 +82,43 @@ describe("signed download authorization", () => {
     expect(result).toMatchObject({ title: "Lesson one", downloadId: "download-1" });
   });
 
+  it("keeps paid download access after cancellation until the subscription expiry date", async () => {
+    prismaMock.download.findFirst.mockResolvedValueOnce({
+      ...record,
+      lesson: { ...record.lesson, course: { published: true, minimumPlan: "GOLD" } },
+    });
+    prismaMock.subscription.findMany.mockResolvedValueOnce([{
+      plan: "GOLD",
+      status: "CANCELLED",
+      expiresAt: new Date(Date.now() + 86_400_000),
+      razorpayOrderId: "order-paid",
+      razorpayPaymentId: "payment-paid",
+      invoiceNumber: "VID-20261115-TEST",
+    }]);
+
+    await expect(getAuthorizedDownload(signedToken())).resolves.toMatchObject({ downloadId: "download-1" });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("blocks paid-only downloads after a cancelled subscription has expired", async () => {
+    prismaMock.download.findFirst.mockResolvedValueOnce({
+      ...record,
+      lesson: { ...record.lesson, course: { published: true, minimumPlan: "GOLD" } },
+    });
+    prismaMock.user.findUnique.mockResolvedValueOnce({ id: "user-1", plan: "GOLD" });
+    prismaMock.subscription.findMany.mockResolvedValueOnce([{
+      plan: "GOLD",
+      status: "CANCELLED",
+      expiresAt: new Date(Date.now() - 86_400_000),
+      razorpayOrderId: "order-paid",
+      razorpayPaymentId: "payment-paid",
+      invoiceNumber: "VID-20261115-TEST",
+    }]);
+
+    await expect(getAuthorizedDownload(signedToken())).rejects.toMatchObject<Partial<DownloadLimitError>>({ statusCode: 403 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("stops before upstream fetch when the current enrollment is missing", async () => {
     prismaMock.enrollment.findUnique.mockResolvedValue(null);
     await expect(getAuthorizedDownload(signedToken())).rejects.toMatchObject<Partial<DownloadLimitError>>({ statusCode: 403 });
@@ -90,6 +128,34 @@ describe("signed download authorization", () => {
   it("stops before upstream fetch when the host is outside the exact allowlist", async () => {
     process.env.DOWNLOAD_ALLOWED_HOSTS = "example.test";
     await expect(getAuthorizedDownload(signedToken())).rejects.toMatchObject<Partial<DownloadLimitError>>({ statusCode: 502 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("marks an authorization failed when the allowed video URL is unavailable", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("fetch failed"));
+
+    await expect(getAuthorizedDownload(signedToken())).rejects.toMatchObject<Partial<DownloadLimitError>>({
+      statusCode: 502,
+      message: "The course video is temporarily unavailable.",
+    });
+
+    expect(prismaMock.download.updateMany).toHaveBeenCalledWith({
+      where: { id: "download-1", status: { in: ["AUTHORIZED", "STREAMING"] } },
+      data: { status: "FAILED" },
+    });
+  });
+
+  it("enforces simultaneous download limit when active streaming streams exceed threshold", async () => {
+    // FREE plan allows 1 simultaneous download. If 1 is already streaming:
+    prismaMock.download.count
+      .mockResolvedValueOnce(0) // count today
+      .mockResolvedValueOnce(0) // count month
+      .mockResolvedValueOnce(1); // activeStreams count
+
+    await expect(getAuthorizedDownload(signedToken())).rejects.toMatchObject<Partial<DownloadLimitError>>({
+      statusCode: 429,
+      message: expect.stringContaining("simultaneous active download"),
+    });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

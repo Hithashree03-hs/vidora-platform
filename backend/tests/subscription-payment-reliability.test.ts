@@ -145,6 +145,19 @@ describe("subscription payment reliability", () => {
     expect(razorpayMock.fetchRazorpayPayment).not.toHaveBeenCalled();
   });
 
+  it("rejects a different payment ID for an already-active subscription", async () => {
+    prismaMock.subscription.findFirst.mockResolvedValue({
+      ...baseSubscription,
+      status: SubscriptionStatus.ACTIVE,
+      razorpayPaymentId: "payment-original",
+    });
+
+    await expect(verifySubscriptionPayment("user-1", "subscription-1", "order-1", "payment-other", "valid-signature"))
+      .rejects.toThrow("SUBSCRIPTION_ALREADY_ACTIVATED");
+    expect(razorpayMock.fetchRazorpayPayment).not.toHaveBeenCalled();
+    expect(prismaMock.$transaction).not.toHaveBeenCalled();
+  });
+
   it("recovers a captured payment through the trusted webhook service path", async () => {
     const result = await recoverSubscriptionPayment("order-1", "payment-1");
     expect(result).toMatchObject({ activatedNow: true, paymentId: "payment-1" });

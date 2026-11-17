@@ -3,7 +3,7 @@ import { formatDownloadStatus } from "./DownloadHistory";
 
 describe("download history status labels", () => {
   it.each([
-    ["AUTHORIZED", "Authorized"],
+    ["AUTHORIZED", "Ready to download"],
     ["STREAMING", "Downloading"],
     ["COMPLETED", "Completed"],
     ["FAILED", "Failed"],

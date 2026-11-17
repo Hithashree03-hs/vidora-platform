@@ -5,19 +5,24 @@ const { prismaMock } = vi.hoisted(() => ({
     course: { findMany: vi.fn() },
     lesson: { findFirst: vi.fn(), findUnique: vi.fn() },
     enrollment: { findUnique: vi.fn(), findMany: vi.fn() },
-    subscription: { findFirst: vi.fn() },
+    subscription: { findFirst: vi.fn(), findMany: vi.fn() },
     user: { findUnique: vi.fn() },
     download: {
       count: vi.fn(), create: vi.fn(), findFirst: vi.fn(), update: vi.fn(),
     },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(),
   },
 }));
 
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
+vi.mock("../src/services/watch-usage.service.js", () => ({
+  getWatchUsageForUser: vi.fn().mockResolvedValue({ plan: "FREE", watchedSeconds: 0, limitSeconds: 7200, remainingSeconds: 7200, nextResetTime: new Date(Date.now() + 86_400_000).toISOString() }),
+  recordWatchActivity: vi.fn(),
+}));
 
 import jwt from "jsonwebtoken";
-import { CourseAccessError, getAuthorizedLessonStream, getEnrolledCourse, getPublishedCourses } from "../src/services/course.service.js";
+import { CourseAccessError, getAuthorizedLessonStream, getEffectiveUserPlan, getEnrolledCourse, getPublishedCourses } from "../src/services/course.service.js";
 import { DownloadLimitError, recordLessonDownload } from "../src/services/download.service.js";
 
 const TEST_SECRET = "test-secret-for-media-source-coverage-32-characters";
@@ -27,10 +32,12 @@ beforeEach(() => {
   process.env.JWT_SECRET = TEST_SECRET;
   process.env.API_PUBLIC_URL = "http://localhost:5000";
   process.env.DOWNLOAD_ALLOWED_HOSTS = "media.example.test";
+  prismaMock.subscription.findMany.mockResolvedValue([]);
   prismaMock.subscription.findFirst.mockResolvedValue(null);
   prismaMock.enrollment.findUnique.mockResolvedValue({ id: "enrollment-1" });
   prismaMock.enrollment.findMany.mockResolvedValue([]);
   prismaMock.course.findMany.mockResolvedValue([]);
+  prismaMock.$queryRaw.mockResolvedValue([]);
   prismaMock.lesson.findUnique.mockResolvedValue({
     id: "lesson-1", title: "Introduction to UI/UX", videoUrl: null,
     course: { id: "course-1", published: true, minimumPlan: "FREE" },
@@ -45,6 +52,46 @@ beforeEach(() => {
 });
 
 describe("lesson media availability", () => {
+  it("blocks a fixed remote source for a limited plan when no lower rendition exists", async () => {
+    prismaMock.lesson.findFirst.mockResolvedValue({
+      id: "lesson-1", title: "Introduction to UI/UX", videoUrl: "https://media.example.test/sample.mp4",
+      courseId: "course-1", course: { minimumPlan: "FREE" },
+    });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const token = jwt.sign({ kind: "lesson-stream", userId: "user-1", lessonId: "lesson-1" }, TEST_SECRET);
+      await expect(getAuthorizedLessonStream(token)).rejects.toMatchObject({
+        message: "This fixed-source video needs a plan-compatible rendition before it can stream on your plan.",
+        statusCode: 503,
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not treat a DEMO row as the effective plan in production", async () => {
+    const previousNodeEnv = process.env.NODE_ENV;
+    const previousDemoFlag = process.env.DEMO_PAYMENTS_ENABLED;
+    process.env.NODE_ENV = "production";
+    process.env.DEMO_PAYMENTS_ENABLED = "true";
+    prismaMock.subscription.findMany.mockResolvedValue([{
+      plan: "GOLD", status: "ACTIVE", expiresAt: new Date(Date.now() + 60_000),
+      razorpayOrderId: null, razorpayPaymentId: null, invoiceNumber: "DEMO-123-ABC",
+    }]);
+
+    try {
+      await expect(getEffectiveUserPlan("user-1")).resolves.toBe("FREE");
+    } finally {
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previousNodeEnv;
+      if (previousDemoFlag === undefined) delete process.env.DEMO_PAYMENTS_ENABLED;
+      else process.env.DEMO_PAYMENTS_ENABLED = previousDemoFlag;
+    }
+  });
+
   it("returns missing lesson media as unavailable to the enrolled player", async () => {
     prismaMock.enrollment.findUnique.mockResolvedValue({
       id: "enrollment-1",
@@ -214,6 +261,10 @@ describe("lesson media availability", () => {
   it("permits playback to continue beyond 30 seconds without aborting once headers resolve", async () => {
     vi.useFakeTimers();
     try {
+      prismaMock.subscription.findMany.mockResolvedValue([{
+        plan: "GOLD", status: "ACTIVE", expiresAt: new Date(Date.now() + 60_000),
+        razorpayOrderId: "order_gold_stream", razorpayPaymentId: "pay_gold_stream", invoiceNumber: "VID-GOLD-STREAM",
+      }]);
       prismaMock.lesson.findFirst.mockResolvedValue({
         id: "lesson-1", title: "Introduction to UI/UX", videoUrl: "https://media.example.test/sample.mp4",
         courseId: "course-1", course: { minimumPlan: "FREE" },
@@ -252,6 +303,10 @@ describe("lesson media availability", () => {
   it("times out upstream connection if headers take longer than 30 seconds", async () => {
     vi.useFakeTimers();
     try {
+      prismaMock.subscription.findMany.mockResolvedValue([{
+        plan: "GOLD", status: "ACTIVE", expiresAt: new Date(Date.now() + 60_000),
+        razorpayOrderId: "order_gold_timeout", razorpayPaymentId: "pay_gold_timeout", invoiceNumber: "VID-GOLD-TIMEOUT",
+      }]);
       prismaMock.lesson.findFirst.mockResolvedValue({
         id: "lesson-1", title: "Introduction to UI/UX", videoUrl: "https://media.example.test/sample.mp4",
         courseId: "course-1", course: { minimumPlan: "FREE" },

@@ -1,0 +1,71 @@
+WEBVTT
+
+NOTE Spoken narration captions for Python Programming Masterclass - Python Basics
+
+1
+00:00:00.322 --> 00:00:03.719
+Welcome to the Python Programming Masterclass on Vidora.
+
+2
+00:00:04.832 --> 00:00:06.006
+In this first lesson,
+
+3
+00:00:06.277 --> 00:00:10.905
+we establish your foundations: understanding Python's design philosophy,
+
+4
+00:00:11.218 --> 00:00:16.528
+mastering variables and primitive data types,
+
+5
+00:00:18.241 --> 00:00:22.602
+and writing robust control flow logic.
+
+6
+00:00:23.707 --> 00:00:29.228
+In Python, variables are references to objects stored in memory.
+
+7
+00:00:30.267 --> 00:00:37.111
+We work with fundamental primitives like integers, floats, booleans, and strings.
+
+8
+00:00:38.683 --> 00:00:43.259
+With modern f-strings, injecting expressions directly into text is both intuitive and highly performant.
+
+9
+00:00:44.298 --> 00:00:50.098
+Logic branching in Python uses if, elif, and else statements.
+
+10
+00:00:51.178 --> 00:00:57.870
+Because indentation defines code blocks, your logic stays visually clear and structured.
+
+11
+00:00:59.438 --> 00:01:02.782
+Python evaluates truthiness naturally, allowing you to write expressive conditions without boilerplate.
+
+12
+00:01:03.823 --> 00:01:11.376
+Iterating through collections is where Python truly shines.
+
+13
+00:01:12.409 --> 00:01:18.108
+The for-in loop traverses lists effortlessly, while the enumerate function provides clean access to item indexes.
+
+14
+00:01:19.716 --> 00:01:23.373
+When combined with list comprehensions, data transformation becomes concise and expressive.
+
+15
+00:01:23.639 --> 00:01:28.370
+To conclude this lesson: you have mastered Python basics,
+
+16
+00:01:29.412 --> 00:01:35.726
+from variable assignment and string formatting to logical branching and loops.
+
+17
+00:01:36.769 --> 00:01:38.561
+Thank you for learning with Vidora!

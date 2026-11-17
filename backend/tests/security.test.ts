@@ -8,6 +8,7 @@ const { prismaMock } = vi.hoisted(() => ({
     loginRecord: { findMany: vi.fn() },
     trustedDevice: { findMany: vi.fn(), deleteMany: vi.fn() },
     user: { findUnique: vi.fn(), update: vi.fn() },
+    session: { findUnique: vi.fn(), update: vi.fn() },
   },
 }));
 
@@ -25,7 +26,7 @@ function app() {
 }
 
 function bearer(userId: string) {
-  return `Bearer ${jwt.sign({ sub: userId }, secret, { expiresIn: "10m" })}`;
+  return `Bearer ${jwt.sign({ sub: userId, sid: `session-${userId}` }, secret, { expiresIn: "10m" })}`;
 }
 
 beforeEach(() => {
@@ -36,6 +37,13 @@ beforeEach(() => {
   prismaMock.trustedDevice.deleteMany.mockResolvedValue({ count: 0 });
   prismaMock.user.findUnique.mockResolvedValue(null);
   prismaMock.user.update.mockResolvedValue({ theme: "AUTO", preferredLanguage: "en", name: "Learner", avatarUrl: null, location: null });
+  prismaMock.session.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => ({
+    id: where.id,
+    userId: where.id.replace(/^session-/, ""),
+    expiresAt: new Date(Date.now() + 3600_000),
+    revokedAt: null,
+    lastSeenAt: new Date(),
+  }));
 });
 
 describe("account security ownership", () => {
@@ -61,6 +69,24 @@ describe("account security ownership", () => {
     });
   });
 
+  it("keeps the current authenticated session active after trusted-device revocation", async () => {
+    prismaMock.trustedDevice.deleteMany.mockResolvedValueOnce({ count: 1 });
+    const server = app();
+    const currentSessionToken = bearer("user-a");
+
+    const revoke = await request(server)
+      .delete("/security/devices/device-a")
+      .set("Authorization", currentSessionToken);
+    const stillAuthenticated = await request(server)
+      .get("/security/account")
+      .set("Authorization", currentSessionToken);
+
+    expect(revoke.status).toBe(200);
+    expect(stillAuthenticated.status).toBe(200);
+    expect(prismaMock.session.findUnique).toHaveBeenCalledTimes(2);
+    expect(prismaMock.session.update).not.toHaveBeenCalled();
+  });
+
   it("validates and scopes theme updates to the authenticated user", async () => {
     const server = app();
     const invalid = await request(server).patch("/security/theme").set("Authorization", bearer("user-a")).send({ theme: "sepia" });
@@ -69,5 +95,40 @@ describe("account security ownership", () => {
     const valid = await request(server).patch("/security/theme").set("Authorization", bearer("user-a")).send({ theme: "AUTO" });
     expect(valid.status).toBe(200);
     expect(prismaMock.user.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "user-a" }, data: { theme: "AUTO" } }));
+  });
+
+  it("persists Automatic, Light, and Dark preferences and reloads the saved value", async () => {
+    let savedTheme = "AUTO";
+    prismaMock.user.update.mockImplementation(async ({ data }: { data: { theme: string } }) => {
+      savedTheme = data.theme;
+      return { theme: savedTheme };
+    });
+    prismaMock.user.findUnique.mockImplementation(async () => ({
+      theme: savedTheme,
+      preferredLanguage: "en",
+      name: "Learner",
+      username: "learner",
+      avatarUrl: null,
+      location: null,
+    }));
+    const server = app();
+
+    for (const theme of ["AUTO", "LIGHT", "DARK"] as const) {
+      const update = await request(server).patch("/security/theme")
+        .set("Authorization", bearer("user-a"))
+        .send({ theme });
+      expect(update.status).toBe(200);
+      expect(update.body.data.preference).toBe(theme);
+      expect(prismaMock.user.update).toHaveBeenLastCalledWith({
+        where: { id: "user-a" },
+        data: { theme },
+        select: { theme: true },
+      });
+
+      const reload = await request(server).get("/security/account")
+        .set("Authorization", bearer("user-a"));
+      expect(reload.status).toBe(200);
+      expect(reload.body.data.preferences.theme).toBe(theme);
+    }
   });
 });

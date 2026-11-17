@@ -11,6 +11,7 @@ export function isValidTestCheckoutOrder(value: unknown): value is TestCheckoutO
   const order = value as Record<string, unknown>;
   return typeof order.keyId === "string" && order.keyId.startsWith("rzp_test_") &&
     typeof order.orderId === "string" && order.orderId.length > 0 &&
+    !order.orderId.startsWith("DEMO-") &&
     typeof order.subscriptionId === "string" && order.subscriptionId.length > 0 &&
     typeof order.amount === "number" && Number.isSafeInteger(order.amount) && order.amount > 0 &&
     order.currency === "INR";

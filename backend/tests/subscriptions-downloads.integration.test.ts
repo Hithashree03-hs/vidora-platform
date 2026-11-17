@@ -19,6 +19,15 @@ let courseId = "";
 let lessonId = "";
 let lessonIds: string[] = [];
 
+function verifiedPayment(label: string) {
+  const paymentSuffix = `${userId}-${label}-${Date.now()}`;
+  return {
+    razorpayOrderId: `order_${paymentSuffix}`,
+    razorpayPaymentId: `pay_${paymentSuffix}`,
+    invoiceNumber: `VID-${paymentSuffix.toUpperCase()}`,
+  };
+}
+
 let originalAllowedHosts: string | undefined;
 
 describe("subscriptions and download quotas (database integration)", () => {
@@ -90,6 +99,7 @@ describe("subscriptions and download quotas (database integration)", () => {
           plan,
           status: SubscriptionStatus.ACTIVE,
           amountPaise: 19900,
+          ...verifiedPayment(String(plan)),
           startedAt,
           expiresAt,
         },
@@ -119,6 +129,7 @@ describe("subscriptions and download quotas (database integration)", () => {
           plan,
           status: SubscriptionStatus.ACTIVE,
           amountPaise: 19900,
+          ...verifiedPayment(String(plan)),
           startedAt: now,
           expiresAt: new Date(now.getTime() + 30 * 86_400_000),
         },
@@ -171,6 +182,7 @@ describe("subscriptions and download quotas (database integration)", () => {
         plan: SubscriptionPlan.BRONZE,
         status: SubscriptionStatus.ACTIVE,
         amountPaise: 19900,
+        ...verifiedPayment("concurrent"),
         startedAt: now,
         expiresAt: new Date(now.getTime() + 30 * 86_400_000),
       },
@@ -236,6 +248,7 @@ describe("subscriptions and download quotas (database integration)", () => {
         plan: SubscriptionPlan.GOLD,
         status: SubscriptionStatus.CANCELLED,
         amountPaise: 69900,
+        ...verifiedPayment("cancelled-gold"),
         startedAt: new Date(now.getTime() - 5 * 86_400_000),
         expiresAt: new Date(now.getTime() + 25 * 86_400_000),
         cancelledAt: now,
@@ -259,6 +272,7 @@ describe("subscriptions and download quotas (database integration)", () => {
         plan: SubscriptionPlan.BRONZE,
         status: SubscriptionStatus.ACTIVE,
         amountPaise: 19900,
+        ...verifiedPayment("active-bronze"),
         startedAt: now,
         expiresAt: new Date(now.getTime() + 30 * 86_400_000),
       },

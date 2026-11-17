@@ -1,0 +1,95 @@
+WEBVTT
+
+NOTE Narration captions aligned to the audio for Python Programming Masterclass — Functions and Data Structures
+
+1
+00:00:00.323 --> 00:00:01.172
+Welcome back!
+
+2
+00:00:02.239 --> 00:00:07.127
+In this lesson, we level up our Python proficiency by exploring functions
+
+3
+00:00:07.127 --> 00:00:08.756
+and core data structures.
+
+4
+00:00:09.796 --> 00:00:14.544
+We will learn how to write modular, reusable functions and select the
+
+5
+00:00:14.544 --> 00:00:17.314
+optimal collection type for any programming problem.
+
+6
+00:00:18.920 --> 00:00:22.201
+Python equips you with versatile built-in collections.
+
+7
+00:00:23.261 --> 00:00:27.423
+Lists provide mutable sequences, tuples guarantee immutability,
+
+8
+00:00:27.423 --> 00:00:32.180
+dictionaries deliver ultra-fast key-value lookups, and sets guarantee
+
+9
+00:00:32.180 --> 00:00:36.342
+element uniqueness with powerful set theory operations.
+
+10
+00:00:37.923 --> 00:00:40.820
+Functions in Python offer immense flexibility.
+
+11
+00:00:41.917 --> 00:00:47.981
+You can specify default values for optional parameters, accept variable
+
+12
+00:00:47.981 --> 00:00:53.438
+positional arguments with *args, and capture dynamic keyword arguments
+
+13
+00:00:53.438 --> 00:00:54.651
+using **kwargs.
+
+14
+00:00:55.678 --> 00:00:59.205
+Type hints and docstrings make your code self-documenting.
+
+15
+00:01:00.802 --> 00:01:03.621
+Comprehensions are a signature Python feature.
+
+16
+00:01:04.720 --> 00:01:10.012
+By combining mapping and filtering into a single readable line, you can
+
+17
+00:01:10.012 --> 00:01:13.981
+transform lists, construct dictionaries, and filter data sets cleanly
+
+18
+00:01:13.981 --> 00:01:15.745
+without clumsy boilerplate code.
+
+19
+00:01:17.365 --> 00:01:22.416
+To conclude: you now have a comprehensive toolkit of Python functions and
+
+20
+00:01:22.416 --> 00:01:23.258
+data structures.
+
+21
+00:01:24.296 --> 00:01:29.825
+In our next lesson, we will learn how to read and write persistent files,
+
+22
+00:01:29.825 --> 00:01:32.985
+handle JSON datasets, and manage system resources safely.
+
+23
+00:01:34.076 --> 00:01:37.200
+Thank you for learning with Vidora!

@@ -23,5 +23,6 @@ describe("subscription checkout start errors", () => {
     expect(isValidTestCheckoutOrder({ ...order, amount: 0 })).toBe(false);
     expect(isValidTestCheckoutOrder({ ...order, currency: "USD" })).toBe(false);
     expect(isValidTestCheckoutOrder({ ...order, orderId: "" })).toBe(false);
+    expect(isValidTestCheckoutOrder({ ...order, orderId: "DEMO-123" })).toBe(false);
   });
 });

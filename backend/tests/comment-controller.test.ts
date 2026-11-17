@@ -2,9 +2,12 @@ import type { Response } from "express";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthenticatedRequest } from "../src/middleware/auth.js";
 
-const { createLessonCommentMock, editLessonCommentMock } = vi.hoisted(() => ({
+const { createLessonCommentMock, editLessonCommentMock, listLessonCommentsMock, listPendingCommentsMock, listCommentReportsMock } = vi.hoisted(() => ({
   createLessonCommentMock: vi.fn(),
   editLessonCommentMock: vi.fn(),
+  listLessonCommentsMock: vi.fn(),
+  listPendingCommentsMock: vi.fn(),
+  listCommentReportsMock: vi.fn(),
 }));
 
 vi.mock("../src/services/comment.service.js", () => ({
@@ -18,16 +21,16 @@ vi.mock("../src/services/comment.service.js", () => ({
   editLessonComment: editLessonCommentMock,
   getCommentHistory: vi.fn(),
   getCommentTranslation: vi.fn(),
-  listLessonComments: vi.fn(),
-  listPendingComments: vi.fn(),
+  listLessonComments: listLessonCommentsMock,
+  listPendingComments: listPendingCommentsMock,
   moderateComment: vi.fn(),
-  listCommentReports: vi.fn(),
+  listCommentReports: listCommentReportsMock,
   reviewCommentReport: vi.fn(),
   reportLessonComment: vi.fn(),
   setCommentReaction: vi.fn(),
 }));
 
-import { editComment, postLessonComment } from "../src/controllers/comment.controller.js";
+import { editComment, getLessonComments, getModerationQueue, getReportQueue, postLessonComment } from "../src/controllers/comment.controller.js";
 import { CommentAccessError } from "../src/services/comment.service.js";
 
 function makeResponse() {
@@ -88,6 +91,40 @@ describe("postLessonComment", () => {
   });
 });
 
+describe("moderation queue scope", () => {
+  it("passes the selected lesson filter to the pending queue", async () => {
+    listPendingCommentsMock.mockResolvedValue([]);
+    const req = { userId: "admin-1", query: { lessonId: "lesson-1" } } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await getModerationQueue(req, res as unknown as Response);
+
+    expect(listPendingCommentsMock).toHaveBeenCalledWith("admin-1", { lessonId: "lesson-1" });
+    expect(res.status).not.toHaveBeenCalled();
+  });
+
+  it("passes the selected course filter to the open reports queue", async () => {
+    listCommentReportsMock.mockResolvedValue([]);
+    const req = { userId: "admin-1", query: { courseId: "course-1" } } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await getReportQueue(req, res as unknown as Response);
+
+    expect(listCommentReportsMock).toHaveBeenCalledWith("admin-1", { courseId: "course-1" });
+    expect(res.status).not.toHaveBeenCalled();
+  });
+
+  it("rejects ambiguous requests that specify both lesson and course", async () => {
+    const req = { userId: "admin-1", query: { lessonId: "lesson-1", courseId: "course-1" } } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await getModerationQueue(req, res as unknown as Response);
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(listPendingCommentsMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("editComment conflict response", () => {
   it("returns the service's 409 reason to the caller", async () => {
     const message = "Comment changed while you were editing. Reload and try again.";
@@ -104,5 +141,142 @@ describe("editComment conflict response", () => {
     expect(editLessonCommentMock).toHaveBeenCalledWith("user-1", "comment-1", "Updated comment", "en");
     expect(res.status).toHaveBeenCalledWith(409);
     expect(res.json).toHaveBeenCalledWith({ success: false, message });
+  });
+});
+
+describe("getLessonComments pagination & sorting endpoint", () => {
+  it("returns paginated comments with backward-compatible array data and pagination metadata", async () => {
+    const mockItems = [{ id: "comment-1", content: "Hello" }];
+    const mockResult = Object.assign([...mockItems], {
+      items: mockItems,
+      nextCursor: "cursor-token-123",
+      hasMore: true,
+      limit: 20,
+    });
+    listLessonCommentsMock.mockResolvedValue(mockResult);
+
+    const req = {
+      userId: "user-1",
+      params: { lessonId: "lesson-1" },
+      query: { sort: "newest", limit: "20" },
+    } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await getLessonComments(req, res as unknown as Response);
+
+    expect(listLessonCommentsMock).toHaveBeenCalledWith("user-1", "lesson-1", {
+      sort: "newest",
+      cursor: undefined,
+      limit: 20,
+    });
+    expect(res.json).toHaveBeenCalledWith({
+      success: true,
+      data: mockItems,
+      pagination: {
+        nextCursor: "cursor-token-123",
+        hasMore: true,
+        limit: 20,
+      },
+      nextCursor: "cursor-token-123",
+    });
+  });
+
+  it("normalizes topLiked sort and passes cursor to service", async () => {
+    const mockResult = Object.assign([], {
+      items: [],
+      nextCursor: null,
+      hasMore: false,
+      limit: 10,
+    });
+    listLessonCommentsMock.mockResolvedValue(mockResult);
+
+    const req = {
+      userId: "user-1",
+      params: { lessonId: "lesson-1" },
+      query: { sort: "topLiked", cursor: "valid-cursor", limit: "10" },
+    } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await getLessonComments(req, res as unknown as Response);
+
+    expect(listLessonCommentsMock).toHaveBeenCalledWith("user-1", "lesson-1", {
+      sort: "topLiked",
+      cursor: "valid-cursor",
+      limit: 10,
+    });
+  });
+
+  it("rejects limits exceeding 50 with 400 Bad Request", async () => {
+    const req = {
+      userId: "user-1",
+      params: { lessonId: "lesson-1" },
+      query: { limit: "51" },
+    } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await getLessonComments(req, res as unknown as Response);
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: false,
+        message: expect.stringContaining("at most 50"),
+      }),
+    );
+  });
+
+  it("rejects limits less than 1 with 400 Bad Request", async () => {
+    const req = {
+      userId: "user-1",
+      params: { lessonId: "lesson-1" },
+      query: { limit: "0" },
+    } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await getLessonComments(req, res as unknown as Response);
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: false,
+        message: expect.stringContaining("at least 1"),
+      }),
+    );
+  });
+
+  it("rejects non-numeric limit parameter with 400 Bad Request", async () => {
+    const req = {
+      userId: "user-1",
+      params: { lessonId: "lesson-1" },
+      query: { limit: "not-a-number" },
+    } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await getLessonComments(req, res as unknown as Response);
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: false,
+      }),
+    );
+  });
+
+  it("rejects invalid sort options with 400 Bad Request", async () => {
+    const req = {
+      userId: "user-1",
+      params: { lessonId: "lesson-1" },
+      query: { sort: "invalidSortOption" },
+    } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await getLessonComments(req, res as unknown as Response);
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: false,
+      }),
+    );
   });
 });

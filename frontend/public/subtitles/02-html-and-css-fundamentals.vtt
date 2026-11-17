@@ -1,0 +1,95 @@
+WEBVTT
+
+NOTE Narration captions aligned to the audio for Complete Web Development — HTML and CSS Fundamentals
+
+1
+00:00:00.323 --> 00:00:01.172
+Welcome back!
+
+2
+00:00:02.239 --> 00:00:09.523
+In this lesson on HTML and CSS Fundamentals, we will demystify the CSS box
+
+3
+00:00:09.523 --> 00:00:15.246
+model, master responsive layouts with Flexbox and CSS Grid, and write
+
+4
+00:00:15.246 --> 00:00:18.888
+clean, maintainable stylesheets using modern CSS variables.
+
+5
+00:00:20.440 --> 00:00:24.694
+At the heart of all CSS layout calculations is the Box Model.
+
+6
+00:00:25.775 --> 00:00:30.530
+Every element consists of content, internal padding, an optional border,
+
+7
+00:00:30.530 --> 00:00:31.957
+and outer margin.
+
+8
+00:00:33.047 --> 00:00:37.710
+By standardizing on border-box sizing, widths and heights behave
+
+9
+00:00:37.710 --> 00:00:39.782
+predictably without layout breakage.
+
+10
+00:00:41.360 --> 00:00:46.575
+For one-dimensional positioning, CSS Flexbox provides unmatched power.
+
+11
+00:00:47.665 --> 00:00:52.379
+With simple properties like justify-content and align-items, you can
+
+12
+00:00:52.379 --> 00:00:56.570
+distribute elements evenly and achieve effortless vertical centering
+
+13
+00:00:56.570 --> 00:00:58.665
+across dynamic screen sizes.
+
+14
+00:01:00.243 --> 00:01:05.681
+Modern CSS eliminates repetitive hex codes through CSS Custom Properties,
+
+15
+00:01:05.681 --> 00:01:06.769
+or variables.
+
+16
+00:01:07.832 --> 00:01:13.167
+By defining design tokens in your root scope, you create a unified theme
+
+17
+00:01:13.167 --> 00:01:17.272
+system that supports instant dark mode toggles and effortless styling
+
+18
+00:01:17.272 --> 00:01:17.682
+updates.
+
+19
+00:01:19.239 --> 00:01:24.698
+To conclude this lesson: you now possess the practical knowledge to
+
+20
+00:01:24.698 --> 00:01:29.164
+construct responsive, cleanly styled user interfaces using semantic HTML,
+
+21
+00:01:29.164 --> 00:01:33.134
+the CSS box model, and modern Flexbox layouts.
+
+22
+00:01:34.150 --> 00:01:39.952
+Keep experimenting, and join me in the next lesson on JavaScript
+
+23
+00:01:39.952 --> 00:01:40.480
+essentials!

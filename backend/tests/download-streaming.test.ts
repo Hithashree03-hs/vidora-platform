@@ -91,7 +91,7 @@ describe("streamAuthorizedDownload", () => {
     expect(chunks.join("")).toBe("video bytes");
     expect(serviceMocks.markDownloadStreaming).toHaveBeenCalledWith("download-1");
     expect(serviceMocks.markDownloadFailed).not.toHaveBeenCalled();
-    expect(serviceMocks.markDownloadCompleted).toHaveBeenCalledWith("download-1");
+    expect(serviceMocks.markDownloadCompleted).toHaveBeenCalledWith("download-1", undefined);
   });
 
   it("marks a client disconnect as failed and never complete", async () => {
@@ -128,8 +128,44 @@ describe("streamAuthorizedDownload", () => {
     expect(serviceMocks.markDownloadCompleted).not.toHaveBeenCalled();
   });
 
+  it("marks a 206 response complete only when the range contains the entire file", async () => {
+    serviceMocks.getAuthorizedDownload.mockResolvedValue({
+      downloadId: "download-1", title: "Sample video",
+      upstream: new Response(webStream(["video bytes"]), {
+        status: 206,
+        headers: {
+          "content-type": "video/mp4",
+          "content-length": "11",
+          "content-range": "bytes 0-10/11",
+        },
+      }),
+    });
+    const res = makeResponse();
+    await streamAuthorizedDownload(makeRequest("bytes=0-10") as never, res);
+    await waitFor(() => res.writableFinished);
+    await waitFor(() => serviceMocks.markDownloadCompleted.mock.calls.length === 1);
+
+    expect(serviceMocks.markDownloadCompleted).toHaveBeenCalledWith("download-1", undefined);
+  });
+
   it("forwards repeated Range requests to the same authorized download record", async () => {
     const token = "signed-token";
+    serviceMocks.getAuthorizedDownload.mockImplementation(async (_token, range) => {
+      const start = range === "bytes=0-4" ? 0 : 5;
+      const end = range === "bytes=0-4" ? 4 : 10;
+      return {
+        downloadId: "download-1",
+        title: "Sample video",
+        upstream: new Response(webStream([start === 0 ? "first" : "second"]), {
+          status: 206,
+          headers: {
+            "content-type": "video/mp4",
+            "content-length": String(end - start + 1),
+            "content-range": `bytes ${start}-${end}/11`,
+          },
+        }),
+      };
+    });
     for (const range of ["bytes=0-4", "bytes=5-10"]) {
       const res = makeResponse();
       await streamAuthorizedDownload(makeRequest(range) as never, res);
@@ -140,5 +176,6 @@ describe("streamAuthorizedDownload", () => {
     expect(serviceMocks.getAuthorizedDownload).toHaveBeenNthCalledWith(2, token, "bytes=5-10");
     expect(serviceMocks.markDownloadStreaming).toHaveBeenCalledTimes(2);
     expect(serviceMocks.markDownloadStreaming.mock.calls).toEqual([["download-1"], ["download-1"]]);
+    expect(serviceMocks.markDownloadCompleted).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { API_BASE_URL, apiFetch } from "../services/api";
 import { getBillingRecordDisplayStatus } from "./subscriptionDisplay";
+import { formatISTDateTime } from "../services/dateTimeFormat";
 
 type BillingRecord = {
   id: string;
@@ -77,26 +78,37 @@ export default function SubscriptionHistory({ token }: { token: string }) {
     finally { setReceiptBusy(null); }
   };
   return (
-    <section className="panel">
-      <h2>Billing history</h2>
+    <section className="panel subscription-history-panel">
+      <div className="section-heading subscription-history-heading">
+        <div><span className="downloads-kicker">YOUR ACCOUNT</span><h2>Subscription &amp; billing</h2></div>
+        <p>Review access dates, receipts, and renewal settings.</p>
+      </div>
       {error && <p role="alert">{error}</p>}
-      {current && <div aria-live="polite"><p>Current plan: {current.plan} · {current.status}{current.expiresAt ? ` · Access until ${new Date(current.expiresAt).toLocaleString()}` : ""}</p>
-        {current.status === "ACTIVE" && <button type="button" disabled={busy} onClick={() => void cancel()}>{busy ? "Cancelling…" : "Cancel subscription"}</button>}
-        {current.status === "CANCELLED" && <p>Renewal is cancelled; paid access remains until expiry.</p>}
+      {current && <div className="subscription-current-card" aria-live="polite">
+        <div><span className="downloads-kicker">CURRENT SUBSCRIPTION</span><h3>{current.plan} <span className={`subscription-status-pill subscription-status-${current.status.toLowerCase()}`}>{current.status}</span></h3>
+          {current.expiresAt && <p>Access until <strong>{formatISTDateTime(current.expiresAt)}</strong></p>}
+          {current.status === "CANCELLED" && <p>Renewal is off. Your {current.plan} access remains available through the date above.</p>}
+        </div>
+        {current.status === "ACTIVE" && <button className="continue-button" type="button" disabled={busy} onClick={() => void cancel()}>{busy ? "Cancelling…" : "Cancel renewal"}</button>}
       </div>}
       {records.length === 0 && !error && <p>No payments or subscriptions yet.</p>}
-      {records.map((record) => <article className="lesson-row" key={record.id}>
-        <div><strong>{record.plan} · {record.billingPeriod.toLowerCase()}</strong>
-          <p>{getBillingRecordDisplayStatus(record.status, record.expiresAt)} · {(record.amountPaise / 100).toLocaleString("en-IN", { style: "currency", currency: record.currency })}</p>
+      <div className="subscription-record-list">
+      {records.map((record) => <article className="subscription-record-card" key={record.id}>
+        <div className="subscription-record-main"><div className="subscription-record-heading"><strong>{record.plan} <span>{record.billingPeriod.toLowerCase()}</span></strong>
+          <span className={`subscription-status-pill subscription-status-${record.status.toLowerCase()}`}>{getBillingRecordDisplayStatus(record.status, record.expiresAt)}</span></div>
+          <p>{(record.amountPaise / 100).toLocaleString("en-IN", { style: "currency", currency: record.currency })}</p>
           <small>{record.invoiceNumber ?? "Invoice pending"} · {record.razorpayPaymentId ? `Payment ${record.razorpayPaymentId}` : "No completed payment"}</small>
-          {record.expiresAt && <p>Access until {new Date(record.expiresAt).toLocaleString()}</p>}
-          <p>Renewal: {record.renewalEnabled ? "On" : "Off (renew manually)"}</p>
+          <div className="subscription-record-meta">
+            {record.expiresAt && <span>Valid through {formatISTDateTime(record.expiresAt)}</span>}
+            <span>Renewal {record.renewalEnabled ? "on" : "off · renew manually"}</span>
+          </div>
           {record.invoiceNumber && record.razorpayPaymentId && <div>
-            <button type="button" disabled={receiptBusy !== null} onClick={() => void downloadInvoice(record)}>{receiptBusy === record.id ? "Preparing…" : "Download receipt"}</button>
-            <button type="button" disabled={receiptBusy !== null} onClick={() => void retryReceipt(record)}>{receiptBusy === record.id ? "Sending…" : "Email receipt again"}</button>
+            <button className="continue-button" type="button" disabled={receiptBusy !== null} onClick={() => void downloadInvoice(record)}>{receiptBusy === record.id ? "Preparing…" : "Download receipt"}</button>
+            <button className="continue-button" type="button" disabled={receiptBusy !== null} onClick={() => void retryReceipt(record)}>{receiptBusy === record.id ? "Sending…" : "Email receipt again"}</button>
           </div>}
         </div>
       </article>)}
+      </div>
     </section>
   );
 }

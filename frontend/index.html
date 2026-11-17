@@ -1,4 +1,3 @@
-
 <!doctype html>
 <html lang="en">
   <head>
@@ -10,7 +9,16 @@
       (() => {
         let preference = "AUTO";
         try { preference = localStorage.getItem("vidora-theme-preference") || "AUTO"; } catch {}
-        const dark = preference === "DARK" || (preference !== "LIGHT" && matchMedia("(prefers-color-scheme: dark)").matches);
+        let dark = true;
+        if (preference === "DARK") {
+          dark = true;
+        } else if (preference === "LIGHT") {
+          dark = false;
+        } else {
+          // AUTO: IST is UTC+5:30 (19,800,000ms). Light from 05:00 to 11:59:59 IST, Dark otherwise.
+          const istHours = new Date(Date.now() + 19800000).getUTCHours();
+          dark = !(istHours >= 5 && istHours < 12);
+        }
         document.documentElement.dataset.theme = dark ? "dark" : "light";
       })();
     </script>
