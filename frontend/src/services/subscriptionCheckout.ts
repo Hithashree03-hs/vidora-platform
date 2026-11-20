@@ -4,7 +4,87 @@ export type TestCheckoutOrder = {
   subscriptionId: string;
   amount: number;
   currency: "INR";
+  checkoutConfigId?: string;
 };
+
+export type CheckoutPayment = {
+  razorpay_payment_id: string;
+  razorpay_order_id: string;
+  razorpay_signature: string;
+};
+
+export type CheckoutOptions = {
+  key: string;
+  amount: number;
+  currency: string;
+  name: string;
+  description: string;
+  order_id: string;
+  prefill: { name: string; email: string };
+  config?: RazorpayCheckoutConfig;
+  handler: (payment: CheckoutPayment) => void;
+  modal?: { ondismiss?: () => void };
+};
+
+export type SubscriptionCheckoutHandlers = {
+  onPayment: (payment: CheckoutPayment) => void;
+  onDismiss: () => void;
+};
+
+export type RazorpayCheckoutConfig = {
+  display: {
+    blocks: {
+      vidora_upi: { name: string; instruments: [{ method: "upi" }] };
+    };
+    sequence: ["block.vidora_upi"];
+    preferences: { show_default_blocks: true };
+  };
+};
+
+export type CheckoutConstructor = new (options: CheckoutOptions) => {
+  open: () => void;
+  on: (event: "payment.failed", handler: () => void) => void;
+};
+
+export const CHECKOUT_START_TIMEOUT_MS = 15_000;
+
+export function getRazorpayCheckoutConfig(): RazorpayCheckoutConfig {
+  return {
+    display: {
+      blocks: {
+        vidora_upi: { name: "UPI", instruments: [{ method: "upi" }] },
+      },
+      // Keep UPI in its custom block and retain Checkout's default methods.
+      sequence: ["block.vidora_upi"],
+      preferences: { show_default_blocks: true },
+    },
+  };
+}
+
+export function createRazorpaySubscriptionCheckoutOptions(
+  order: TestCheckoutOrder,
+  plan: string,
+  prefill: { name: string; email: string },
+  handlers: SubscriptionCheckoutHandlers,
+): CheckoutOptions {
+  return {
+    key: order.keyId,
+    amount: order.amount,
+    currency: order.currency,
+    name: "Vidora",
+    description: `${plan} subscription`,
+    order_id: order.orderId,
+    prefill,
+    // Saved configurations are attached to the Razorpay Order by the backend.
+    // `checkout_config_id` is not a Standard Checkout.js option; only send the
+    // runtime display config when there is no saved order-level configuration.
+    ...(!order.checkoutConfigId ? { config: getRazorpayCheckoutConfig() } : {}),
+    handler: handlers.onPayment,
+    modal: { ondismiss: handlers.onDismiss },
+  };
+}
+
+let checkoutScriptPromise: Promise<CheckoutConstructor> | null = null;
 
 export function isValidTestCheckoutOrder(value: unknown): value is TestCheckoutOrder {
   if (!value || typeof value !== "object") return false;
@@ -14,7 +94,9 @@ export function isValidTestCheckoutOrder(value: unknown): value is TestCheckoutO
     !order.orderId.startsWith("DEMO-") &&
     typeof order.subscriptionId === "string" && order.subscriptionId.length > 0 &&
     typeof order.amount === "number" && Number.isSafeInteger(order.amount) && order.amount > 0 &&
-    order.currency === "INR";
+    order.currency === "INR" &&
+    (order.checkoutConfigId === undefined ||
+      (typeof order.checkoutConfigId === "string" && /^config_[a-z\d]+$/iu.test(order.checkoutConfigId)));
 }
 
 export function getCheckoutStartError(status: number | null, message?: string): string {
@@ -25,4 +107,80 @@ export function getCheckoutStartError(status: number | null, message?: string): 
     return `Could not start checkout${message ? `: ${message}` : ". Check that the backend is reachable and retry."} No payment was started.`;
   }
   return `${message?.trim() || "Could not create a valid payment order."} No payment was started.`;
+}
+
+export async function requestRazorpayTestOrder(
+  endpoint: string,
+  token: string,
+  plan: string,
+  billingPeriod: string,
+  fetcher: typeof fetch = fetch,
+): Promise<TestCheckoutOrder> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), CHECKOUT_START_TIMEOUT_MS);
+  let response: Response | undefined;
+  let result: { success?: boolean; message?: unknown; data?: unknown };
+
+  try {
+    response = await fetcher(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ plan, billingPeriod }),
+      signal: controller.signal,
+    });
+    try {
+      result = await response.json() as typeof result;
+    } catch {
+      throw new Error(getCheckoutStartError(response.status, "The server returned an unreadable payment order response."));
+    }
+  } catch (cause) {
+    if (controller.signal.aborted) {
+      throw new Error("The payment server did not respond in time. No payment was started; check the backend and retry.");
+    }
+    if (response) throw cause;
+    throw new Error(getCheckoutStartError(null, cause instanceof Error ? cause.message : undefined));
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const message = typeof result?.message === "string" ? result.message : undefined;
+  if (!response.ok || !result?.success) {
+    throw new Error(getCheckoutStartError(response.status, message));
+  }
+  if (!isValidTestCheckoutOrder(result.data)) {
+    throw new Error(getCheckoutStartError(response.status, "The payment order response was incomplete."));
+  }
+
+  return result.data;
+}
+
+export function loadRazorpayCheckout(
+  browserWindow: Window & { Razorpay?: CheckoutConstructor } = window as Window & { Razorpay?: CheckoutConstructor },
+  browserDocument: Document = document,
+): Promise<CheckoutConstructor> {
+  if (browserWindow.Razorpay) return Promise.resolve(browserWindow.Razorpay);
+  if (checkoutScriptPromise) return checkoutScriptPromise;
+
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const pending = new Promise<CheckoutConstructor>((resolve, reject) => {
+    const script = browserDocument.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    script.onload = () => {
+      if (browserWindow.Razorpay) resolve(browserWindow.Razorpay);
+      else reject(new Error("Razorpay Checkout is unavailable after loading."));
+    };
+    script.onerror = () => reject(new Error("Could not load Razorpay Checkout. Check your network and retry."));
+    timeout = setTimeout(() => reject(new Error("Razorpay Checkout did not load in time. Check your network and retry.")), CHECKOUT_START_TIMEOUT_MS);
+    browserDocument.body.appendChild(script);
+  });
+
+  checkoutScriptPromise = pending.finally(() => {
+    if (timeout !== undefined) clearTimeout(timeout);
+    checkoutScriptPromise = null;
+  });
+  return checkoutScriptPromise;
 }

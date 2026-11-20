@@ -231,22 +231,30 @@ export class LiveKitCallSession {
     if (!this.room) return false;
     try {
       await this.room.localParticipant.setCameraEnabled(enabled, deviceId ? { deviceId } : undefined);
-      return true;
+      return this.isCameraEnabled() === enabled;
     } catch (err) {
       this.callbacks.onError?.(err instanceof Error ? err : new Error("Could not toggle camera"));
       return false;
     }
   }
 
+  public isCameraEnabled(): boolean {
+    return Boolean(this.room?.localParticipant.isCameraEnabled);
+  }
+
   public async setMicrophoneEnabled(enabled: boolean, deviceId?: string): Promise<boolean> {
     if (!this.room) return false;
     try {
       await this.room.localParticipant.setMicrophoneEnabled(enabled, deviceId ? { deviceId } : undefined);
-      return true;
+      return this.isMicrophoneEnabled() === enabled;
     } catch (err) {
       this.callbacks.onError?.(err instanceof Error ? err : new Error("Could not toggle microphone"));
       return false;
     }
+  }
+
+  public isMicrophoneEnabled(): boolean {
+    return Boolean(this.room?.localParticipant.isMicrophoneEnabled);
   }
 
   public async switchCamera(deviceId: string): Promise<boolean> {

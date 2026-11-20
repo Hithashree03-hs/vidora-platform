@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { attachVideoStream, getMediaAccessError, stopMediaStream } from "./callMedia";
+import { attachVideoStream, getLocalTrackEnabled, getMediaAccessError, setLocalTrackEnabled, stopMediaStream } from "./callMedia";
 
 describe("local call media", () => {
   it("explains permission and missing-device failures", () => {
@@ -26,5 +26,18 @@ describe("local call media", () => {
     expect(audio.stop).toHaveBeenCalledOnce();
     expect(video.stop).toHaveBeenCalledOnce();
     expect(() => stopMediaStream(null)).not.toThrow();
+  });
+
+  it("reads and changes only the requested live local media track", () => {
+    const audio = { kind: "audio", enabled: true, readyState: "live" } as unknown as MediaStreamTrack;
+    const video = { kind: "video", enabled: true, readyState: "live" } as unknown as MediaStreamTrack;
+    const stream = { getTracks: () => [audio, video] } as unknown as MediaStream;
+
+    expect(getLocalTrackEnabled(stream, "audio")).toBe(true);
+    expect(setLocalTrackEnabled(stream, "audio", false)).toBe(true);
+    expect(getLocalTrackEnabled(stream, "audio")).toBe(false);
+    expect(video.enabled).toBe(true);
+    expect(setLocalTrackEnabled(null, "video", false)).toBe(false);
+    expect(getLocalTrackEnabled(null, "video")).toBeNull();
   });
 });

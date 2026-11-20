@@ -52,6 +52,32 @@ describe("comment translation integration", () => {
     expect(JSON.parse(String(request.body)).target).toBe("ja");
   });
 
+  it("allows a user to translate their own pending comment without exposing other pending comments", async () => {
+    await getCommentTranslation("reader-1", "lesson-1", "comment-1", "fr");
+
+    expect(prismaMock.comment.findFirst).toHaveBeenCalledWith({
+      where: {
+        id: "comment-1",
+        lessonId: "lesson-1",
+        deletedAt: null,
+        OR: [
+          { status: "APPROVED" },
+          { status: "PENDING", userId: "reader-1" },
+        ],
+      },
+      select: { id: true, content: true, language: true, revisionVersion: true },
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not translate another user's pending comment", async () => {
+    prismaMock.comment.findFirst.mockResolvedValueOnce(null);
+
+    await expect(getCommentTranslation("reader-1", "lesson-1", "comment-1", "fr"))
+      .rejects.toMatchObject<CommentAccessError>({ statusCode: 404, message: "Comment not found." });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("reports unavailable provider and malformed translation responses as a safe 503", async () => {
     fetchMock.mockResolvedValueOnce(new Response("upstream unavailable", { status: 502 }));
     await expect(getCommentTranslation("reader-1", "lesson-1", "comment-1", "en"))

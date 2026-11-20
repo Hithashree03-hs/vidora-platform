@@ -11,6 +11,7 @@ import {
   updateThemePreference,
   changeUserPassword,
   updateUserProfile,
+  updateCommentLocation,
 } from "../services/auth.service.js";
 import {
   listSecurityNotifications,
@@ -110,6 +111,19 @@ export async function saveUserProfile(req: AuthenticatedRequest, res: Response) 
       location: input.data.location || null,
     }) });
   } catch (error) { console.error("Profile update error:", error); res.status(500).json({ success: false, message: "Unable to save profile." }); }
+}
+
+export async function saveCommentLocation(req: AuthenticatedRequest, res: Response) {
+  if (!req.userId) return void res.status(401).json({ success: false, message: "Authentication required." });
+  const input = z.string().trim().max(120).safeParse(req.body?.location);
+  if (!input.success) return void res.status(400).json({ success: false, message: "Provide an approximate location of 120 characters or fewer." });
+  try {
+    const location = input.data || null;
+    res.json({ success: true, data: await updateCommentLocation(req.userId, location) });
+  } catch (error) {
+    console.error("Comment location update error:", error);
+    res.status(500).json({ success: false, message: "Unable to save comment location." });
+  }
 }
 
 

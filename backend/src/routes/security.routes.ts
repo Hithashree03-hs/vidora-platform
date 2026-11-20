@@ -12,6 +12,7 @@ import {
   revokeOtherSessions,
   revokeSession,
   saveUserProfile,
+  saveCommentLocation,
   setLanguagePreference,
   setThemePreference,
 } from "../controllers/security.controller.js";
@@ -31,5 +32,6 @@ router.patch("/password", requireAuth, passwordChangeRateLimiter, changePassword
 router.patch("/theme", requireAuth, setThemePreference);
 router.patch("/language", requireAuth, setLanguagePreference);
 router.patch("/profile", requireAuth, saveUserProfile);
+router.patch("/profile/location", requireAuth, saveCommentLocation);
 
 export default router;

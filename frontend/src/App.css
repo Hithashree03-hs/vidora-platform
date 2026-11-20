@@ -802,11 +802,11 @@ html[data-theme="light"] .notification-type-tag,
 .prejoin-quick-controls { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 12px; }
 .preview-toggle-btn { padding: 8px 16px; border-radius: 20px; border: 1px solid rgba(255, 255, 255, 0.2); background: rgba(0, 0, 0, 0.65); color: #ffffff; font-size: 13px; cursor: pointer; backdrop-filter: blur(4px); }
 .preview-toggle-btn.btn-off { background: rgba(239, 68, 68, 0.85); }
-.prejoin-device-selectors { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 24px; }
+.prejoin-device-selectors { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 24px; }
 @media (max-width: 500px) { .prejoin-device-selectors { grid-template-columns: 1fr; } }
-.device-select-group { display: flex; flex-direction: column; gap: 6px; }
+.device-select-group { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .device-select-group label { font-size: 12px; font-weight: 600; color: var(--muted); }
-.device-select-group select { padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel2); color: var(--text); font-size: 13px; }
+.device-select-group select { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel2); color: var(--text); font-size: 13px; }
 .prejoin-actions { display: flex; justify-content: flex-end; gap: 12px; }
 .prejoin-join-btn { min-width: 140px; }
 .in-call-device-settings { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 10px; padding: 10px 14px; background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; }
@@ -1260,6 +1260,16 @@ html[data-theme="light"] .auth-card { background: rgba(255, 255, 255, 0.92); box
 .comments-form label { color: var(--text); font-size: 11px; font-weight: 600; }
 .comments-form textarea { width: 100%; min-height: 100px; resize: vertical; }
 .comments-form > button { justify-self: start; min-width: 150px; border: 0; background: linear-gradient(110deg, #8063dc, #536fcd); color: #fff; }
+.comment-composer-emoji, .comment-location-sharing { display: grid; justify-items: start; gap: 9px; }
+.comment-composer-emoji > button, .comment-location-actions button { min-height: 40px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel2); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
+.comment-emoji-picker { display: grid; grid-template-columns: repeat(auto-fit, minmax(42px, 1fr)); gap: 6px; max-width: 420px; padding: 10px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+.comment-emoji-picker button { min-width: 42px; min-height: 42px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel2); color: var(--text); font-size: 21px; cursor: pointer; }
+.comment-emoji-picker button:hover, .comment-composer-emoji > button:hover, .comment-location-actions button:hover { border-color: var(--accent); }
+.comment-location-sharing { width: 100%; padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: color-mix(in srgb, var(--panel) 65%, transparent); }
+.comment-location-sharing p { margin: 0; color: var(--muted); font-size: 12px; }
+.comment-location-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.comment-location-editor { display: grid; gap: 8px; width: 100%; max-width: 460px; }
+.comment-location-editor small { color: var(--muted); font-size: 12px; line-height: 1.5; }
 .comment-captcha-fallback { display: grid; justify-items: start; gap: 8px; max-width: 340px; padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border)); border-radius: 12px; background: color-mix(in srgb, var(--accent) 7%, var(--panel)); }
 .comment-captcha-fallback label { color: var(--text); font-weight: 700; }
 .comment-captcha-fallback input { max-width: 150px; text-align: center; letter-spacing: .18em; font-weight: 700; }

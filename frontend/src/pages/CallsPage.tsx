@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { API_BASE_URL, apiFetch } from "../services/api";
 import { getExpiredIncomingFileIds, isCompleteIncomingFile, retainRecentSharedFiles, validateSharedFileMetadata } from "./callFileTransfer";
-import { attachVideoStream, getMediaAccessError, stopMediaStream } from "./callMedia";
+import { attachVideoStream, getLocalTrackEnabled, getMediaAccessError, setLocalTrackEnabled, stopMediaStream } from "./callMedia";
 import {
   createAndSendOffer,
   getCallElapsedSeconds,
@@ -69,6 +69,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     initialRoom ? { active: true, isStarting: false, code: initialRoom } : null,
   );
   const [callProvider, setCallProvider] = useState<"livekit" | "p2p">("p2p");
+  const [localMicrophoneEnabled, setLocalMicrophoneEnabled] = useState(true);
+  const [localCameraEnabled, setLocalCameraEnabled] = useState(true);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -422,6 +424,29 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     return stream;
   };
 
+  const syncLocalDeviceState = async (roomId: string, microphoneEnabled: boolean, cameraEnabled: boolean) => {
+    setLocalMicrophoneEnabled(microphoneEnabled);
+    setLocalCameraEnabled(cameraEnabled);
+    const patch = { muted: !microphoneEnabled, cameraOff: !cameraEnabled };
+    setMeeting((current) => current ? {
+      ...current,
+      participants: current.participants.map((item) => item.userId === userId ? { ...item, ...patch } : item),
+    } : current);
+    try {
+      const response = await apiFetch(`/calls/${roomId}/state`, token, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      }) as { data: Participant };
+      setMeeting((current) => current ? {
+        ...current,
+        participants: current.participants.map((item) => item.userId === userId ? response.data : item),
+      } : current);
+    } catch {
+      setError("Your device settings are active locally, but participant status could not be synchronized.");
+    }
+  };
+
   const initializeCallConnection = async (roomId: string, settings?: PreJoinSettings, encryptionKey = meetingEncryptionKey) => {
     // 1. Fetch meeting access token from backend
     try {
@@ -478,6 +503,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
           livekitSessionRef.current = session;
           setCallProvider("livekit");
+          await syncLocalDeviceState(roomId, session.isMicrophoneEnabled(), session.isCameraEnabled());
           setNotice(encryptionKey
             ? "LiveKit media, chat, and shared files are end-to-end encrypted. Keep the full invite link private."
             : "LiveKit media is encrypted in transit. Join with the full invite link to enable end-to-end encryption.");
@@ -493,7 +519,12 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
     // 3. Fallback: Local P2P WebRTC mesh with STUN/TURN
     setCallProvider("p2p");
-    await startLocalMedia(settings);
+    const stream = await startLocalMedia(settings);
+    await syncLocalDeviceState(
+      roomId,
+      getLocalTrackEnabled(stream, "audio") === true,
+      getLocalTrackEnabled(stream, "video") === true,
+    );
     const turnAvailable = await loadIceConfiguration(roomId);
     if (!turnAvailable) {
       setNotice("Using P2P Development Mode (Max 4 participants recommended - LiveKit SFU not configured).");
@@ -665,6 +696,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       setMeeting((current) => current ? { ...current, participants: current.participants.map((item) => item.userId === participant.userId ? participant : item) } : current);
     } else if (signal.kind === "MUTE_REQUEST") {
       localStreamRef.current?.getAudioTracks().forEach((track) => { track.enabled = false; });
+      setLocalMicrophoneEnabled(false);
       if (livekitSessionRef.current) {
         void livekitSessionRef.current.setMicrophoneEnabled(false);
       }
@@ -1025,30 +1057,48 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   };
 
   const toggleMedia = async (kind: "audio" | "video") => {
-    const currentParticipant = meeting?.participants.find((item) => item.userId === userId);
-    const targetState = kind === "audio" ? !currentParticipant?.muted : !currentParticipant?.cameraOff;
-
-    if (livekitSessionRef.current) {
-      if (kind === "audio") await livekitSessionRef.current.setMicrophoneEnabled(targetState);
-      else await livekitSessionRef.current.setCameraEnabled(targetState);
-    } else {
-      const stream = localStreamRef.current;
-      if (stream) {
-        const track = (kind === "audio" ? stream.getAudioTracks() : stream.getVideoTracks())[0];
-        if (track) track.enabled = targetState;
-      }
+    setError("");
+    const session = livekitSessionRef.current;
+    const currentEnabled = session
+      ? (kind === "audio" ? session.isMicrophoneEnabled() : session.isCameraEnabled())
+      : getLocalTrackEnabled(localStreamRef.current, kind);
+    if (currentEnabled === null) {
+      setError(`No active ${kind === "audio" ? "microphone" : "camera"} track is available. Select a device or leave and rejoin the call.`);
+      return;
     }
+
+    const targetEnabled = !currentEnabled;
+    let applied: boolean;
+    if (session) {
+      applied = kind === "audio"
+        ? await session.setMicrophoneEnabled(targetEnabled)
+        : await session.setCameraEnabled(targetEnabled);
+    } else {
+      applied = setLocalTrackEnabled(localStreamRef.current, kind, targetEnabled);
+    }
+    if (!applied) {
+      setError(`Could not ${targetEnabled ? "enable" : "disable"} the ${kind === "audio" ? "microphone" : "camera"}. Check device permissions and try again.`);
+      return;
+    }
+
+    if (kind === "audio") setLocalMicrophoneEnabled(targetEnabled);
+    else setLocalCameraEnabled(targetEnabled);
+    const patch = kind === "audio" ? { muted: !targetEnabled } : { cameraOff: !targetEnabled };
+    setMeeting((current) => current ? {
+      ...current,
+      participants: current.participants.map((item) => item.userId === userId ? { ...item, ...patch } : item),
+    } : current);
 
     if (!meeting) return;
     try {
       const response = await apiFetch(`/calls/${meeting.id}/state`, token, {
         method: "PATCH", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(kind === "audio" ? { muted: !targetState } : { cameraOff: !targetState }),
+        body: JSON.stringify(patch),
       }) as { data: Participant };
       setMeeting((current) => current ? { ...current, participants: current.participants.map((item) => item.userId === userId ? response.data : item) } : current);
-      setError(""); setNotice(kind === "audio" ? (targetState ? "Microphone on." : "Microphone muted.") : (targetState ? "Camera on." : "Camera off."));
+      setNotice(kind === "audio" ? (targetEnabled ? "Microphone on." : "Microphone muted.") : (targetEnabled ? "Camera on." : "Camera off."));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not change the microphone or camera state.");
+      setError(`${cause instanceof Error ? cause.message : "Could not sync the device state."} Your ${kind === "audio" ? "microphone" : "camera"} was changed locally.`);
     }
   };
 
@@ -1456,8 +1506,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           name: userName,
           stream: localStream,
           isLocal: true,
-          isMuted: Boolean(currentParticipant?.muted),
-          isCameraOff: Boolean(currentParticipant?.cameraOff),
+          isMuted: !localMicrophoneEnabled,
+          isCameraOff: !localCameraEnabled,
           isSpeaking: Boolean(localSpeaking),
           isHost: meeting.hostId === userId,
           isCoHost: meeting.coHostUserIds?.includes(userId),
@@ -1606,17 +1656,17 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
               <span className="call-control-group-label">Your devices</span>
             <button
               type="button"
-              aria-pressed={Boolean(currentParticipant?.muted)}
+              aria-pressed={!localMicrophoneEnabled}
               onClick={() => void toggleMedia("audio")}
             >
-              {currentParticipant?.muted ? "Turn microphone on" : "Mute microphone"}
+              {localMicrophoneEnabled ? "Mute microphone" : "Turn microphone on"}
             </button>
             <button
               type="button"
-              aria-pressed={Boolean(currentParticipant?.cameraOff)}
+              aria-pressed={!localCameraEnabled}
               onClick={() => void toggleMedia("video")}
             >
-              {currentParticipant?.cameraOff ? "Turn camera on" : "Turn camera off"}
+              {localCameraEnabled ? "Turn camera off" : "Turn camera on"}
             </button>
             <button
               type="button"

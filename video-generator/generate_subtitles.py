@@ -235,8 +235,8 @@ def main() -> None:
         subtitle_name = Path(lesson["relative_output_path"]).with_suffix(".vtt").name
         subtitle_path = PUBLIC_SUBTITLES / subtitle_name
 
-        # Python Basics has a manually reviewed synchronization fix; retain its
-        # verified cues, including the audible final narration boundary.
+        # Keep the manually reviewed Python Basics VTT intact; it is aligned
+        # against the narration audio and should only be regenerated intentionally.
         if lesson["lesson_title"].strip().lower() == "python basics":
             print(f"Kept reviewed captions: {subtitle_path.name}")
             continue

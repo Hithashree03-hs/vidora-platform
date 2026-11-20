@@ -5,10 +5,14 @@ import { LiveKitCallSession } from "./livekitCallClient";
 // Create hoisted mock definitions for Room
 const { mockRoomInstance } = vi.hoisted(() => {
   const listeners: Record<string, Function[]> = {};
+  let cameraEnabled = false;
+  let microphoneEnabled = false;
 
   const mockLocalParticipant = {
-    setCameraEnabled: vi.fn().mockResolvedValue(undefined),
-    setMicrophoneEnabled: vi.fn().mockResolvedValue(undefined),
+    get isCameraEnabled() { return cameraEnabled; },
+    get isMicrophoneEnabled() { return microphoneEnabled; },
+    setCameraEnabled: vi.fn().mockImplementation(async (enabled: boolean) => { cameraEnabled = enabled; }),
+    setMicrophoneEnabled: vi.fn().mockImplementation(async (enabled: boolean) => { microphoneEnabled = enabled; }),
     setScreenShareEnabled: vi.fn().mockResolvedValue(undefined),
   };
 
@@ -33,6 +37,8 @@ const { mockRoomInstance } = vi.hoisted(() => {
     },
     reset: () => {
       mockRoom.state = "disconnected";
+      cameraEnabled = false;
+      microphoneEnabled = false;
       for (const k of Object.keys(listeners)) delete listeners[k];
       mockLocalParticipant.setCameraEnabled.mockClear();
       mockLocalParticipant.setMicrophoneEnabled.mockClear();
@@ -104,6 +110,30 @@ describe("LiveKitCallSession", () => {
 
     expect(mockRoomInstance.localParticipant.setCameraEnabled).toHaveBeenCalledWith(false);
     expect(mockRoomInstance.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
+  });
+
+  it("exposes the actual local device state after each toggle", async () => {
+    const session = new LiveKitCallSession();
+    await session.connect("wss://livekit.example.com", "mock-token", {
+      cameraEnabled: true,
+      microphoneEnabled: true,
+    });
+
+    expect(session.isCameraEnabled()).toBe(true);
+    expect(session.isMicrophoneEnabled()).toBe(true);
+    await session.setCameraEnabled(false);
+    await session.setMicrophoneEnabled(false);
+    expect(session.isCameraEnabled()).toBe(false);
+    expect(session.isMicrophoneEnabled()).toBe(false);
+  });
+
+  it("does not report a successful toggle when LiveKit did not change the local track", async () => {
+    const session = new LiveKitCallSession();
+    await session.connect("wss://livekit.example.com", "mock-token", { microphoneEnabled: true });
+    mockRoomInstance.localParticipant.setMicrophoneEnabled.mockImplementationOnce(async () => undefined);
+
+    await expect(session.setMicrophoneEnabled(false)).resolves.toBe(false);
+    expect(session.isMicrophoneEnabled()).toBe(true);
   });
 
   it("handles remote participant tracks subscription and unsubscription", async () => {

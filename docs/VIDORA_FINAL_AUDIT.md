@@ -527,192 +527,75 @@ after that point was not available for review.
   30 seconds along with the unread count. TypeScript and the full frontend suite
   pass after this change; no component-level test currently exercises the timer.
 
-### Six-module release status
+## Definitive release-readiness status — 20 November 2026
 
-The implementation and automated tests for all six modules are present. The
-automated suites cover comment translation/reporting/moderation/reply
-notification logic, download history/quota/size/failure behavior, subscription
-cancellation/payment verification/expiry logic, authentication and device
-security, player controls/subtitle tracks, and call signaling/collaboration.
-Automated coverage does not prove the live provider or browser workflows below.
+This section supersedes the historical 17 November snapshot above.
 
-- Comments: two harmless provider smoke requests succeeded (`en -> es` via
-  MyMemory and `en -> hi` via Bhashini). These do not verify every language pair.
-  The notification flow still needs a real cross-account browser test; a user's
-  reply to their own comment is intentionally suppressed.
-- Downloads: invalid-source and quota logic have automated coverage. Real
-  browser download/resume, quota exhaustion, actual byte size, and interrupted
-  transfer behavior were not manually exercised. Sequential partial ranges may
-  remain `STREAMING` because the server cannot observe whether the browser has
-  assembled a full file from multiple responses.
-- Subscriptions: cancellation and expiry behavior have automated coverage.
-  Razorpay checkout, signature verification, provider cancellation, webhook
-  recovery, and real expiry remain unverified without Razorpay credentials.
-- Login security: automated coverage includes OTP, sessions, trusted devices,
-  password changes, and alerts. SMTP connectivity/authentication was checked
-  without sending mail; actual OTP and receipt delivery remains unverified.
-- Player: all nine published lessons have local 480p/720p sidecars and subtitle
-  tracks passed structural VTT and narration-script coverage checks. Actual
-  audio synchronization and browser playback were not manually verified. A
-  subtitle-generator rerun requiring a package download and overwriting existing
-  tracks was rejected by automatic approval review; no subtitle files were
-  changed, and read-only validation was used instead.
-- Calls: mocked and service-level coverage passes, but a real call was not
-  established. LiveKit and TURN credentials are absent.
+### Current decision
 
-### Configuration, performance, and deployment gates
+**NO-GO for production deployment and for claiming all six internship tasks are complete.** The source changes and automated checks are ready for a reviewer, but production configuration, browser evidence, and several conditional or absent requirements remain outstanding. No deployment target, production domain, or hosting credentials were supplied, so no deployment was performed.
 
-The local backend environment has no Razorpay key/secret/webhook secret, no
-LiveKit URL/key/secret, and no TURN URL/shared secret. `API_PUBLIC_URL` points
-to a local/private host and cannot receive Razorpay webhooks. SMTP credentials
-are present and the SMTP authentication check succeeded, but no message was
-sent. No private translation endpoint is configured; the two public-provider
-smoke requests above succeeded.
+### Eight release tasks
 
-The latest production build emitted: entry JavaScript 420.61 kB (123.90 kB
-gzip), Calls page 67.72 kB (20.08 kB gzip), deferred LiveKit SDK 599.01 kB
-(157.24 kB gzip), and E2EE worker 101.65 kB. Vite still warns about the deferred
-SDK chunk exceeding 500 kB. Existing local media is API-proxied without reserved
-CDN bandwidth; deployment should select CDN/object storage capacity from
-measured traffic. The in-memory rate limiter is suitable only for a single
-backend instance unless shared storage is added.
+| Priority | Task | Current status | Evidence and remaining work |
+|---:|---|---|---|
+| 1 | Set Node 22.22.0+ as normal development runtime | **Version pinned and installed; default-shell PATH unresolved** | .nvmrc and .node-version specify 22.23.5, and that binary is installed under the user programs directory. The current shell still resolves bare node to 22.20.0. Full tests and builds were run with the installed 22.23.5 directory explicitly prepended to PATH. Configure the regular terminal or Node version manager to select it automatically. |
+| 2 | Complete manual browser checks | **NOT TESTED** | CUA returned no browser or app surfaces. No browser version, console inspection, responsive walkthrough, player check, or account-flow check could be recorded. |
+| 3 | Configure a controlled QA inbox and verify OTP | **BLOCKED** | SMTP configuration is present, but no independently controlled recipient is configured. No OTP or receipt email was sent. |
+| 4 | Configure Razorpay Test Mode and public webhook | **PARTIALLY CONFIGURED** | Test key ID and key secret are present by shape only; values were not printed. The webhook secret is absent and the API URL is local HTTP. The supplied screenshot shows Test Mode Checkout opening, not a completed payment. No payment or webhook delivery was performed. |
+| 5 | Configure LiveKit/TURN and test two devices | **BLOCKED** | LiveKit and TURN settings are absent. No two-device call was performed. |
+| 6 | Correct Python Basics subtitles | **CORRECTED; browser verification pending** | The canonical VTT covers all 180 narration words in 25 ordered, non-overlapping cues. Cue edges are within 1 ms of ffmpeg-detected silence boundaries in the 99.880-second media; final cue is 98.558 seconds. The local active LessonSubtitle URL selects /subtitles/01-python-basics.vtt. The original is preserved at frontend/.subtitle-backups/01-python-basics.original-20261120.vtt. Browser playback/listening remains unverified. |
+| 7 | Review complete security requirements | **Repository review complete for available source; source traceability limited** | Production CORS was hardened to require a public HTTPS frontend origin; seven focused CORS tests passed. The prior audit source indicates its security checklist ended at SQL, and a complete continuation was not present in the inspected material. Security review and release actions are in docs/SECURITY_REVIEW.md. |
+| 8 | Reassess performance and run final regression | **Automated checks PASSED; live-load check NOT TESTED** | On Node 22.23.5: frontend 45 files / 425 tests passed; backend 58 files passed and 1 skipped, with 592 passed / 3 skipped against isolated schema vidora_qa_release_20261119; root production build passed. Latest Vite output has a 428.84 kB entry bundle (126.60 kB gzip) and a deferred 599.01 kB LiveKit bundle (157.24 kB gzip), which still triggers the 500 kB advisory. No load benchmark or CDN capacity test was run. |
 
-The current local Node version is 22.20.0, while the installed frontend
-dependency `machina@7.0.1` declares Node `>=22.22`. Tests and builds passed on
-22.20.0, but CI/build environments should align to 22.22 or pin a compatible
-dependency before release.
+### Six internship-task demonstration readiness
 
-The Git worktree was already broadly modified and contained untracked project
-artifacts before this rerun; changes were preserved. `git diff --check` is clean
-of whitespace errors, though Git reports configured LF-to-CRLF conversion
-warnings.
+| Task | Ready for full demonstration? | Remaining evidence or gap |
+|---|---|---|
+| Multilingual commenting | **No** | Browser cross-account moderation/notification checks and human review of translation quality remain. |
+| Video download management | **No** | Browser save, interruption/resume, quota presentation, and device restriction behavior remain unverified; registered-device enforcement was not found. |
+| Subscription management and Razorpay | **No** | Checkout opening is evidenced. A Test Mode payment, backend verification/activation, webhook delivery/replay, receipt, cancellation, and expiry recovery have not been exercised with Razorpay. |
+| Login security and device tracking | **No** | OTP delivery to an owned QA inbox and browser/session flows remain unverified; mobile/SMS OTP is not implemented. |
+| Custom HTML5 video player | **No** | The 10-second controls and Vidora-only playback coordinator have automated regression coverage, but real-browser seek, same-tab, cross-tab, storage fallback, cleanup, and subtitle playback checks remain NOT TESTED. |
+| Real-time video calling | **No** | LiveKit/TURN configuration and a two-device call are missing. Optional recording has no working implementation. |
 
-### Remaining manual release checklist
+### Comment and checkout fixes — 20 November 2026
 
-1. Use two authenticated accounts: post a reply to the first account's comment,
-   approve it, confirm its notification appears, and confirm self-replies do not
-   notify.
-2. Exercise comments, translation, report reasons, moderation, revision history,
-   and preference saving in a browser.
-3. Download real lessons in supported browsers; verify displayed size/history,
-   interrupted-transfer status, resume behavior, and quota exhaustion.
-4. Run a real Razorpay test payment and `payment.captured` webhook, then test
-   cancellation and expiry/recovery.
-5. Deliver a real OTP and receipt to a controlled inbox; test a new browser,
-   trusted-device revocation, sessions, and password change.
-6. Play each configured media source; verify subtitles against audio, shortcuts,
-   responsive controls, quality, buffering, and progress saving.
-7. Configure LiveKit/TURN and test a real two-browser call, including permissions,
-   screen sharing, reconnect, and TURN relay.
-8. Walk every page at desktop, tablet, and mobile widths in light and dark modes;
-   check menus, dropdown contrast, forms, loading, empty, error, success, and
-   notification states.
+- French translation now runs immediately when selected, independently of saving the preferred-language setting, and runs automatically for the saved language when comments load. The current user's pending comments are supported; other users' pending comments remain excluded by server authorization. Translation status/errors are visible.
+- The comment composer now exposes explicit approximate-location sharing and a stop-sharing action using the existing user profile location. It does not request device GPS. Added a caret-aware emoji picker. Translation applies on language selection and saved-preference load; provider errors have a visible retry action.
+- The supplied screenshot is rendered by the inline subscriptions flow in `App.tsx`, which already passes the shared UPI Checkout configuration. The separate `SubscriptionsPage.tsx` is not the shown route. The screenshot still shows UPI absent; Razorpay Test Mode account/configuration availability is unresolved. Cards, Netbanking, and Wallet remain available through default Checkout blocks.
+- Automated tests cover translation eligibility/privacy, location enable/clear and authorization, emoji insertion, and Checkout method configuration. No browser UI or provider-payment check was performed.
+- After the provided checkout screenshot, rechecked the actual route wiring. The app already supplies UPI config; the screenshot therefore points to merchant/payment configuration availability or a stale running bundle. Checkout configuration tests passed (20 tests), and root production build passed. No post-fix browser/provider verification was available.
 
-### Final recommendation
+### Automated checks actually run
 
-**Not ready for production release.** Automated tests, builds, dependency audits,
-and migration status are green. Release remains gated on Razorpay and public
-webhook configuration, LiveKit/TURN, manual browser and cross-account tests,
-actual email delivery, responsive UI review, subtitle/audio review, and a build
-runtime aligned with the declared Node requirement. The request attachment's
-remaining security-review requirements after `SQL` should be supplied before a
-complete review of that section can be claimed.
+- Frontend: 45 test files passed; 425 tests passed.
+- Backend: 58 test files passed, 1 skipped; 592 tests passed and 3 skipped, restricted to the isolated QA schema vidora_qa_release_20261119.
+- Root production build: frontend TypeScript/Vite build and backend TypeScript build passed on Node 22.23.5.
+- Playback coordinator/seek focused tests previously passed: 5 files, 106 tests.
+- Razorpay UPI focused frontend/backend tests previously passed: frontend 19 tests and backend 28 tests. Those tests use mocks and fixtures; they do not establish provider payment or webhook success.
+- Vite continues to warn about the deferred LiveKit chunk. npm audit was not rerun in this release pass. No browser verification, real email delivery, payment, webhook, or call is claimed.
 
-## Current release-readiness status - 17 November 2026
+### Release actions still required
 
-This is the latest rerun and supersedes older counts and provider coverage
-statements above. Existing worktree changes were preserved.
+1. Set the ordinary development shell/CI runtime to the pinned Node 22.23.5, then run checks there by default.
+2. Supply the missing remainder of the security requirements if a complete traceability audit is required.
+3. Configure a controlled QA inbox and verify an OTP without exposing its code.
+4. In Razorpay Test Mode, ensure the active Checkout configuration displays UPI. If the method is unavailable for the account, confirm Test Mode availability with the account owner/Razorpay; a display configuration cannot enable an unavailable method. Configure the webhook secret and a public HTTPS webhook endpoint, then run success/failure/cancel/replay checks. Never use live credentials for QA.
+5. Configure LiveKit and a public TURN service, then perform the two-device call checks.
+6. Run the documented browser walkthroughs for comments, downloads, subscriptions, account security, players/subtitles, and calls; record browser/version and observed results.
+7. Choose the deployment host/domain, TLS termination, database, media/CDN capacity, and scaling plan. Process-local rate limits and call state require a single API instance unless moved to shared storage.
 
-### Automated verification — PASSED
+No real payment, external email, call, production deployment, or destructive database operation was performed.
 
-| Check | Evidence |
-|---|---|
-| Frontend tests | 41 files, 397 tests passed on Node 22.22.0. |
-| Backend tests | 57 files, 578 tests passed on Node 22.22.0. Three release QA integration tests ran against isolated schema `vidora_qa_release_20261117_1830`; fixtures were cleaned up. |
-| TypeScript and builds | Frontend `tsc -b`, Vite production build, and backend `tsc` passed on Node 22.22.0. |
-| Dependency audits | Frontend and backend each report zero vulnerabilities. Root override resolves Prisma's `deepmerge-ts` to 8.0.2. |
-| Prisma migration status | Read-only check reports 30 migrations and the public schema up to date. No migration, reset, truncation, or deletion was run. |
-| Lint | NOT TESTED; no project lint script or lint configuration is present. |
-| Translation codes | The catalog contains 43 codes. Real public-provider smoke requests returned changed, non-empty text for 43/43 codes using one fixed harmless sentence. Both `zh-Hans` and `zh-Hant` succeeded; focused tests assert routing to `zh-CN` and `zh-TW`. The smoke check verifies response availability, not linguistic quality. |
-| Comment integration | QA database test verifies cross-account approval sends one completed outbox notification to the parent author; no notification before approval or for a self-reply. Report duplicate rejection, moderator dismissal, and report history also passed. |
-| Download integration | QA database and HTTP stream test verified the actual MP4 response byte count and `Content-Length`, saved size/history, failure record, quota exhaustion, and IST-day quota reset. It did not use a browser. |
-| Account security integration | QA database test verified trusted-device revocation requires OTP again, password change updates the hash, the prior session is revoked, and the current session remains. Email transport was mocked for this test. |
-| Payment logic | Automated HMAC/signature, captured-payment verification, raw-body webhook, failure rejection, cancellation, and expiry code-path tests passed. They use test vectors/fixtures; no real payment was initiated. |
-| Player keyboard shortcuts | Automated keydown tests confirm Left Arrow seeks back 10 seconds and Right Arrow forward 30 seconds; Shift changes the seek to 30/60 seconds. |
+### Razorpay saved Test Mode configuration ID - 20 November 2026
 
-The production build emits a 420.61 kB entry chunk (123.90 kB gzip), a 67.72
-kB Calls page chunk (20.08 kB gzip), a 599.01 kB deferred LiveKit chunk (157.24
-kB gzip), and a 101.65 kB E2EE worker. Vite still warns about the deferred
-LiveKit chunk exceeding 500 kB. Calls are lazy-loaded; the large SDK is absent
-from the initial entry chunk.
+The Dashboard screenshot showed a saved UPI Checkout configuration ID that had not been selected by Vidora. The backend now returns the mode-specific `RAZORPAY_CHECKOUT_CONFIG_ID` to the client, and the active Checkout options pass it as `checkout_config_id`. The local ignored backend `.env` has the Test Mode ID from the screenshot; Live Mode configuration remains separate. Focused frontend tests (21) and backend payment/signature/webhook tests (29) passed; the production build passed. Restart the backend and open a new Checkout to verify provider display. No payment or webhook was initiated or claimed.
 
-### Manual verification — NOT TESTED
+### Razorpay Dashboard state from latest screenshot
 
-No interactive browser session was available (`native pipe is unavailable`).
-The completed HTTP, database, and unit tests do not establish browser behavior.
-Still untested manually:
+The latest Test Mode screenshot still shows Standard payment options selected, with the saved UPI configuration separate and not selected as default. To apply it, choose the UPI configuration, select Save as Default from its options, and Save all changes. Restart the backend so it loads `RAZORPAY_CHECKOUT_CONFIG_ID`, then open a fresh Checkout. No post-step browser display is verified yet.
 
-- Cross-account notification rendering, translation preference UI, and
-  moderation controls.
-- Native browser file-save behavior, resume/interruption, displayed size, and
-  quota/error presentation.
-- Real Razorpay checkout, provider webhook delivery, failure, cancellation,
-  receipt delivery, and paid-plan expiry.
-- Inbox receipt of an OTP, plus new-device flow, session revocation, and
-  password-change UI.
-- Real playback across browsers, audible subtitle synchronization, and the
-  arrow-key behavior in the browser.
-- A two-browser call with audio, video, screen share, chat, participant
-  controls, reconnection, and TURN relay.
-- Page-by-page desktop/tablet/mobile presentation, contrast, dropdowns, forms,
-  loading, empty, error, and notification states.
+### Order-level Razorpay Checkout configuration ID
 
-### Externally blocked — BLOCKED
-
-Environment inspection printed presence flags only. Razorpay test key ID,
-matching key secret, and webhook secret are absent. `API_PUBLIC_URL` resolves to
-a local/private address, so Razorpay cannot reach its webhook. For test mode,
-set `RAZORPAY_KEY_ID=rzp_test_...`, its matching `RAZORPAY_KEY_SECRET`, and
-`RAZORPAY_WEBHOOK_SECRET` in ignored `backend/.env`; expose
-`https://<public-api-host>/api/v1/subscriptions/webhook` and subscribe to
-`payment.captured` with that same webhook secret. Use only controlled Razorpay
-test accounts; no payment was initiated.
-
-`LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `TURN_URLS`, and
-`TURN_SHARED_SECRET` are absent. Add them only to ignored `backend/.env` from
-the LiveKit and TURN provider dashboards before a two-browser test. No call was
-initiated. SMTP is configured, but no explicitly configured controlled QA
-recipient is available. The actual OTP send was not attempted in this rerun;
-automatic review had rejected sending to an environment-derived address whose
-ownership was not established. No email or OTP was sent or exposed. Receipt
-email remains unavailable until a genuine test payment is completed.
-
-### Unresolved defects — FAILED / BLOCKED
-
-- **Subtitle content mismatch (FAILED):** the nine configured English VTT assets
-  are structurally valid. Compared with the local narration scripts, eight have
-  100% word overlap; Python Basics has 164/180 words (91.1%). Its final cue ends
-  at 98.561s while the production manifest records 99.880s, a 1.319s gap. The
-  other eight final cues match their manifest durations. This is a content and
-  timing discrepancy, not a verified audio-synchronization result. No VTT was
-  changed. Correcting `frontend/public/subtitles/01-python-basics.vtt` requires
-  comparing against the actual audio and your approval to replace the existing
-  asset.
-- **Runtime PATH (BLOCKED):** `.nvmrc` and package `engines` now specify
-  Node 22.22.0 or newer, and all final tests/builds passed on a temporary
-  Node 22.22.0 binary. The machine's default `node` remains 22.20.0. Switch the
-  normal development/CI runtime to 22.22.0+ before routine use.
-- **Bundle size (NOT TESTED under live load):** the deferred LiveKit chunk still
-  triggers Vite's >500 kB warning. No call traffic or CDN/load benchmark was
-  available. Local media is API-proxied without reserved CDN capacity; choose a
-  CDN/object-store deployment plan from expected concurrency and egress.
-- **Security requirement source (BLOCKED):** the supplied original text ends
-  after `SQL`; its remaining security requirements were not available for a
-  complete requirement-by-requirement review.
-
-### Release recommendation
-
-**NO-GO for production.** Automated gates pass, but the Python Basics subtitle
-discrepancy is unresolved, live browser workflows remain untested, credentials
-for real payments and group calls are absent, a controlled QA inbox is not
-configured, and the normal Node PATH is below the required version.
+The backend now includes the optional `RAZORPAY_CHECKOUT_CONFIG_ID` as `checkout_config_id` in the Razorpay Orders API request. The frontend continues to apply the saved ID when opening Checkout and uses the runtime UPI block only when no saved ID is configured. Tests cover the configured and absent cases. The ID is set in ignored local `backend/.env`; restart the backend. No real payment or visual UPI confirmation is claimed.

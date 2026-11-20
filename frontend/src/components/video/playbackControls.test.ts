@@ -51,11 +51,11 @@ describe("hosted video playback controls", () => {
 
     it.each(sourceProfiles)("$source uses the same button and keyboard seek offsets", ({ duration }) => {
       expect(SEEK_BACKWARD_SECONDS).toBe(10);
-      expect(SEEK_FORWARD_SECONDS).toBe(30);
+      expect(SEEK_FORWARD_SECONDS).toBe(10);
       expect(getSeekOffset("backward")).toBe(-10);
-      expect(getSeekOffset("forward")).toBe(30);
+      expect(getSeekOffset("forward")).toBe(10);
       expect(getKeyboardSeekOffset("ArrowLeft")).toBe(-10);
-      expect(getKeyboardSeekOffset("ArrowRight")).toBe(30);
+      expect(getKeyboardSeekOffset("ArrowRight")).toBe(10);
       expect(getKeyboardSeekOffset("ArrowUp")).toBeNull();
       expect(isCtrlSeekShortcut("ArrowLeft", true)).toBe(true);
       expect(isCtrlSeekShortcut("ArrowRight", true)).toBe(true);
@@ -63,7 +63,8 @@ describe("hosted video playback controls", () => {
       expect(isCtrlSeekShortcut("ArrowRight", true, true)).toBe(false);
       expect(isCtrlSeekShortcut("ArrowRight", true, false, true)).toBe(false);
       expect(getClampedSeekTarget(80, getSeekOffset("backward"), duration)).toBe(70);
-      expect(getClampedSeekTarget(80, getSeekOffset("forward"), duration)).toBe(110);
+      expect(getClampedSeekTarget(80, getSeekOffset("forward"), duration)).toBe(90);
+      expect(getSeekOffset("forward", true)).toBe(60);
     });
 
     it("clamps backward and forward seeks to the video duration boundaries", () => {

@@ -319,7 +319,7 @@ describe("Task 3 Phase 6: Full Video Player Regression & Feature Integration Aud
       expect(mockDoc.exitPictureInPicture).toHaveBeenCalled();
     });
 
-    it("resolves double-tap left to -10s seek and double-tap right to +30s seek", () => {
+    it("resolves double-tap left and right to 10s seeks", () => {
       // Double-tap on left third (fraction = 0.2 < 0.4)
       const leftAction = resolveTouchTapAction(0.2, true);
       expect(leftAction.type).toBe("seek-backward");
@@ -331,7 +331,7 @@ describe("Task 3 Phase 6: Full Video Player Regression & Feature Integration Aud
       const rightAction = resolveTouchTapAction(0.8, true);
       expect(rightAction.type).toBe("seek-forward");
       if (rightAction.type === "seek-forward") {
-        expect(rightAction.seconds).toBe(30);
+        expect(rightAction.seconds).toBe(10);
       }
 
       // Double-tap in center (fraction = 0.5) toggles play

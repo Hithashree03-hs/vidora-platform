@@ -8,6 +8,17 @@ A full-stack video streaming and learning platform.
 - Database: PostgreSQL, Prisma ORM
 
 ## Development
+Use Node 22.23.5 as the recommended development runtime (`.nvmrc` and
+`.node-version` pin this version; the package engine minimum is Node 22.22.0).
+On Windows, if the installed versioned Node directory is not first on PATH,
+prepend it in the current PowerShell terminal before running npm commands:
+
+```powershell
+$node22 = Join-Path $env:LOCALAPPDATA 'Programs\node-v22.23.5-win-x64'
+$env:PATH = "$node22;$env:PATH"
+node --version  # expected: v22.23.5
+```
+
 See the project documentation in the docs directory.
 
 ## Real-Time Video Calling Architecture

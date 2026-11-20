@@ -6,7 +6,7 @@ import { API_BASE_URL, apiFetch, checkBackendHealth, getCourses } from "./servic
 import { getAuthorizedDownloadUrl } from "./services/downloadUrl";
 import { downloadLesson, triggerBrowserDownload } from "./services/downloadService";
 import { isCurrentSubscriptionSnapshot, persistSubscriptionPlan } from "./services/subscriptionState";
-import { getCheckoutStartError, isValidTestCheckoutOrder } from "./services/subscriptionCheckout";
+import { createRazorpaySubscriptionCheckoutOptions, loadRazorpayCheckout, requestRazorpayTestOrder } from "./services/subscriptionCheckout";
 import AuthScreen from "./AuthScreen";
 import LessonComments from "./components/LessonComments";
 import DownloadHistory from "./components/DownloadHistory";
@@ -396,8 +396,10 @@ export default function App() {
     }
     let active = true;
     const requestRevision = subscriptionRevisionRef.current;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
     setSubscriptionSyncing(true);
-    void apiFetch("/subscriptions/me", auth.token)
+    void apiFetch("/subscriptions/me", auth.token, { signal: controller.signal })
       .then((response) => {
         const plan = (response as { data?: { plan?: unknown } }).data?.plan;
         if (active && isCurrentSubscriptionSnapshot(requestRevision, subscriptionRevisionRef.current) && typeof plan === "string" && plan) {
@@ -410,10 +412,19 @@ export default function App() {
         }
       })
       .catch((cause: unknown) => {
-        if (active) setSubscriptionSyncError(cause instanceof Error ? cause.message : "Unable to refresh your current subscription.");
+        if (active) setSubscriptionSyncError(controller.signal.aborted
+          ? "Checking your current subscription timed out. Retry before choosing a plan."
+          : cause instanceof Error ? cause.message : "Unable to refresh your current subscription.");
       })
-      .finally(() => { if (active) setSubscriptionSyncing(false); });
-    return () => { active = false; };
+      .finally(() => {
+        window.clearTimeout(timeout);
+        if (active) setSubscriptionSyncing(false);
+      });
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+      controller.abort();
+    };
   }, [auth?.token, subscriptionRefreshKey]);
   type DownloadUsage = {
     plan: "FREE" | "BRONZE" | "SILVER" | "GOLD";
@@ -1028,58 +1039,27 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
         setSubscriptionRefreshKey((revision) => revision + 1);
         return;
       }
-      // First try to create a Razorpay order (only works when Razorpay keys are configured)
-      const orderResponse = await fetch(`${API_BASE_URL}/subscriptions/orders`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${auth.token}`,
-        },
-        body: JSON.stringify({ plan, billingPeriod: period }),
-      });
-      const orderResult = await orderResponse.json() as { success?: boolean; message?: string; data?: unknown };
-      const orderData = orderResult?.data;
+      // Create the server-verified test order before loading Checkout.
+      const order = await requestRazorpayTestOrder(
+        `${API_BASE_URL}/subscriptions/orders`,
+        auth.token,
+        plan,
+        period,
+      );
 
-      if (!orderResponse.ok || !orderResult.success) {
-        throw new Error(getCheckoutStartError(orderResponse.status, orderResult.message));
-      }
-
-      if (orderResponse.ok && orderResult?.success && isValidTestCheckoutOrder(orderData)) {
         // Razorpay is configured — open the payment sheet
-        type CheckoutOptions = {
-          key: string; amount: number; currency: string; name: string;
-          description: string; order_id: string;
-          prefill: { name: string; email: string };
-          handler: (payment: { razorpay_payment_id: string; razorpay_order_id: string; razorpay_signature: string }) => void;
-          modal?: { ondismiss?: () => void };
-        };
-        type CheckoutConstructor = new (options: CheckoutOptions) => {
-          open: () => void;
-          on: (event: "payment.failed", handler: () => void) => void;
-        };
-        let Checkout = (window as unknown as { Razorpay?: CheckoutConstructor }).Razorpay;
-        if (!Checkout) {
-          await new Promise<void>((resolve, reject) => {
-            const script = document.createElement("script");
-            script.src = "https://checkout.razorpay.com/v1/checkout.js";
-            script.onload = () => resolve();
-            script.onerror = () => reject(new Error("Could not load Razorpay Checkout."));
-            document.body.appendChild(script);
-          });
-          Checkout = (window as unknown as { Razorpay?: CheckoutConstructor }).Razorpay;
-        }
-        if (!Checkout) throw new Error("Razorpay Checkout is unavailable.");
-        const order = orderData;
-        const checkout = new Checkout({
-          key: order.keyId, amount: order.amount, currency: order.currency,
-          name: "Vidora", description: `${plan} subscription`, order_id: order.orderId,
-          prefill: { name: auth.user.name, email: auth.user.email },
-          modal: { ondismiss: () => {
+        const Checkout = await loadRazorpayCheckout();
+        const checkout = new Checkout(createRazorpaySubscriptionCheckoutOptions(
+          order,
+          plan,
+          { name: auth.user.name, email: auth.user.email },
+          {
+            onDismiss: () => {
             checkoutModalOpen = false;
             setCheckoutPlan(null);
             window.alert("Checkout was closed. Choose the same plan to retry.");
-          } },
-          handler: (payment) => {
+            },
+            onPayment: (payment) => {
             void (async () => {
               let verified: { data: { plan: string } } | null = null;
               for (let attempt = 0; attempt < 3 && !verified; attempt += 1) {
@@ -1117,8 +1097,9 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                 checkoutModalOpen = false;
                 setCheckoutPlan(null);
               });
+            },
           },
-        });
+        ));
         checkout.on("payment.failed", () => {
           checkoutModalOpen = false;
           setCheckoutPlan(null);
@@ -1127,9 +1108,6 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
         checkout.open();
         checkoutModalOpen = true;
         return;
-      }
-
-      throw new Error(getCheckoutStartError(orderResponse.status, "The payment order response was incomplete."));
 
     } catch (error) {
       setCheckoutError(error instanceof Error ? error.message : "Could not start checkout. Check that the backend is reachable.");
@@ -2272,9 +2250,16 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
               </p>
               <p className="subscription-entitlements-note">Daily viewing allowances reset at midnight IST. Cloudinary videos are resized to your plan. Local lessons include 480p and 720p versions for capped playback.</p>
 
-              {subscriptionSyncError && <p role="alert">Could not refresh the current subscription: {subscriptionSyncError}</p>}
-              {subscriptionSyncing && <p role="status">Refreshing current subscription.</p>}
-              {checkoutPlan && <p role="status" className="checkout-progress">Checkout is open for your {checkoutPlan} plan. Complete payment securely to continue.</p>}
+              {subscriptionSyncError && <p id="subscription-sync-error" role="alert">
+                Could not refresh the current subscription: {subscriptionSyncError}{" "}
+                <button type="button" onClick={() => {
+                  setSubscriptionSyncing(true);
+                  setSubscriptionSyncError("");
+                  setSubscriptionRefreshKey((revision) => revision + 1);
+                }}>Retry status check</button>
+              </p>}
+              {subscriptionSyncing && <p id="subscription-sync-status" role="status">Checking your current subscription before enabling plan selection.</p>}
+              {checkoutPlan && <p id="checkout-progress" role="status" className="checkout-progress">Preparing secure checkout for your {checkoutPlan} plan.</p>}
               {checkoutError && <p role="alert" className="checkout-error">{checkoutError}</p>}
               <div className="subscription-toolbar">
                 <p className="current-plan" aria-live="polite">
@@ -2335,10 +2320,20 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                       className={`continue-button${isFeaturedPlan && !isPlanCurrent ? " plan-primary-button" : ""}`}
 
                       onClick={() => void handleChoosePlan(plan.id)}
-                      disabled={subscriptionSyncing || checkoutPlan !== null || isPlanCurrent}
+                      disabled={subscriptionSyncing || Boolean(subscriptionSyncError) || checkoutPlan !== null || isPlanCurrent}
+                      aria-busy={subscriptionSyncing}
+                      aria-describedby={subscriptionSyncing
+                        ? "subscription-sync-status"
+                        : subscriptionSyncError
+                          ? "subscription-sync-error"
+                          : checkoutPlan === plan.id ? "checkout-progress" : undefined}
 
                     >
-                      {isPlanCurrent
+                      {subscriptionSyncing
+                        ? "Checking subscription..."
+                        : subscriptionSyncError
+                          ? "Plan check required"
+                        : isPlanCurrent
                         ? "Current plan"
                         : plan.id === "FREE"
                           ? checkoutPlan === "FREE" ? "Switching..." : "Switch to Free at expiry"

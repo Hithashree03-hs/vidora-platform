@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createYouTubeEmbedUrl, createYouTubePlayerConfig } from "./youtube";
+import { vidoraPlaybackCoordinator } from "./playbackCoordinator";
 
 type PlayerEvent<T = unknown> = { target: YouTubeApiPlayer; data: T };
 type YouTubeApiPlayer = {
@@ -86,6 +87,7 @@ export default function YouTubePlayer({
 }) {
   const iframe = useRef<HTMLIFrameElement>(null);
   const player = useRef<YouTubeApiPlayer | null>(null);
+  const playbackRegistrationRef = useRef<ReturnType<typeof vidoraPlaybackCoordinator.register> | null>(null);
   const pollTimer = useRef<number | null>(null);
   const lastSaved = useRef<number | null>(null);
   const initialStartAt = useRef(startAt);
@@ -103,6 +105,15 @@ export default function YouTubePlayer({
   onDurationChangeRef.current = onDurationChange;
   onEndedRef.current = onEnded;
   onNextRef.current = onNext;
+
+  useEffect(() => {
+    const registration = vidoraPlaybackCoordinator.register(() => player.current?.pauseVideo());
+    playbackRegistrationRef.current = registration;
+    return () => {
+      playbackRegistrationRef.current = null;
+      registration.unregister();
+    };
+  }, []);
 
   useEffect(() => {
     if (!playbackBlockedMessage) return;
@@ -142,6 +153,7 @@ export default function YouTubePlayer({
                   event.target.pauseVideo();
                   return;
                 }
+                playbackRegistrationRef.current?.claimPlayback();
                 hasPlayed.current = true;
                 saveProgress(event.target.getCurrentTime(), true);
                 setCountdown(null);

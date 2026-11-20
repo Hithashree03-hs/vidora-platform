@@ -97,6 +97,47 @@ describe("account security ownership", () => {
     expect(prismaMock.user.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: "user-a" }, data: { theme: "AUTO" } }));
   });
 
+  it("lets an authenticated user enable or stop location sharing beside their comments", async () => {
+    const server = app();
+    prismaMock.user.update
+      .mockResolvedValueOnce({ location: "Paris, France" })
+      .mockResolvedValueOnce({ location: null });
+
+    const denied = await request(server).patch("/security/profile/location").send({ location: "Paris, France" });
+    expect(denied.status).toBe(401);
+
+    const shared = await request(server)
+      .patch("/security/profile/location")
+      .set("Authorization", bearer("user-a"))
+      .send({ location: "Paris, France" });
+    expect(shared.status).toBe(200);
+    expect(shared.body.data.location).toBe("Paris, France");
+    expect(prismaMock.user.update).toHaveBeenLastCalledWith({
+      where: { id: "user-a" },
+      data: { location: "Paris, France" },
+      select: { location: true },
+    });
+
+    const stopped = await request(server)
+      .patch("/security/profile/location")
+      .set("Authorization", bearer("user-a"))
+      .send({ location: "" });
+    expect(stopped.status).toBe(200);
+    expect(stopped.body.data.location).toBeNull();
+    expect(prismaMock.user.update).toHaveBeenLastCalledWith({
+      where: { id: "user-a" },
+      data: { location: null },
+      select: { location: true },
+    });
+
+    const tooLong = await request(server)
+      .patch("/security/profile/location")
+      .set("Authorization", bearer("user-a"))
+      .send({ location: "x".repeat(121) });
+    expect(tooLong.status).toBe(400);
+    expect(prismaMock.user.update).toHaveBeenCalledTimes(2);
+  });
+
   it("persists Automatic, Light, and Dark preferences and reloads the saved value", async () => {
     let savedTheme = "AUTO";
     prismaMock.user.update.mockImplementation(async ({ data }: { data: { theme: string } }) => {

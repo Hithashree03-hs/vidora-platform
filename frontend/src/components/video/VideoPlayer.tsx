@@ -38,6 +38,7 @@ import {
   resolveTouchTapAction,
 } from "./crossBrowserMedia";
 import { handlePlayerSeekKeydown, registerPlayerKeyboardListener } from "./playerKeyboard";
+import { vidoraPlaybackCoordinator } from "./playbackCoordinator";
 import { normalizeSubtitleTracks, syncSubtitleTextTrackModes, type SubtitleTrackOption } from "./subtitleTracks";
 import {
   hasMediaSourceChanged,
@@ -97,6 +98,7 @@ export default function VideoPlayer({
 }: VideoPlayerProps) {
   const video = useRef<HTMLVideoElement>(null);
   const shell = useRef<HTMLDivElement>(null);
+  const playbackRegistrationRef = useRef<ReturnType<typeof vidoraPlaybackCoordinator.register> | null>(null);
   const previousSourceRef = useRef(src);
   const availableSubtitleTracks = useMemo(
     () => normalizeSubtitleTracks(subtitles, { url: captionUrl, language: captionLanguage }),
@@ -207,6 +209,15 @@ export default function VideoPlayer({
   const lastPeriodicTime = useRef(0);
   const hasStarted = useRef(false);
   const ended = useRef(false);
+
+  useEffect(() => {
+    const registration = vidoraPlaybackCoordinator.register(() => video.current?.pause());
+    playbackRegistrationRef.current = registration;
+    return () => {
+      playbackRegistrationRef.current = null;
+      registration.unregister();
+    };
+  }, []);
 
   const isPreviousDisabled = !onPrevious || (hasPrevious !== undefined && !hasPrevious);
   const isNextDisabled = !onNext || (hasNext !== undefined && !hasNext);
@@ -976,6 +987,7 @@ export default function VideoPlayer({
           }
         }}
         onPlay={(event) => {
+          playbackRegistrationRef.current?.claimPlayback();
           const position = event.currentTarget.currentTime;
           hasStarted.current = true;
           ended.current = false;

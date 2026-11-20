@@ -387,6 +387,8 @@ export async function createSubscriptionOrder(
 
   const offer = getSubscriptionOffer(planName as Exclude<keyof typeof SUBSCRIPTION_PLANS, "FREE">, billingPeriod as keyof typeof BILLING_OPTIONS);
 
+  const checkoutConfigId = process.env.RAZORPAY_CHECKOUT_CONFIG_ID?.trim() || undefined;
+
   const reservation = await prisma.$transaction(async (tx) => {
 
     await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${userId}), hashtext('subscription-order'))::text`;
@@ -489,6 +491,8 @@ export async function createSubscriptionOrder(
 
       keyId: process.env.RAZORPAY_KEY_ID,
 
+      checkoutConfigId,
+
       resumed: true,
 
     };
@@ -508,6 +512,8 @@ export async function createSubscriptionOrder(
       offer.amountPaise,
 
       subscription.id,
+
+      checkoutConfigId,
 
     );
 
@@ -538,6 +544,8 @@ export async function createSubscriptionOrder(
       billingPeriod,
 
       keyId: process.env.RAZORPAY_KEY_ID,
+
+      checkoutConfigId,
 
     };
 
@@ -685,7 +693,7 @@ async function activateCapturedPayment(
 
   if (
 
-    payment.order_id !== orderId || payment.status !== "captured" ||
+    payment.id !== paymentId || payment.order_id !== orderId || payment.status !== "captured" ||
 
     payment.amount !== subscription.amountPaise || payment.currency !== subscription.currency ||
 

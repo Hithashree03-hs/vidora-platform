@@ -975,7 +975,15 @@ export async function getCommentTranslation(
 ) {
   await assertLessonAccess(userId, lessonId);
   const comment = await prisma.comment.findFirst({
-    where: { id: commentId, lessonId, status: CommentStatus.APPROVED, deletedAt: null },
+    where: {
+      id: commentId,
+      lessonId,
+      deletedAt: null,
+      OR: [
+        { status: CommentStatus.APPROVED },
+        { status: CommentStatus.PENDING, userId },
+      ],
+    },
     select: { id: true, content: true, language: true, revisionVersion: true },
   });
   if (!comment) throw new CommentAccessError("Comment not found.", 404);

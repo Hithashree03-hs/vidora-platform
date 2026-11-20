@@ -11,6 +11,7 @@ import securityRoutes from "./routes/security.routes.js";
 import callRoutes from "./routes/call.routes.js";
 import notificationRoutes from "./routes/notification.routes.js";
 import videoRoutes from "./routes/video.routes.js";
+import { resolveCorsOrigins } from "./config/cors.js";
 
 const app = express();
 
@@ -38,9 +39,7 @@ app.use((_req, res, next) => {
 });
 
 
-const allowedOrigins = process.env.FRONTEND_URL
-  ? [process.env.FRONTEND_URL, "http://localhost:5173", "http://localhost:5174"]
-  : ["http://localhost:5173", "http://localhost:5174"];
+const allowedOrigins = resolveCorsOrigins(process.env.FRONTEND_URL, process.env.NODE_ENV);
 app.use(cors({
   origin: allowedOrigins,
   exposedHeaders: ["Content-Range", "Content-Length", "Accept-Ranges"],

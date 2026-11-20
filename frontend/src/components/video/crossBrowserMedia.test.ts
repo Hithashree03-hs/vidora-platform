@@ -223,9 +223,9 @@ describe("Task 3 Phase 4: Cross-Browser Media, iOS Safari & Touch Interactions",
       expect(resolveTouchTapAction(0.35, true)).toEqual({ type: "seek-backward", seconds: -10 });
     });
 
-    it("resolves double tap on the right side (> 60%) to seek forward 30s", () => {
-      expect(resolveTouchTapAction(0.65, true)).toEqual({ type: "seek-forward", seconds: 30 });
-      expect(resolveTouchTapAction(0.95, true)).toEqual({ type: "seek-forward", seconds: 30 });
+    it("resolves double tap on the right side (> 60%) to seek forward 10s", () => {
+      expect(resolveTouchTapAction(0.65, true)).toEqual({ type: "seek-forward", seconds: 10 });
+      expect(resolveTouchTapAction(0.95, true)).toEqual({ type: "seek-forward", seconds: 10 });
     });
 
     it("resolves double tap in the center (40% to 60%) to toggle play/pause", () => {

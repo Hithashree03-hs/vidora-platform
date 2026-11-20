@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { prismaMock, txMock, razorpayMock } = vi.hoisted(() => {
   const tx = {
     $queryRaw: vi.fn(),
-    subscription: { findFirst: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() },
+    subscription: { create: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() },
     user: { update: vi.fn() },
   };
   return {
@@ -82,6 +82,30 @@ describe("subscription payment reliability", () => {
     expect(prismaMock.subscription.create).not.toHaveBeenCalled();
   });
 
+  it("passes the saved Razorpay Checkout configuration ID with a new order", async () => {
+    const originalConfigId = process.env.RAZORPAY_CHECKOUT_CONFIG_ID;
+    process.env.RAZORPAY_CHECKOUT_CONFIG_ID = "config_U2TRJ7IUTCtAcn";
+    try {
+      txMock.subscription.findMany.mockResolvedValueOnce([]);
+      txMock.subscription.create.mockResolvedValueOnce({ ...baseSubscription, razorpayOrderId: null });
+      prismaMock.subscription.update.mockResolvedValueOnce({});
+      razorpayMock.createRazorpayOrder.mockResolvedValueOnce({
+        id: "order-new", amount: 19900, currency: "INR",
+      });
+
+      await expect(createSubscriptionOrder("user-1", "BRONZE", "MONTHLY"))
+        .resolves.toMatchObject({ checkoutConfigId: "config_U2TRJ7IUTCtAcn", orderId: "order-new" });
+      expect(razorpayMock.createRazorpayOrder).toHaveBeenCalledWith(
+        19900,
+        "subscription-1",
+        "config_U2TRJ7IUTCtAcn",
+      );
+    } finally {
+      if (originalConfigId === undefined) delete process.env.RAZORPAY_CHECKOUT_CONFIG_ID;
+      else process.env.RAZORPAY_CHECKOUT_CONFIG_ID = originalConfigId;
+    }
+  });
+
   it("does not issue a different order while a payment is pending", async () => {
     prismaMock.$transaction.mockImplementationOnce(async (callback: (client: typeof txMock) => Promise<unknown>) => {
       txMock.subscription.findMany.mockResolvedValueOnce([{ ...baseSubscription }]);
@@ -101,6 +125,7 @@ describe("subscription payment reliability", () => {
   });
 
   it.each([
+    ["payment id", { id: "other-payment" }],
     ["payment order", { order_id: "other-order" }],
     ["payment status", { status: "authorized" }],
     ["payment amount", { amount: 19901 }],
@@ -143,6 +168,28 @@ describe("subscription payment reliability", () => {
     expect(result).toMatchObject({ activatedNow: false, invoiceNumber: "VID-123" });
     expect(prismaMock.$transaction).not.toHaveBeenCalled();
     expect(razorpayMock.fetchRazorpayPayment).not.toHaveBeenCalled();
+  });
+
+  it("does not activate twice when the same successful checkout callback is repeated", async () => {
+    const activeSubscription = {
+      ...baseSubscription,
+      status: SubscriptionStatus.ACTIVE,
+      razorpayPaymentId: "payment-1",
+      invoiceNumber: "VID-20260101-ION-1",
+      expiresAt: new Date("2026-02-01T00:00:00.000Z"),
+    };
+    prismaMock.subscription.findFirst
+      .mockResolvedValueOnce({ ...baseSubscription })
+      .mockResolvedValueOnce(activeSubscription);
+
+    const first = await verifySubscriptionPayment("user-1", "subscription-1", "order-1", "payment-1", "valid-signature");
+    const duplicate = await verifySubscriptionPayment("user-1", "subscription-1", "order-1", "payment-1", "valid-signature");
+
+    expect(first.activatedNow).toBe(true);
+    expect(duplicate.activatedNow).toBe(false);
+    expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+    expect(txMock.user.update).toHaveBeenCalledTimes(1);
+    expect(razorpayMock.fetchRazorpayPayment).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a different payment ID for an already-active subscription", async () => {

@@ -82,7 +82,7 @@ describe("shared video player keyboard seeking", () => {
 
     const right = keyboardEvent("ArrowRight", { target: buttonTarget });
     listenerTarget.dispatchEvent(right);
-    expect(media.currentTime).toBe(95);
+    expect(media.currentTime).toBe(75);
     expect(right.defaultPrevented).toBe(true);
 
     cleanup();
@@ -92,9 +92,9 @@ describe("shared video player keyboard seeking", () => {
 
   it.each([
     { key: "ArrowLeft", ctrlKey: false, shiftKey: false, expected: 65 },
-    { key: "ArrowRight", ctrlKey: false, shiftKey: false, expected: 105 },
+    { key: "ArrowRight", ctrlKey: false, shiftKey: false, expected: 85 },
     { key: "ArrowLeft", ctrlKey: true, shiftKey: false, expected: 65 },
-    { key: "ArrowRight", ctrlKey: true, shiftKey: false, expected: 105 },
+    { key: "ArrowRight", ctrlKey: true, shiftKey: false, expected: 85 },
     { key: "ArrowLeft", ctrlKey: false, shiftKey: true, expected: 45 },
     { key: "ArrowRight", ctrlKey: false, shiftKey: true, expected: 135 },
   ])("$key with ctrlKey=$ctrlKey shiftKey=$shiftKey uses the fixed seek interval", ({ key, ctrlKey, shiftKey, expected }) => {
@@ -154,7 +154,7 @@ describe("shared video player keyboard seeking", () => {
 
     currentVideo = nextVideo;
     listenerTarget.dispatchEvent(keyboardEvent("ArrowRight"));
-    expect(nextVideo.currentTime).toBe(150);
+    expect(nextVideo.currentTime).toBe(130);
     expect(firstVideo.currentTime).toBe(65);
     expect(listenerTarget.registrations).toBe(1);
     expect(listenerTarget.activeKeydownListeners).toBe(1);
@@ -162,6 +162,6 @@ describe("shared video player keyboard seeking", () => {
     cleanup();
     expect(listenerTarget.activeKeydownListeners).toBe(0);
     listenerTarget.dispatchEvent(keyboardEvent("ArrowLeft"));
-    expect(nextVideo.currentTime).toBe(150);
+    expect(nextVideo.currentTime).toBe(130);
   });
 });

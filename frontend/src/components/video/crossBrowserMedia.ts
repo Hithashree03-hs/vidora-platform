@@ -223,7 +223,7 @@ export function isCurrentlyPictureInPicture(video: HTMLVideoElement | null): boo
  * Touch gesture resolution for video player interactions.
  * Single tap toggles controls.
  * Double tap on left side (< 40%) seeks backward 10s.
- * Double tap on right side (> 60%) seeks forward 30s.
+ * Double tap on right side (> 60%) seeks forward 10s.
  * Double tap in center (40-60%) toggles play/pause.
  */
 import { getSeekOffset } from "./playbackControls";

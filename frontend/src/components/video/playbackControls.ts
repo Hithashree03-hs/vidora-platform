@@ -5,7 +5,7 @@ export function getSeekPreviewTime(clientX: number, left: number, width: number,
 }
 
 export const SEEK_BACKWARD_SECONDS = 10;
-export const SEEK_FORWARD_SECONDS = 30;
+export const SEEK_FORWARD_SECONDS = 10;
 export const SEEK_BACKWARD_LARGE_SECONDS = 30;
 export const SEEK_FORWARD_LARGE_SECONDS = 60;
 

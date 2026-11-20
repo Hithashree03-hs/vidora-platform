@@ -533,6 +533,14 @@ export async function updateUserProfile(userId: string, input: { name: string; a
   });
 }
 
+export async function updateCommentLocation(userId: string, location: string | null) {
+  return prisma.user.update({
+    where: { id: userId },
+    data: { location },
+    select: { location: true },
+  });
+}
+
 
 export async function listUserSessions(userId: string, currentSessionId?: string) {
   const sessions = await prisma.session.findMany({

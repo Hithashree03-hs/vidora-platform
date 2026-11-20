@@ -5,4 +5,5 @@ describe("SubscriptionsPage", () => {
   it("exports a valid React component", () => {
     expect(typeof SubscriptionsPage).toBe("function");
   });
+
 });

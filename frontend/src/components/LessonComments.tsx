@@ -4,6 +4,8 @@ import { createPortal } from "react-dom";
 import { apiFetch } from "../services/api";
 import { defaultCommentTranslationLanguages, type CommentTranslationLanguage } from "../services/commentLanguages";
 import { normalizeCommentLanguage } from "./comments/commentLanguage";
+import { getCommentsNeedingTranslation } from "./comments/commentTranslation";
+import { COMMENT_EMOJIS, insertTextAtSelection } from "./comments/commentComposer";
 import {
   computeOptimisticReaction,
   formatReactionAriaLabel,
@@ -439,10 +441,20 @@ export default function LessonComments({
   const [replyTo, setReplyTo] = useState<string | null>(null);
   const [translationLanguage, setTranslationLanguage] = useState("en");
   const [translationLanguages, setTranslationLanguages] = useState(defaultCommentTranslationLanguages);
+  const [translationPreferenceLoaded, setTranslationPreferenceLoaded] = useState(false);
   const [languageSaving, setLanguageSaving] = useState(false);
   const [translationBatchProgress, setTranslationBatchProgress] = useState<{ completed: number; total: number } | null>(null);
+  const [translationMessage, setTranslationMessage] = useState("");
+  const [translationError, setTranslationError] = useState("");
+  const [languagePreferenceError, setLanguagePreferenceError] = useState("");
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [showingOriginal, setShowingOriginal] = useState<Record<string, boolean>>({});
+  const [profileLocation, setProfileLocation] = useState("");
+  const [locationDraft, setLocationDraft] = useState("");
+  const [locationEditorOpen, setLocationEditorOpen] = useState(false);
+  const [locationSaving, setLocationSaving] = useState(false);
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const autoTranslationKey = useRef("");
   const [mentionSuggestions, setMentionSuggestions] = useState<MentionUser[]>([]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
@@ -527,6 +539,11 @@ export default function LessonComments({
   }, [lessonId, courseId, moderationScope]);
 
   useEffect(() => {
+    setTranslationPreferenceLoaded(false);
+    setTranslationLanguage("en");
+    setProfileLocation("");
+    setLocationDraft("");
+    autoTranslationKey.current = "";
     void apiFetch("/comments/languages", token)
       .then((response) => {
         const languages = (response as { data?: CommentTranslationLanguage[] }).data;
@@ -535,10 +552,17 @@ export default function LessonComments({
       .catch(() => setTranslationLanguages(defaultCommentTranslationLanguages));
     void apiFetch("/security/account", token)
       .then((response) => {
-        const preference = (response as { data: { preferences?: { preferredLanguage?: string } } }).data.preferences?.preferredLanguage;
-        if (preference) setTranslationLanguage(normalizeCommentLanguage(preference));
+        const preferences = (response as { data: { preferences?: { preferredLanguage?: string; location?: string | null } } }).data.preferences;
+        if (preferences?.preferredLanguage) setTranslationLanguage(normalizeCommentLanguage(preferences.preferredLanguage));
+        const savedLocation = preferences?.location?.trim() ?? "";
+        setProfileLocation(savedLocation);
+        setLocationDraft(savedLocation);
+        setTranslationPreferenceLoaded(true);
       })
-      .catch(() => setError("Unable to load your saved translation language. Using English for now."));
+      .catch(() => {
+        setError("Unable to load your saved comment preferences. Using English and no shared location for now.");
+        setTranslationPreferenceLoaded(true);
+      });
   }, [token]);
 
   // Mention suggestions search effect
@@ -883,15 +907,14 @@ export default function LessonComments({
   };
 
   const translateVisibleComments = async (targetLanguage: string) => {
-    const targetBaseLanguage = targetLanguage.toLowerCase().split("-")[0];
-    const candidates = comments.filter((comment) => {
-      const sourceBaseLanguage = comment.language.trim().toLowerCase() === "und"
-        ? null
-        : normalizeCommentLanguage(comment.language).toLowerCase().split("-")[0];
-      return comment.status === "APPROVED" && !comment.deletedAt && sourceBaseLanguage !== targetBaseLanguage &&
-        !translations[`${comment.id}:${targetLanguage}`];
-    });
-    if (candidates.length === 0) return;
+    const candidates = getCommentsNeedingTranslation(comments, targetLanguage, userId, translations);
+    const targetLabel = translationLanguages.find(({ code }) => code.toLowerCase() === targetLanguage.toLowerCase())?.label ?? targetLanguage;
+    setTranslationMessage("");
+    setTranslationError("");
+    if (candidates.length === 0) {
+      setTranslationMessage(`No visible comments need translation to ${targetLabel}.`);
+      return;
+    }
 
     setTranslationBatchProgress({ completed: 0, total: candidates.length });
     setError("");
@@ -907,8 +930,9 @@ export default function LessonComments({
         setShowingOriginal((current) => ({ ...current, [comment.id]: false }));
         setTranslationBatchProgress({ completed: index + 1, total: candidates.length });
       }
+      setTranslationMessage(`Translated ${candidates.length} comments to ${targetLabel}.`);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to translate comments.");
+      setTranslationError(cause instanceof Error ? cause.message : "Unable to translate comments.");
     } finally {
       setTranslatingId(null);
       setTranslationBatchProgress(null);
@@ -928,6 +952,64 @@ export default function LessonComments({
       setError("");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Translation failed."); }
     finally { setTranslatingId(null); }
+  };
+
+  useEffect(() => {
+    if (!translationPreferenceLoaded || loading || translationBatchProgress) return;
+    const commentSignature = comments
+      .map(({ id, status, language, deletedAt, editedAt }) => `${id}:${status}:${language}:${deletedAt ?? ""}:${editedAt ?? ""}`)
+      .sort()
+      .join("|");
+    const requestKey = `${lessonId}:${translationLanguage}:${commentSignature}`;
+    if (autoTranslationKey.current === requestKey) return;
+    autoTranslationKey.current = requestKey;
+    void translateVisibleComments(translationLanguage);
+  }, [comments, lessonId, loading, translationLanguage, translationPreferenceLoaded, translationBatchProgress]);
+
+  const saveLocationSharing = async (value: string) => {
+    const location = value.trim();
+    setLocationSaving(true);
+    setError("");
+    try {
+      await apiFetch("/security/profile/location", token, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ location }),
+      });
+      setProfileLocation(location);
+      setLocationDraft(location);
+      setLocationEditorOpen(false);
+      setSuccess(location ? "Your approximate location will appear beside your comments." : "Location sharing is off for your comments.");
+      await loadComments();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to update comment location sharing.");
+    } finally {
+      setLocationSaving(false);
+    }
+  };
+
+  const insertCommentEmoji = (emoji: string) => {
+    const textarea = draftTextareaRef.current;
+    const selection = insertTextAtSelection(
+      draft,
+      textarea?.selectionStart ?? draft.length,
+      textarea?.selectionEnd ?? draft.length,
+      emoji,
+    );
+    setDraft(selection.text);
+    setMentionQuery(null);
+    setMentionSuggestions([]);
+    setEmojiPickerOpen(false);
+    setTimeout(() => {
+      if (!textarea) return;
+      textarea.focus();
+      textarea.setSelectionRange(selection.cursorPosition, selection.cursorPosition);
+    }, 0);
+  };
+
+  const retryCommentTranslations = () => {
+    autoTranslationKey.current = "";
+    void translateVisibleComments(translationLanguage);
   };
 
   const moderate = async (id: string, status: "APPROVED" | "REJECTED") => {
@@ -1184,16 +1266,18 @@ export default function LessonComments({
           </select>
         </label>
         <label htmlFor="translation-language">Translate to
-          <select id="translation-language" value={translationLanguage} disabled={languageSaving || translationBatchProgress !== null} onChange={(event) => {
+          <select id="translation-language" value={translationLanguage} disabled={!translationPreferenceLoaded || languageSaving || translationBatchProgress !== null} onChange={(event) => {
             const value = event.target.value;
+            setTranslationLanguage(value);
             setLanguageSaving(true);
+            setLanguagePreferenceError("");
+            setTranslationMessage("");
+            setTranslationError("");
             setError("");
             void apiFetch("/security/language", token, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ preferredLanguage: value }) })
-              .then(() => {
-                setTranslationLanguage(value);
-                void translateVisibleComments(value);
-              })
-              .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Unable to save your translation language."))
+              .catch((cause: unknown) => setLanguagePreferenceError(cause instanceof Error
+                ? `Translation is active for this page, but the preference could not be saved: ${cause.message}`
+                : "Translation is active for this page, but the preference could not be saved."))
               .finally(() => setLanguageSaving(false));
           }}>
             {!translationLanguages.some(({ code }) => code === translationLanguage) && <option value={translationLanguage}>{translationLanguage}</option>}
@@ -1202,6 +1286,9 @@ export default function LessonComments({
         </label>
       </div>
       {languageSaving && <p role="status">Saving translation language…</p>}
+      {languagePreferenceError && <p role="alert">{languagePreferenceError}</p>}
+      {translationMessage && <p role="status">{translationMessage}</p>}
+      {translationError && <p role="alert">{translationError} <button type="button" onClick={retryCommentTranslations}>Retry translation</button></p>}
       {loading && <p role="status">Loading comments…</p>}
       {translationBatchProgress && <p role="status">Translating visible comments: {translationBatchProgress.completed} of {translationBatchProgress.total}…</p>}
       {error && comments.length === 0 && !loading && <button type="button" onClick={() => void loadComments().catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Unable to load comments."))}>Retry loading comments</button>}
@@ -1281,6 +1368,63 @@ export default function LessonComments({
             </div>
           )}
         </div>
+        <div className="comment-composer-emoji">
+          <button
+            type="button"
+            aria-expanded={emojiPickerOpen}
+            aria-controls="comment-emoji-picker"
+            onClick={() => setEmojiPickerOpen((open) => !open)}
+          >
+            😊 {emojiPickerOpen ? "Hide emojis" : "Add emoji"}
+          </button>
+          {emojiPickerOpen && (
+            <div id="comment-emoji-picker" className="comment-emoji-picker" role="group" aria-label="Comment emojis">
+              {COMMENT_EMOJIS.map((emoji) => (
+                <button key={emoji} type="button" aria-label={`Insert ${emoji}`} title={`Insert ${emoji}`} onClick={() => insertCommentEmoji(emoji)}>
+                  {emoji}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <section className="comment-location-sharing" aria-label="Location sharing for comments">
+          <p role="status">
+            {profileLocation
+              ? `Sharing ${profileLocation} publicly beside your comments.`
+              : "Your location is not shared beside comments."}
+          </p>
+          <div className="comment-location-actions">
+            <button type="button" disabled={locationSaving} onClick={() => {
+              setLocationDraft(profileLocation);
+              setLocationEditorOpen((open) => !open);
+            }}>
+              {locationEditorOpen ? "Close location editor" : profileLocation ? "Change shared location" : "Share my location"}
+            </button>
+            {profileLocation && (
+              <button type="button" disabled={locationSaving} onClick={() => void saveLocationSharing("")}>Stop sharing</button>
+            )}
+          </div>
+          {locationEditorOpen && (
+            <div className="comment-location-editor">
+              <label htmlFor="comment-profile-location">Approximate location</label>
+              <input
+                id="comment-profile-location"
+                value={locationDraft}
+                maxLength={120}
+                placeholder="City, Country"
+                aria-describedby="comment-profile-location-help"
+                onChange={(event) => setLocationDraft(event.target.value)}
+              />
+              <small id="comment-profile-location-help">Enter a broad place only. It will be public beside your comments; Vidora does not request device GPS.</small>
+              <div className="comment-location-actions">
+                <button type="button" disabled={locationSaving || locationDraft.trim().length < 2} onClick={() => void saveLocationSharing(locationDraft)}>
+                  {locationSaving ? "Saving…" : "Save and share"}
+                </button>
+                <button type="button" disabled={locationSaving} onClick={() => { setLocationDraft(profileLocation); setLocationEditorOpen(false); }}>Cancel</button>
+              </div>
+            </div>
+          )}
+        </section>
         <label htmlFor="comment-language">Comment language (BCP 47 code)</label>
         <input id="comment-language" value={language} maxLength={35} placeholder="en, hi, zh-Hans" onChange={(event) => setLanguage(event.target.value)} />
         {captchaRequired && <>

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import SubscriptionHistory from "../components/SubscriptionHistory";
-import { isValidTestCheckoutOrder, getCheckoutStartError } from "../services/subscriptionCheckout";
+import { loadRazorpayCheckout, requestRazorpayTestOrder } from "../services/subscriptionCheckout";
 import { API_BASE_URL, apiFetch } from "../services/api";
 
 export type BillingPeriod = "MONTHLY" | "QUARTERLY" | "YEARLY";
@@ -92,43 +92,8 @@ export const defaultPlans: SubscriptionPlanView[] = [
   },
 ];
 
-type CheckoutOptions = {
-  key: string;
-  amount: number;
-  currency: string;
-  name: string;
-  description: string;
-  order_id: string;
-  prefill: { name: string; email: string };
-  handler: (payment: {
-    razorpay_payment_id: string;
-    razorpay_order_id: string;
-    razorpay_signature: string;
-  }) => void;
-  modal?: { ondismiss?: () => void };
-};
-type CheckoutConstructor = new (options: CheckoutOptions) => {
-  open: () => void;
-  on: (event: "payment.failed", handler: () => void) => void;
-};
-
 function sleep(ms: number) {
   return new Promise<void>((resolve) => window.setTimeout(resolve, ms));
-}
-
-async function loadRazorpayScript(): Promise<CheckoutConstructor> {
-  let Checkout = (window as unknown as { Razorpay?: CheckoutConstructor }).Razorpay;
-  if (Checkout) return Checkout;
-  await new Promise<void>((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = "https://checkout.razorpay.com/v1/checkout.js";
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error("Could not load Razorpay Checkout."));
-    document.body.appendChild(script);
-  });
-  Checkout = (window as unknown as { Razorpay?: CheckoutConstructor }).Razorpay;
-  if (!Checkout) throw new Error("Razorpay Checkout is unavailable after loading.");
-  return Checkout;
 }
 
 export default function SubscriptionsPage({
@@ -190,33 +155,15 @@ export default function SubscriptionsPage({
       }
 
       // Create a Razorpay order on the backend
-      const orderResponse = await fetch(`${API_BASE_URL}/subscriptions/orders`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ plan: targetPlanId, billingPeriod }),
-      });
-
-      const orderResult = await orderResponse.json() as {
-        success?: boolean;
-        message?: string;
-        data?: unknown;
-      };
-
-      if (!orderResponse.ok || !orderResult.success) {
-        throw new Error(getCheckoutStartError(orderResponse.status, orderResult.message));
-      }
-
-      const orderData = orderResult.data;
-
-      if (!isValidTestCheckoutOrder(orderData)) {
-        throw new Error(getCheckoutStartError(orderResponse.status, "The payment order response was incomplete."));
-      }
+      const orderData = await requestRazorpayTestOrder(
+        `${API_BASE_URL}/subscriptions/orders`,
+        token,
+        targetPlanId,
+        billingPeriod,
+      );
 
       // Load Razorpay checkout script and open the payment modal
-      const Checkout = await loadRazorpayScript();
+      const Checkout = await loadRazorpayCheckout();
 
       const checkout = new Checkout({
         key: orderData.keyId,
@@ -315,7 +262,7 @@ export default function SubscriptionsPage({
 
       {error && <p role="alert" className="checkout-error">{error}</p>}
       {notice && <p role="status" className="call-notice">{notice}</p>}
-      {checkoutPlan && <p role="status">Activating {checkoutPlan} plan…</p>}
+      {checkoutPlan && <p role="status">Preparing secure checkout for your {checkoutPlan} plan.</p>}
 
       <p className="current-plan" aria-live="polite">
         Current plan: <strong>{currentPlan.toUpperCase()}</strong>
