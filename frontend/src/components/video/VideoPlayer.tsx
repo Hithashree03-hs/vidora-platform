@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent, TouchEvent } from "react";
-import { formatMediaDuration } from "./mediaDuration";
+import { formatMediaDuration, getMediaProgressPercent, readMediaDuration, watchMediaDurationChanges } from "./mediaDuration";
 import {
   getPlaybackResolutionLabel,
   getPlaybackSpeedAfterShortcut,
@@ -159,7 +159,9 @@ export default function VideoPlayer({
   const [speed, setSpeed] = useState<number>(1);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const durationRef = useRef(0);
   const [isLive, setIsLive] = useState(false);
+  const isLiveRef = useRef(false);
   const [buffered, setBuffered] = useState(0);
   const [resolution, setResolution] = useState("unavailable");
   const [theater, setTheater] = useState(false);
@@ -237,6 +239,29 @@ export default function VideoPlayer({
   onEndedRef.current = onEnded;
   isPreviousDisabledRef.current = isPreviousDisabled;
   isNextDisabledRef.current = isNextDisabled;
+
+  const applyMediaDuration = useCallback((snapshot: ReturnType<typeof readMediaDuration>) => {
+    const durationChanged = durationRef.current !== snapshot.durationSeconds;
+    durationRef.current = snapshot.durationSeconds;
+    if (durationChanged) {
+      setDuration(snapshot.durationSeconds);
+      onDurationChangeRef.current(snapshot.durationSeconds);
+    }
+    if (isLiveRef.current !== snapshot.isLive) {
+      isLiveRef.current = snapshot.isLive;
+      setIsLive(snapshot.isLive);
+    }
+  }, []);
+
+  const syncMediaDuration = useCallback((element: Pick<HTMLMediaElement, "duration">) => {
+    applyMediaDuration(readMediaDuration(element.duration));
+  }, [applyMediaDuration]);
+
+  useEffect(() => {
+    const element = video.current;
+    if (!element) return;
+    return watchMediaDurationChanges(element, applyMediaDuration);
+  }, [applyMediaDuration]);
 
   const submitProgress = useCallback((position: number, force = false) => {
     if (!Number.isFinite(position) || position < 0) return;
@@ -618,7 +643,10 @@ export default function VideoPlayer({
     thumbnailCacheRef.current.clear();
     setTime(startAt || 0);
     savedPositionRef.current = startAt || 0;
+    durationRef.current = 0;
+    isLiveRef.current = false;
     setDuration(0);
+    setIsLive(false);
     setBuffered(0);
     setPlaying(false);
     setIsBuffering(true);
@@ -1029,11 +1057,8 @@ export default function VideoPlayer({
           element.volume = volume;
           element.muted = muted;
           element.playbackRate = speed;
-          const actualDuration = element.duration;
-          const finiteDuration = Number.isFinite(actualDuration) && actualDuration > 0 ? actualDuration : null;
-          setDuration(finiteDuration ?? 0);
-          setIsLive(actualDuration === Number.POSITIVE_INFINITY);
-          onDurationChangeRef.current(finiteDuration ?? 0);
+          syncMediaDuration(element);
+          const finiteDuration = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : null;
           setResolution(getPlaybackResolutionLabel(element.videoWidth, element.videoHeight));
 
           if (isQualitySwitchingRef.current) {
@@ -1103,6 +1128,9 @@ export default function VideoPlayer({
         onTimeUpdate={(event) => {
           if (isQualitySwitchingRef.current) return;
           const element = event.currentTarget;
+          // Some streams revise their duration after metadata loads. Keep the
+          // timeline current even if the browser's durationchange is delayed.
+          syncMediaDuration(element);
           setTime(element.currentTime);
           if (!element.paused && !element.seeking && element.readyState >= 3) {
             clearStallTimer();
@@ -1320,20 +1348,20 @@ export default function VideoPlayer({
               </div>
             )}
             <div className="vidora-player-timeline-track" />
-            <div className="vidora-player-timeline-buffered" style={{ width: `${duration ? (buffered / duration) * 100 : 0}%` }} />
-            <div className="vidora-player-timeline-played" style={{ width: `${duration ? (time / duration) * 100 : 0}%` }} />
+            <div className="vidora-player-timeline-buffered" style={{ width: `${getMediaProgressPercent(buffered, duration)}%` }} />
+            <div className="vidora-player-timeline-played" style={{ width: `${getMediaProgressPercent(time, duration)}%` }} />
             <input
               role="slider"
               aria-label="Seek video"
               aria-valuemin={0}
               aria-valuemax={Math.round(duration)}
-              aria-valuenow={Math.round(time)}
+              aria-valuenow={Math.round(Math.max(0, Math.min(time, duration)))}
               aria-valuetext={`${formatTime(time)} of ${duration > 0 ? formatTime(duration) : "--:--"}`}
               type="range"
               min={0}
               max={duration}
               step={0.1}
-              value={Math.min(time, duration)}
+              value={Math.max(0, Math.min(time, duration))}
               disabled={duration <= 0}
               onFocus={show}
               onPointerDown={() => { isInteractingWithControlsRef.current = true; show(); }}
