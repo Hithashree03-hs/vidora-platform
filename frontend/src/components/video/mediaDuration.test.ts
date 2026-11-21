@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { formatMediaDuration, getLessonDurationLabel, getMediaProgressPercent, readMediaDuration, watchMediaDurationChanges } from "./mediaDuration";
+import { formatMediaDuration, getLessonDurationLabel, getMediaProgressPercent, readMediaDuration, resolveLessonMediaDuration, watchMediaDurationChanges } from "./mediaDuration";
 
 describe("media duration labels", () => {
   it("formats the duration reported by loaded media precisely", () => {
@@ -47,5 +47,16 @@ describe("media duration labels", () => {
     expect(getMediaProgressPercent(8, 6)).toBe(100);
     expect(getMediaProgressPercent(8, 99.88)).toBeCloseTo(8.01, 2);
     expect(getMediaProgressPercent(-1, 99.88)).toBe(0);
+  });
+
+  it("uses lesson duration when a loaded stream reports a clearly truncated duration", () => {
+    expect(resolveLessonMediaDuration(6, 100, true)).toEqual({ durationSeconds: 100, isLive: false });
+    expect(resolveLessonMediaDuration(99.88, 100, true)).toEqual({ durationSeconds: 99.88, isLive: false });
+  });
+
+  it("waits for metadata before exposing a seekable duration and keeps live streams live", () => {
+    expect(resolveLessonMediaDuration(6, 100, false)).toEqual({ durationSeconds: 0, isLive: false });
+    expect(resolveLessonMediaDuration(Number.NaN, 100, true)).toEqual({ durationSeconds: 100, isLive: false });
+    expect(resolveLessonMediaDuration(Number.POSITIVE_INFINITY, 100, true)).toEqual({ durationSeconds: 0, isLive: true });
   });
 });

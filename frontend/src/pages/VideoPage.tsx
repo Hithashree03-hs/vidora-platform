@@ -135,6 +135,7 @@ export default function VideoPage({
             key={lesson.id}
             src={lesson.videoUrl}
             title={lesson.title}
+            expectedDurationSeconds={lesson.durationSec}
             qualities={lesson.qualities}
             previewThumbnailUrlTemplate={lesson.previewThumbnailUrlTemplate}
             hasStaticThumbnails={lesson.hasStaticThumbnails}

@@ -1847,6 +1847,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                           key={currentLesson.id}
                           src={currentLesson.videoUrl}
                           title={currentLesson.title}
+                          expectedDurationSeconds={currentLesson.durationSec}
                           qualities={currentLesson.qualities}
                           previewThumbnailUrlTemplate={currentLesson.previewThumbnailUrlTemplate}
                           hasStaticThumbnails={currentLesson.hasStaticThumbnails}

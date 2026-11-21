@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent, TouchEvent } from "react";
-import { formatMediaDuration, getMediaProgressPercent, readMediaDuration, watchMediaDurationChanges } from "./mediaDuration";
+import { formatMediaDuration, getMediaProgressPercent, readMediaDuration, resolveLessonMediaDuration, watchMediaDurationChanges } from "./mediaDuration";
 import {
   getPlaybackResolutionLabel,
   getPlaybackSpeedAfterShortcut,
@@ -58,6 +58,7 @@ export interface VideoPlayerProps {
   captionLanguage?: string | null;
   subtitles?: SubtitleTrackOption[];
   startAt?: number;
+  expectedDurationSeconds?: number | null;
   completed?: boolean;
   playbackBlockedMessage?: string;
   qualities?: VideoQualityOption[];
@@ -81,6 +82,7 @@ export default function VideoPlayer({
   captionLanguage,
   subtitles,
   startAt = 0,
+  expectedDurationSeconds,
   completed = false,
   playbackBlockedMessage,
   qualities,
@@ -160,6 +162,9 @@ export default function VideoPlayer({
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const durationRef = useRef(0);
+  const mediaMetadataLoadedRef = useRef(false);
+  const expectedDurationRef = useRef(expectedDurationSeconds);
+  expectedDurationRef.current = expectedDurationSeconds;
   const [isLive, setIsLive] = useState(false);
   const isLiveRef = useRef(false);
   const [buffered, setBuffered] = useState(0);
@@ -254,7 +259,11 @@ export default function VideoPlayer({
   }, []);
 
   const syncMediaDuration = useCallback((element: Pick<HTMLMediaElement, "duration">) => {
-    applyMediaDuration(readMediaDuration(element.duration));
+    applyMediaDuration(resolveLessonMediaDuration(
+      element.duration,
+      expectedDurationRef.current,
+      mediaMetadataLoadedRef.current,
+    ));
   }, [applyMediaDuration]);
 
   useEffect(() => {
@@ -268,8 +277,14 @@ export default function VideoPlayer({
     const last = lastReportedTime.current;
     if (last !== null && Math.abs(position - last) < 1 && !force) return;
     lastReportedTime.current = position;
-    const mediaDuration = video.current?.duration ?? 0;
-    onProgressRef.current(position, Number.isFinite(mediaDuration) ? mediaDuration : 0);
+    const mediaDuration = video.current
+      ? resolveLessonMediaDuration(
+          video.current.duration,
+          expectedDurationRef.current,
+          mediaMetadataLoadedRef.current,
+        ).durationSeconds
+      : durationRef.current;
+    onProgressRef.current(position, mediaDuration);
   }, []);
 
   const show = useCallback(() => {
@@ -628,6 +643,7 @@ export default function VideoPlayer({
     isRetryingRef.current = false;
     isRecoveringRef.current = false;
     wasPlayingRef.current = false;
+    mediaMetadataLoadedRef.current = false;
     isDataStarvedRef.current = false;
     setActiveSrc(src);
 
@@ -1057,8 +1073,9 @@ export default function VideoPlayer({
           element.volume = volume;
           element.muted = muted;
           element.playbackRate = speed;
+          mediaMetadataLoadedRef.current = true;
           syncMediaDuration(element);
-          const finiteDuration = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : null;
+          const finiteDuration = durationRef.current > 0 ? durationRef.current : null;
           setResolution(getPlaybackResolutionLabel(element.videoWidth, element.videoHeight));
 
           if (isQualitySwitchingRef.current) {
@@ -1170,7 +1187,11 @@ export default function VideoPlayer({
             seekSaveTimer.current = null;
           }
           const actualDuration = event.currentTarget.duration;
-          const mediaDuration = Number.isFinite(actualDuration) && actualDuration > 0 ? actualDuration : duration;
+          const mediaDuration = resolveLessonMediaDuration(
+            actualDuration,
+            expectedDurationRef.current,
+            true,
+          ).durationSeconds || durationRef.current || duration;
           const finalPosition = mediaDuration || event.currentTarget.currentTime;
           lastReportedTime.current = finalPosition;
           lastPeriodicTime.current = finalPosition;
