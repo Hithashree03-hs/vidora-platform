@@ -808,3 +808,217 @@ html[data-theme="light"] .auth-card {
 @media (prefers-reduced-motion: reduce) {
   .vidora, .vidora * { scroll-behavior: auto !important; }
 }
+
+/* Brighter color layer for a more energetic learning workspace. */
+:root {
+  --accent: #a855f7;
+  --accent-strong: #7c3aed;
+  --accent-cool: #06b6b4;
+  --accent-warm: #f59e0b;
+  --action-start: #6d28d9;
+  --action-mid: #c026d3;
+  --action-end: #0f766e;
+}
+:root[data-theme="light"] {
+  --accent: #7c3aed;
+  --accent-strong: #6d28d9;
+  --accent-cool: #0891b2;
+  --accent-warm: #c2410c;
+}
+.vidora.light {
+  --accent: #7c3aed;
+  --accent-strong: #6d28d9;
+  --accent-cool: #0891b2;
+  --accent-warm: #c2410c;
+  --action-start: #6d28d9;
+  --action-mid: #c026d3;
+  --action-end: #0f766e;
+  background:
+    radial-gradient(ellipse at 8% 2%, rgba(124, 58, 237, .24), transparent 34rem),
+    radial-gradient(ellipse at 98% 13%, rgba(6, 182, 212, .2), transparent 37rem),
+    radial-gradient(ellipse at 57% 100%, rgba(236, 72, 153, .13), transparent 36rem),
+    radial-gradient(ellipse at 35% 54%, rgba(245, 158, 11, .07), transparent 30rem),
+    linear-gradient(135deg, #f6f0ff 0%, #f2f7ff 52%, #ebfbf8 100%);
+}
+.vidora.dark {
+  --accent: #c084fc;
+  --accent-strong: #a855f7;
+  --accent-cool: #22d3ee;
+  --accent-warm: #fbbf24;
+  --action-start: #7c3aed;
+  --action-mid: #c026d3;
+  --action-end: #0f766e;
+  background:
+    radial-gradient(ellipse at 8% -8%, rgba(147, 51, 234, .32), transparent 38rem),
+    radial-gradient(ellipse at 98% 12%, rgba(8, 145, 178, .25), transparent 40rem),
+    radial-gradient(ellipse at 45% 100%, rgba(219, 39, 119, .14), transparent 38rem),
+    linear-gradient(145deg, #0b1020 0%, #11152b 52%, #0b252c 100%);
+}
+
+.vidora.light .sidebar {
+  background: linear-gradient(180deg, #fff 0%, #f3edff 48%, #e8fbfa 100%);
+  border-right-color: rgba(124, 58, 237, .18);
+}
+.vidora.dark .sidebar {
+  background: linear-gradient(180deg, #17132c 0%, #11172c 52%, #0c2930 100%);
+  border-right-color: rgba(192, 132, 252, .2);
+}
+.vidora.light .nav-item:hover,
+.vidora.light .nav-item.active {
+  border-color: rgba(124, 58, 237, .24);
+  background: linear-gradient(105deg, rgba(124, 58, 237, .2), rgba(6, 182, 212, .13));
+  color: #5123ac;
+}
+.vidora.dark .nav-item:hover,
+.vidora.dark .nav-item.active {
+  background: linear-gradient(105deg, rgba(168, 85, 247, .28), rgba(6, 182, 212, .16));
+  color: #f0ddff;
+}
+.nav-icon, .eyebrow, .workspace-label { color: var(--accent-cool); }
+.live-dot { background: #22d3ee; box-shadow: 0 0 16px rgba(34, 211, 238, .7); }
+
+.hero {
+  border-color: rgba(168, 85, 247, .48);
+  background:
+    radial-gradient(ellipse at 75% 30%, rgba(192, 38, 211, .43), transparent 31rem),
+    radial-gradient(ellipse at 96% 100%, rgba(6, 182, 212, .31), transparent 32rem),
+    linear-gradient(120deg, #26164d 0%, #352064 45%, #0c4651 100%);
+  box-shadow: 0 28px 68px rgba(91, 33, 182, .26);
+}
+.vidora.light .hero {
+  border-color: rgba(124, 58, 237, .3);
+  background:
+    radial-gradient(ellipse at 82% 24%, rgba(192, 38, 211, .19), transparent 30rem),
+    radial-gradient(ellipse at 100% 100%, rgba(6, 182, 212, .19), transparent 30rem),
+    linear-gradient(120deg, #fff 0%, #f0e8ff 51%, #e4fbf7 100%);
+}
+.vidora.light .hero-tag { color: #0e7490; }
+
+.primary-button,
+.upgrade-card button,
+.security-dashboard .security-primary-button,
+.comments-form > button,
+.plan-card .plan-primary-button,
+.call-lobby-start .primary-button,
+.course-card .continue-button,
+.auth-submit {
+  background: linear-gradient(110deg, var(--action-start), var(--action-mid) 53%, var(--action-end));
+  box-shadow: 0 12px 28px rgba(124, 58, 237, .28);
+}
+.primary-button:hover:not(:disabled),
+.upgrade-card button:hover:not(:disabled),
+.security-dashboard .security-primary-button:hover:not(:disabled),
+.comments-form > button:hover:not(:disabled),
+.plan-card .plan-primary-button:hover:not(:disabled),
+.call-lobby-start .primary-button:hover:not(:disabled),
+.course-card .continue-button:hover:not(:disabled),
+.auth-submit:hover:not(:disabled) {
+  filter: brightness(1.12) saturate(1.13);
+  box-shadow: 0 15px 34px rgba(124, 58, 237, .34);
+}
+
+.vidora.light .page-content .panel,
+.vidora.light .page-content .stat-card,
+.vidora.light .page-content .course-card,
+.vidora.light .page-content .plan-card,
+.vidora.light .page-content .download-history-card,
+.vidora.light .page-content .download-history-item,
+.vidora.light .page-content .subscription-record-card,
+.vidora.light .page-content .lesson-comment,
+.vidora.light .page-content .quota-card,
+.vidora.light .page-content .security-section,
+.vidora.light .page-content .prejoin-card {
+  border-color: rgba(124, 58, 237, .17);
+  background: linear-gradient(145deg, rgba(255,255,255,.98), rgba(247,242,255,.96) 68%, rgba(233,251,249,.94));
+  box-shadow: 0 18px 46px rgba(81, 50, 148, .11);
+}
+.vidora.dark .page-content .panel,
+.vidora.dark .page-content .stat-card,
+.vidora.dark .page-content .course-card,
+.vidora.dark .page-content .plan-card,
+.vidora.dark .page-content .download-history-card,
+.vidora.dark .page-content .download-history-item,
+.vidora.dark .page-content .subscription-record-card,
+.vidora.dark .page-content .lesson-comment,
+.vidora.dark .page-content .quota-card,
+.vidora.dark .page-content .security-section,
+.vidora.dark .page-content .prejoin-card {
+  border-color: rgba(192, 132, 252, .22);
+  background: linear-gradient(145deg, rgba(35, 24, 60, .97), rgba(19, 27, 49, .97) 67%, rgba(11, 48, 55, .95));
+  box-shadow: 0 24px 58px rgba(0, 0, 0, .24);
+}
+.vidora.light .page-content .stat-card:nth-child(4n + 1) { background: linear-gradient(145deg, #fff, #eee5ff); }
+.vidora.light .page-content .stat-card:nth-child(4n + 2) { background: linear-gradient(145deg, #fff, #e1f8f7); }
+.vidora.light .page-content .stat-card:nth-child(4n + 3) { background: linear-gradient(145deg, #fff, #fff0e2); }
+.vidora.light .page-content .stat-card:nth-child(4n) { background: linear-gradient(145deg, #fff, #e8f0ff); }
+.vidora.light .course-card:nth-child(4n + 1) { border-top: 3px solid #8b5cf6; }
+.vidora.light .course-card:nth-child(4n + 2) { border-top: 3px solid #06b6d4; }
+.vidora.light .course-card:nth-child(4n + 3) { border-top: 3px solid #f97316; }
+.vidora.light .course-card:nth-child(4n) { border-top: 3px solid #ec4899; }
+.vidora.light .page-content .course-card .continue-button,
+.vidora.light .page-content .plan-card .plan-primary-button,
+.vidora.light .upgrade-card button {
+  border-color: transparent;
+  background: linear-gradient(110deg, var(--action-start), var(--action-mid) 53%, var(--action-end));
+  color: #fff;
+}
+.vidora.dark .page-content .course-card .continue-button,
+.vidora.dark .page-content .plan-card .plan-primary-button,
+.vidora.dark .upgrade-card button {
+  border-color: transparent;
+  background: linear-gradient(110deg, var(--action-start), var(--action-mid) 53%, var(--action-end));
+  color: #fff;
+}
+.course-art { filter: saturate(1.18); }
+.stat-icon.purple { color: #6d28d9; background: #e9ddff; }
+.stat-icon.cyan { color: #0e7490; background: #cffafe; }
+.stat-icon.orange { color: #c2410c; background: #ffedd5; }
+.stat-icon.green { color: #047857; background: #d1fae5; }
+
+.vidora.light .page-content .comments-toolbar,
+.vidora.light .page-content .subscription-toolbar,
+.vidora.light .page-content .download-quota-bar,
+.vidora.light .page-content .watch-quota-bar {
+  border-color: rgba(8, 145, 178, .28);
+  background: linear-gradient(110deg, rgba(124, 58, 237, .13), rgba(6, 182, 212, .13));
+}
+.vidora.dark .page-content .comments-toolbar,
+.vidora.dark .page-content .subscription-toolbar,
+.vidora.dark .page-content .download-quota-bar,
+.vidora.dark .page-content .watch-quota-bar {
+  border-color: rgba(34, 211, 238, .25);
+  background: linear-gradient(110deg, rgba(168, 85, 247, .19), rgba(6, 182, 212, .13));
+}
+.vidora.light .page-content .plan-card-featured {
+  border-color: rgba(124, 58, 237, .4);
+  background: radial-gradient(ellipse at 100% 0%, rgba(192, 38, 211, .2), transparent 24rem), linear-gradient(145deg, #fff, #f0e7ff 70%, #e4fbf7);
+}
+.vidora.dark .page-content .plan-card-featured {
+  border-color: rgba(192, 132, 252, .48);
+  background: radial-gradient(ellipse at 100% 0%, rgba(192, 38, 211, .28), transparent 25rem), linear-gradient(145deg, #2b174a, #171a35 70%, #0d3c45);
+}
+.plan-card:nth-child(1)::before { background: linear-gradient(90deg, #7c3aed, #22d3ee); }
+.plan-card:nth-child(2)::before { background: linear-gradient(90deg, #f97316, #fbbf24); }
+.plan-card:nth-child(3)::before { background: linear-gradient(90deg, #8b5cf6, #ec4899); }
+.plan-card:nth-child(4)::before { background: linear-gradient(90deg, #06b6d4, #34d399); }
+
+.vidora.light .page-content .call-lobby {
+  background: radial-gradient(ellipse at 0% 0%, rgba(124, 58, 237, .13), transparent 27rem), radial-gradient(ellipse at 100% 100%, rgba(6, 182, 212, .15), transparent 27rem), #fff;
+}
+.vidora.dark .page-content .call-lobby {
+  background: radial-gradient(ellipse at 0% 0%, rgba(168, 85, 247, .21), transparent 27rem), radial-gradient(ellipse at 100% 100%, rgba(6, 182, 212, .17), transparent 27rem), var(--panel);
+}
+.call-lobby-icon { background: linear-gradient(145deg, rgba(168, 85, 247, .28), rgba(6, 182, 212, .24)); }
+.security-section { border-left: 3px solid color-mix(in srgb, var(--accent) 65%, var(--accent-cool)); }
+.lesson-comments > h3::before { background: linear-gradient(180deg, #a855f7, #06b6d4, #f97316); }
+.vidora .vidora-player-timeline-played { background: linear-gradient(90deg, #a855f7, #ec4899 55%, #22d3ee); }
+.vidora .vidora-player-actions button:hover:not(:disabled) { border-color: #22d3ee; color: #67e8f9; }
+.vidora.light .vidora-player-actions button:hover:not(:disabled) { color: #fff; }
+
+.vidora.light .auth-card {
+  border-color: rgba(124, 58, 237, .28);
+  background: linear-gradient(145deg, #fff, #f3edff 68%, #e7fbf8);
+  box-shadow: 0 28px 78px rgba(81, 50, 148, .2);
+}
+html[data-theme="light"] .auth-card { border-color: rgba(124, 58, 237, .28); background: linear-gradient(145deg, #fff, #f3edff 68%, #e7fbf8); }
+.vidora.light .project-tracker { box-shadow: 0 24px 60px rgba(81, 50, 148, .17); }
