@@ -234,6 +234,8 @@ export async function getCurrentSubscription(userId: string) {
       status: "FREE",
 
       expiresAt: null,
+      nextRenewalAt: null,
+      renewalEnabled: false,
 
       subscription: null,
 
@@ -252,6 +254,8 @@ export async function getCurrentSubscription(userId: string) {
     paymentStatus: current.razorpayPaymentId ? "VERIFIED" : "DEMO",
 
     expiresAt: current.expiresAt,
+    nextRenewalAt: current.nextRenewalAt ?? current.expiresAt,
+    renewalEnabled: current.renewalEnabled,
 
     subscription: current,
 
@@ -321,7 +325,31 @@ export async function applySubscriptionPlanChange(
 
   now: Date,
 
+  preserveSamePlanUntilExpiry = false,
+
 ) {
+
+  if (preserveSamePlanUntilExpiry) {
+
+    await tx.subscription.updateMany({
+
+      where: { userId, plan, status: SubscriptionStatus.ACTIVE, expiresAt: { gt: now } },
+
+      data: {
+
+        status: SubscriptionStatus.CANCELLED,
+
+        cancelledAt: now,
+
+        renewalEnabled: false,
+
+        nextRenewalAt: null,
+
+      },
+
+    });
+
+  }
 
   await tx.subscription.updateMany({
 
@@ -331,7 +359,9 @@ export async function applySubscriptionPlanChange(
 
       status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.CANCELLED] },
 
-      plan: { not: SubscriptionPlan.FREE },
+      plan: preserveSamePlanUntilExpiry
+        ? { notIn: [SubscriptionPlan.FREE, plan] }
+        : { not: SubscriptionPlan.FREE },
 
       expiresAt: { gt: now },
 
@@ -707,8 +737,6 @@ async function activateCapturedPayment(
 
   const now = new Date();
 
-  const expiresAt = addBillingMonths(now, BILLING_OPTIONS[subscription.billingPeriod].months);
-
   const invoiceNumber = `VID-${now.toISOString().slice(0, 10).replace(/-/gu, "")}-${subscription.id.slice(-8).toUpperCase()}`;
 
 
@@ -767,7 +795,24 @@ async function activateCapturedPayment(
 
     }
 
-    await applySubscriptionPlanChange(tx, subscription.userId, subscription.plan, now);
+    // Manual renewals of the same plan extend access from its current expiry.
+    // A plan change starts its new term today, so users never lose paid time.
+    const currentSamePlan = await tx.subscription.findFirst({
+      where: {
+        userId: subscription.userId,
+        plan: subscription.plan,
+        status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.CANCELLED] },
+        expiresAt: { gt: now },
+      },
+      orderBy: { expiresAt: "desc" },
+      select: { id: true, expiresAt: true },
+    });
+    const renewalStartsAt = currentSamePlan?.expiresAt && currentSamePlan.expiresAt > now
+      ? currentSamePlan.expiresAt
+      : now;
+    const expiresAt = addBillingMonths(renewalStartsAt, BILLING_OPTIONS[subscription.billingPeriod].months);
+
+    await applySubscriptionPlanChange(tx, subscription.userId, subscription.plan, now, Boolean(currentSamePlan));
 
     const updated = await tx.subscription.updateMany({
 
@@ -793,7 +838,8 @@ async function activateCapturedPayment(
 
         invoiceNumber,
 
-        nextRenewalAt: null,
+        renewalEnabled: false,
+        nextRenewalAt: expiresAt,
 
         startedAt: now,
 
@@ -825,7 +871,7 @@ async function activateCapturedPayment(
 
     }
 
-    return { superseded: false as const, duplicate: false as const };
+    return { superseded: false as const, duplicate: false as const, invoiceNumber, expiresAt };
 
   });
 
@@ -845,7 +891,7 @@ async function activateCapturedPayment(
 
     billingPeriod: subscription.billingPeriod,
 
-    invoiceNumber: result.duplicate ? result.invoiceNumber : invoiceNumber,
+    invoiceNumber: result.invoiceNumber,
 
     amountPaise: subscription.amountPaise,
 
@@ -855,7 +901,7 @@ async function activateCapturedPayment(
 
     paymentId,
 
-    expiresAt: result.duplicate ? result.expiresAt : expiresAt,
+    expiresAt: result.expiresAt,
 
   };
 
@@ -905,7 +951,7 @@ export async function cancelSubscription(userId: string) {
 
       where: { id: subscription.id, userId, status: SubscriptionStatus.ACTIVE },
 
-      data: { status: SubscriptionStatus.CANCELLED, cancelledAt: now },
+      data: { status: SubscriptionStatus.CANCELLED, cancelledAt: now, renewalEnabled: false, nextRenewalAt: null },
 
     });
 

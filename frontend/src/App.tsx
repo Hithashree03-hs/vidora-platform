@@ -5,7 +5,7 @@ import type React from "react";
 import { API_BASE_URL, apiFetch, checkBackendHealth, getCourses } from "./services/api";
 import { getAuthorizedDownloadUrl } from "./services/downloadUrl";
 import { downloadLesson, triggerBrowserDownload } from "./services/downloadService";
-import { isCurrentSubscriptionSnapshot, persistSubscriptionPlan } from "./services/subscriptionState";
+import { getCurrentPlanAction, isCurrentSubscriptionSnapshot, persistSubscriptionPlan } from "./services/subscriptionState";
 import { createRazorpaySubscriptionCheckoutOptions, loadRazorpayCheckout, requestRazorpayTestOrder } from "./services/subscriptionCheckout";
 import AuthScreen from "./AuthScreen";
 import LessonComments from "./components/LessonComments";
@@ -2286,6 +2286,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                   const tierRank: Record<string, number> = { FREE: 0, BRONZE: 1, SILVER: 2, GOLD: 3 };
                   const isFeaturedPlan = plan.id === "SILVER";
                   const isPlanCurrent = plan.id === currentSubscriptionPlan;
+                  const currentPlanAction = getCurrentPlanAction(plan.id, currentSubscriptionPlan);
 
                   return (
 
@@ -2320,7 +2321,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                       className={`continue-button${isFeaturedPlan && !isPlanCurrent ? " plan-primary-button" : ""}`}
 
                       onClick={() => void handleChoosePlan(plan.id)}
-                      disabled={subscriptionSyncing || Boolean(subscriptionSyncError) || checkoutPlan !== null || isPlanCurrent}
+                      disabled={subscriptionSyncing || Boolean(subscriptionSyncError) || checkoutPlan !== null || currentPlanAction.disabled}
                       aria-busy={subscriptionSyncing}
                       aria-describedby={subscriptionSyncing
                         ? "subscription-sync-status"
@@ -2334,7 +2335,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                         : subscriptionSyncError
                           ? "Plan check required"
                         : isPlanCurrent
-                        ? "Current plan"
+                        ? currentPlanAction.label
                         : plan.id === "FREE"
                           ? checkoutPlan === "FREE" ? "Switching..." : "Switch to Free at expiry"
                           : checkoutPlan === plan.id

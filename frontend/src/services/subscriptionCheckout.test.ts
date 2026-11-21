@@ -4,6 +4,7 @@ import {
   CHECKOUT_START_TIMEOUT_MS,
   type CheckoutConstructor,
   createRazorpaySubscriptionCheckoutOptions,
+  getInvalidTestCheckoutOrderFields,
   getRazorpayCheckoutConfig,
   getCheckoutStartError,
   isValidTestCheckoutOrder,
@@ -96,6 +97,30 @@ describe("subscription checkout start errors", () => {
     expect(isValidTestCheckoutOrder({ ...order, currency: "USD" })).toBe(false);
     expect(isValidTestCheckoutOrder({ ...order, orderId: "" })).toBe(false);
     expect(isValidTestCheckoutOrder({ ...order, orderId: "DEMO-123" })).toBe(false);
+  });
+
+  it("identifies only invalid response field names when an order cannot open Checkout", async () => {
+    const invalidFields = getInvalidTestCheckoutOrderFields({
+      keyId: "rzp_test_example",
+      orderId: "order_1",
+      subscriptionId: "sub_1",
+      amount: 19900,
+      currency: "USD",
+      checkoutConfigId: "not-a-config-id",
+    });
+    expect(invalidFields).toEqual(["currency", "checkoutConfigId"]);
+
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({
+      success: true,
+      data: { keyId: "rzp_test_example", orderId: "", subscriptionId: "sub_1", amount: 19900, currency: "INR" },
+    }), { status: 201 }));
+    await expect(requestRazorpayTestOrder(
+      "http://localhost:5000/api/v1/subscriptions/orders",
+      "session-token",
+      "BRONZE",
+      "MONTHLY",
+      fetcher as unknown as typeof fetch,
+    )).rejects.toThrow("Invalid fields: orderId.");
   });
 
   it.each([

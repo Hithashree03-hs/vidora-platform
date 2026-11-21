@@ -5,6 +5,13 @@ export function isCurrentSubscriptionSnapshot(
   return requestRevision === currentRevision;
 }
 
+export function getCurrentPlanAction(plan: string, currentPlan: string): { label: string; disabled: boolean } {
+  if (plan !== currentPlan) return { label: "Choose Plan", disabled: false };
+  return plan === "FREE"
+    ? { label: "Current plan", disabled: true }
+    : { label: "Renew plan", disabled: false };
+}
+
 export function persistSubscriptionPlan<T extends { user: { plan: string } }>(
   auth: T | null,
   plan: string,

@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import prisma from "../config/prisma.js";
 import { sendLoginOtp } from "./email.service.js";
-import { lookupIpLocation } from "./geolocation.service.js";
+import { lookupIpLocation, type LocationResult } from "./geolocation.service.js";
 import { createSecurityAlert, SecurityEventTypes } from "./security-notification.service.js";
 
 const otpDeliveryErrors = new WeakSet<object>();
@@ -167,9 +167,9 @@ export function getLoginTheme(preference: "AUTO" | "LIGHT" | "DARK"): "LIGHT" | 
   return preference === "LIGHT" ? "LIGHT" : "DARK";
 }
 
-async function createLoginRecord(userId: string, metadata: LoginMetadata, event: string, successful: boolean, verified: boolean) {
+async function createLoginRecord(userId: string, metadata: LoginMetadata, event: string, successful: boolean, verified: boolean, knownLocation?: LocationResult) {
   const agent = parseLoginMetadata(metadata);
-  const location = await lookupIpLocation(metadata.ipAddress);
+  const location = knownLocation ?? await lookupIpLocation(metadata.ipAddress);
   await prisma.loginRecord.create({
     data: {
       userId,
@@ -237,7 +237,8 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
     select: { id: true },
   });
   if (recentOtp) throw new Error("OTP_COOLDOWN");
-  const trusted = await prisma.trustedDevice.findFirst({
+  const loginLocation = await lookupIpLocation(metadata.ipAddress);
+  let trusted = await prisma.trustedDevice.findFirst({
     where: {
       userId: user.id,
       deviceHash: agent.deviceHash,
@@ -245,12 +246,25 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
       trustedUntil: { gt: now },
     },
   });
+  if (trusted && (loginLocation.city || loginLocation.state || loginLocation.country)) {
+    const knownLocation = await prisma.loginRecord.findFirst({
+      where: {
+        userId: user.id,
+        successful: true,
+        city: loginLocation.city ?? null,
+        region: loginLocation.state ?? null,
+        country: loginLocation.country ?? null,
+      },
+      select: { id: true },
+    });
+    if (!knownLocation) trusted = null;
+  }
   if (trusted) {
     await prisma.trustedDevice.update({ where: { id: trusted.id }, data: { lastSeenAt: now } });
-    await createLoginRecord(user.id, metadata, "TRUSTED_DEVICE_LOGIN", true, true);
+    await createLoginRecord(user.id, metadata, "TRUSTED_DEVICE_LOGIN", true, true, loginLocation);
     const { token } = await createUserSession(user.id, metadata);
 
-    const loc = await lookupIpLocation(metadata.ipAddress);
+    const loc = loginLocation;
     if (loc.city && loc.country) {
       const priorLoc = await prisma.loginRecord.findFirst({
         where: {
@@ -329,7 +343,7 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
     where: { userId: user.id, id: { not: challenge.id }, verifiedAt: null, expiresAt: { gt: now }, attempts: { lt: 5 } },
     data: { attempts: 5 },
   });
-  await createLoginRecord(user.id, metadata, "OTP_SENT", false, false);
+  await createLoginRecord(user.id, metadata, "OTP_SENT", false, false, loginLocation);
   return {
     verificationRequired: true,
     challengeId: challenge.id,

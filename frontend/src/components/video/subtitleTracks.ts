@@ -5,6 +5,9 @@ export type SubtitleTrackOption = {
   url: string;
 };
 
+const PYTHON_BASICS_VTT_PATH = "/subtitles/01-python-basics.vtt";
+const PYTHON_BASICS_VTT_VERSION = "audio-aligned-20261121";
+
 type SubtitleTrackInput = {
   id?: string | null;
   language?: string | null;
@@ -39,6 +42,18 @@ function isWebVttUrl(value: unknown, allowDevelopmentLoopback: boolean): value i
   }
 }
 
+function versionKnownCorrectedSubtitle(url: string): string {
+  if (!url.startsWith("/") || url.startsWith("//")) return url;
+  try {
+    const parsed = new URL(url, "https://vidora.invalid");
+    if (parsed.pathname.toLowerCase() !== PYTHON_BASICS_VTT_PATH) return url;
+    parsed.searchParams.set("v", PYTHON_BASICS_VTT_VERSION);
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return url;
+  }
+}
+
 export function normalizeSubtitleTracks(
   subtitles?: SubtitleTrackInput[] | null,
   legacyCaption?: { url?: string | null; language?: string | null } | null,
@@ -59,7 +74,7 @@ export function normalizeSubtitleTracks(
       id: typeof track.id === "string" && track.id.trim() ? track.id.trim() : fallbackId || `subtitle-${key}`,
       language,
       label,
-      url,
+      url: versionKnownCorrectedSubtitle(url),
     });
   };
 

@@ -2,6 +2,16 @@ import { describe, expect, it } from "vitest";
 import { normalizeSubtitleTracks, syncSubtitleTextTrackModes } from "./subtitleTracks";
 
 describe("shared player WebVTT subtitles", () => {
+  it("cache-busts only the corrected Python Basics caption asset", () => {
+    const tracks = normalizeSubtitleTracks([
+      { id: "python", language: "en", label: "English", url: "/subtitles/01-python-basics.vtt" },
+      { id: "other", language: "en-US", label: "English", url: "/subtitles/02-functions-and-data-structures.vtt" },
+    ]);
+
+    expect(tracks[0]?.url).toBe("/subtitles/01-python-basics.vtt?v=audio-aligned-20261121");
+    expect(tracks[1]?.url).toBe("/subtitles/02-functions-and-data-structures.vtt");
+  });
+
   it("loads only configured HTTPS WebVTT tracks with real language metadata", () => {
     expect(normalizeSubtitleTracks([
       { id: "en-track", language: "en-us", label: "English", url: "https://cdn.example.test/python.en.vtt?sig=abc" },

@@ -15,9 +15,10 @@ type BillingRecord = {
   invoiceNumber: string | null;
   startedAt: string | null;
   expiresAt: string | null;
+  nextRenewalAt: string | null;
   renewalEnabled: boolean;
 };
-type CurrentSubscription = { plan: string; status: string; expiresAt: string | null };
+type CurrentSubscription = { plan: string; status: string; expiresAt: string | null; nextRenewalAt?: string | null; renewalEnabled?: boolean };
 
 export default function SubscriptionHistory({ token }: { token: string }) {
   const [records, setRecords] = useState<BillingRecord[]>([]);
@@ -41,7 +42,7 @@ export default function SubscriptionHistory({ token }: { token: string }) {
     return () => { active = false; };
   }, [token]);
   const cancel = async () => {
-    if (!window.confirm("Cancel renewal for this subscription? Premium access remains until the expiry date.")) return;
+    if (!window.confirm("Schedule this subscription to end at expiry? Premium access remains available through the expiry date.")) return;
     setBusy(true);
     try { await apiFetch("/subscriptions/cancel", token, { method: "POST" }); await load(); }
     catch (cause) { setError(cause instanceof Error ? cause.message : "Unable to cancel this subscription."); }
@@ -87,9 +88,10 @@ export default function SubscriptionHistory({ token }: { token: string }) {
       {current && <div className="subscription-current-card" aria-live="polite">
         <div><span className="downloads-kicker">CURRENT SUBSCRIPTION</span><h3>{current.plan} <span className={`subscription-status-pill subscription-status-${current.status.toLowerCase()}`}>{current.status}</span></h3>
           {current.expiresAt && <p>Access until <strong>{formatISTDateTime(current.expiresAt)}</strong></p>}
-          {current.status === "CANCELLED" && <p>Renewal is off. Your {current.plan} access remains available through the date above.</p>}
+          {current.status === "CANCELLED" && <p>Renewal is off. Your {current.plan} access is scheduled to end at the expiry date above.</p>}
+          {current.status === "ACTIVE" && current.nextRenewalAt && <p>{current.renewalEnabled ? "Next renewal" : "Auto-renew is off. Renew manually by"} <strong>{formatISTDateTime(current.nextRenewalAt)}</strong></p>}
         </div>
-        {current.status === "ACTIVE" && <button className="continue-button" type="button" disabled={busy} onClick={() => void cancel()}>{busy ? "Cancelling…" : "Cancel renewal"}</button>}
+        {current.status === "ACTIVE" && <button className="continue-button" type="button" disabled={busy} onClick={() => void cancel()}>{busy ? "Cancelling…" : "End at expiry"}</button>}
       </div>}
       {records.length === 0 && !error && <p>No payments or subscriptions yet.</p>}
       <div className="subscription-record-list">
@@ -100,7 +102,8 @@ export default function SubscriptionHistory({ token }: { token: string }) {
           <small>{record.invoiceNumber ?? "Invoice pending"} · {record.razorpayPaymentId ? `Payment ${record.razorpayPaymentId}` : "No completed payment"}</small>
           <div className="subscription-record-meta">
             {record.expiresAt && <span>Valid through {formatISTDateTime(record.expiresAt)}</span>}
-            <span>Renewal {record.renewalEnabled ? "on" : "off · renew manually"}</span>
+            <span>{record.renewalEnabled ? "Automatic renewal enabled" : "Manual renewal"}</span>
+            {(record.nextRenewalAt || (!record.renewalEnabled && record.expiresAt)) && <span>{record.renewalEnabled ? "Next renewal" : "Renew by"} {formatISTDateTime(record.nextRenewalAt ?? record.expiresAt!)}</span>}
           </div>
           {record.invoiceNumber && record.razorpayPaymentId && <div>
             <button className="continue-button" type="button" disabled={receiptBusy !== null} onClick={() => void downloadInvoice(record)}>{receiptBusy === record.id ? "Preparing…" : "Download receipt"}</button>

@@ -87,16 +87,23 @@ export function createRazorpaySubscriptionCheckoutOptions(
 let checkoutScriptPromise: Promise<CheckoutConstructor> | null = null;
 
 export function isValidTestCheckoutOrder(value: unknown): value is TestCheckoutOrder {
-  if (!value || typeof value !== "object") return false;
+  return getInvalidTestCheckoutOrderFields(value).length === 0;
+}
+
+export function getInvalidTestCheckoutOrderFields(value: unknown): string[] {
+  if (!value || typeof value !== "object") return ["data"];
   const order = value as Record<string, unknown>;
-  return typeof order.keyId === "string" && order.keyId.startsWith("rzp_test_") &&
-    typeof order.orderId === "string" && order.orderId.length > 0 &&
-    !order.orderId.startsWith("DEMO-") &&
-    typeof order.subscriptionId === "string" && order.subscriptionId.length > 0 &&
-    typeof order.amount === "number" && Number.isSafeInteger(order.amount) && order.amount > 0 &&
-    order.currency === "INR" &&
-    (order.checkoutConfigId === undefined ||
-      (typeof order.checkoutConfigId === "string" && /^config_[a-z\d]+$/iu.test(order.checkoutConfigId)));
+  const invalid: string[] = [];
+  if (typeof order.keyId !== "string" || !order.keyId.startsWith("rzp_test_")) invalid.push("keyId");
+  if (typeof order.orderId !== "string" || order.orderId.length === 0 || order.orderId.startsWith("DEMO-")) invalid.push("orderId");
+  if (typeof order.subscriptionId !== "string" || order.subscriptionId.length === 0) invalid.push("subscriptionId");
+  if (typeof order.amount !== "number" || !Number.isSafeInteger(order.amount) || order.amount <= 0) invalid.push("amount");
+  if (order.currency !== "INR") invalid.push("currency");
+  if (order.checkoutConfigId !== undefined &&
+    (typeof order.checkoutConfigId !== "string" || !/^config_[a-z\d]+$/iu.test(order.checkoutConfigId))) {
+    invalid.push("checkoutConfigId");
+  }
+  return invalid;
 }
 
 export function getCheckoutStartError(status: number | null, message?: string): string {
@@ -151,7 +158,9 @@ export async function requestRazorpayTestOrder(
     throw new Error(getCheckoutStartError(response.status, message));
   }
   if (!isValidTestCheckoutOrder(result.data)) {
-    throw new Error(getCheckoutStartError(response.status, "The payment order response was incomplete."));
+    const invalidFields = getInvalidTestCheckoutOrderFields(result.data);
+    const details = invalidFields.length > 0 ? ` Invalid fields: ${invalidFields.join(", ")}.` : "";
+    throw new Error(getCheckoutStartError(response.status, `The payment order response was incomplete.${details}`));
   }
 
   return result.data;

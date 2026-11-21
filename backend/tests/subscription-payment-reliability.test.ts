@@ -68,6 +68,29 @@ describe("subscription payment reliability", () => {
     expect(razorpayMock.fetchRazorpayPayment).toHaveBeenCalledWith("payment-1");
   });
 
+  it("extends a same-plan manual renewal from the current expiry and records the next renewal date", async () => {
+    const currentExpiry = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000);
+    txMock.subscription.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: "current-subscription", expiresAt: currentExpiry });
+
+    await verifySubscriptionPayment("user-1", "subscription-1", "order-1", "payment-1", "valid-signature");
+
+    const activation = txMock.subscription.updateMany.mock.calls
+      .map(([args]) => args)
+      .find((args) => args.where.id === "subscription-1" && args.data.status === SubscriptionStatus.ACTIVE);
+    expect(activation).toBeDefined();
+    expect(activation!.data.expiresAt.getTime()).toBeGreaterThan(currentExpiry.getTime());
+    expect(activation!.data.nextRenewalAt).toEqual(activation!.data.expiresAt);
+    expect(activation!.data.renewalEnabled).toBe(false);
+    const retainedAccess = txMock.subscription.updateMany.mock.calls
+      .map(([args]) => args)
+      .find((args) => args.where.id === undefined && args.where.plan === SubscriptionPlan.BRONZE &&
+        args.where.status === SubscriptionStatus.ACTIVE && args.data.status === SubscriptionStatus.CANCELLED);
+    expect(retainedAccess).toBeDefined();
+    expect(retainedAccess!.data).not.toHaveProperty("expiresAt");
+  });
+
   it("reuses the same pending order instead of creating another one", async () => {
     prismaMock.$transaction.mockImplementationOnce(async (callback: (client: typeof txMock) => Promise<unknown>) => {
       txMock.subscription.findMany.mockResolvedValueOnce([{ ...baseSubscription }]);

@@ -40,11 +40,16 @@ const { prismaMock } = vi.hoisted(() => ({
 }));
 
 const { sendLoginOtpMock } = vi.hoisted(() => ({ sendLoginOtpMock: vi.fn() }));
+const { lookupIpLocationMock } = vi.hoisted(() => ({ lookupIpLocationMock: vi.fn() }));
 
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
 vi.mock("../src/services/email.service.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/services/email.service.js")>()),
   sendLoginOtp: sendLoginOtpMock,
+}));
+vi.mock("../src/services/geolocation.service.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/services/geolocation.service.js")>()),
+  lookupIpLocation: lookupIpLocationMock,
 }));
 
 import { getLoginTheme, loginUser, registerUser, verifyLoginOtp } from "../src/services/auth.service.js";
@@ -62,6 +67,7 @@ beforeEach(() => {
   delete process.env.DEV_OTP_ENABLED;
   delete process.env.DEV_OTP_RECIPIENT;
   sendLoginOtpMock.mockResolvedValue(undefined);
+  lookupIpLocationMock.mockResolvedValue({});
   prismaMock.loginRecord.count.mockResolvedValue(0);
   prismaMock.loginRecord.findFirst.mockResolvedValue(null);
   prismaMock.loginRecord.create.mockResolvedValue({});
@@ -116,6 +122,31 @@ describe("authentication", () => {
     expect(result).not.toHaveProperty("code");
     expect(JSON.stringify(result)).not.toMatch(/otp|\b\d{6}\b/iu);
     expect(sendLoginOtpMock).toHaveBeenCalledWith(user.email, user.name, expect.stringMatching(/^\d{6}$/u));
+  });
+
+  it("requires OTP on a trusted device when the sign-in location is new", async () => {
+    const user = {
+      id: "location-user", name: "Location Learner", email: "location@example.test",
+      passwordHash: await bcrypt.hash(TEST_PASSWORD, 12), plan: "FREE", theme: "AUTO",
+    };
+    prismaMock.user.findUnique.mockResolvedValue(user);
+    prismaMock.trustedDevice.findFirst.mockResolvedValue({ id: "trusted-device-1" });
+    prismaMock.loginChallenge.create.mockResolvedValue({ id: "location-challenge" });
+    lookupIpLocationMock.mockResolvedValue({ city: "Paris", state: "Ile-de-France", country: "France" });
+
+    const result = await loginUser(
+      { email: user.email, password: TEST_PASSWORD },
+      { ipAddress: "203.0.113.10", userAgent: "Chrome/131.0.0.0" },
+    );
+
+    expect(result).toMatchObject({ verificationRequired: true, challengeId: "location-challenge" });
+    expect(prismaMock.trustedDevice.update).not.toHaveBeenCalled();
+    expect(sendLoginOtpMock).toHaveBeenCalledWith(user.email, user.name, expect.stringMatching(/^\d{6}$/u));
+    expect(prismaMock.loginRecord.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        userId: user.id, successful: true, city: "Paris", region: "Ile-de-France", country: "France",
+      }),
+    }));
   });
 
   it("returns an OTP challenge without returning the code from the login API", async () => {
