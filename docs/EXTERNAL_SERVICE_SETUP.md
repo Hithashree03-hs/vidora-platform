@@ -109,6 +109,30 @@ The API derives short-lived HMAC credentials from the shared secret. Keep that
 secret in the backend environment only. Open the relay ports in the TURN
 provider's firewall and confirm that the URLs match its TLS configuration.
 
+## Manual live-call verification
+
+After setting the LiveKit and (for restrictive networks) TURN values in
+`backend/.env`, restart the backend. Open Vidora in two separate browser
+profiles or devices and sign in as two accounts. Create a one-to-one room and
+join using the complete copied invitation link; confirm a third account is
+rejected. Repeat with a group room and a third participant. In both modes,
+check that camera and microphone toggles change the local preview and remote
+participant status, select another camera and microphone, start and stop screen
+sharing from Vidora and from the browser's sharing indicator, and confirm the
+shared image appears in the other participant's tile. Send an in-call message,
+emoji reaction, raised hand, and a small harmless file. Confirm the recipient
+can read and decrypt these only when using the full invitation link. Assign a
+co-host and verify allowed moderation actions; check that a regular participant
+cannot lock or end the room. Briefly disconnect and restore one device's
+network, then verify media reconnects and participants remain in the room.
+
+The app reports whether the current call is using LiveKit or the P2P fallback.
+If LiveKit credentials are absent or LiveKit cannot connect, the call falls
+back to WebRTC mesh; this is not evidence that the hosted SFU is working. Do
+not mark live calling verified until the two-device checks above pass on the
+configured LiveKit service. No LiveKit or TURN call was performed during this
+implementation.
+
 ## Media quality and delivery
 
 Cloudinary sources support dynamic height transformations in the stream route.

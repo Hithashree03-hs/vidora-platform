@@ -38,6 +38,7 @@ import { PreJoinPreview, type PreJoinSettings } from "./PreJoinPreview";
 
 type Participant = { userId: string; name: string; joinedAt: string; handRaised: boolean; muted: boolean; cameraOff: boolean };
 type Meeting = { id: string; title: string; hostId: string; startedAt: number; locked?: boolean; host?: boolean; participants: Participant[]; chat?: ChatMessage[]; signalCursor?: number; coHostUserIds?: string[]; chatRestricted?: boolean; screenSharingRestricted?: boolean; screenSharingUserIds?: string[] };
+type MeetingType = "ONE_TO_ONE" | "GROUP";
 type CallControlAction = "LOCK" | "UNLOCK" | "REMOVE" | "END" | "ASSIGN_COHOST" | "REVOKE_COHOST" | "RESTRICT_CHAT" | "ALLOW_CHAT" | "RESTRICT_SCREEN_SHARING" | "ALLOW_SCREEN_SHARING" | "MUTE_PARTICIPANT";
 type ChatMessage = { id: string; userId: string; name: string; text: string; createdAt: string };
 type Signal = { seq: number; fromUserId: string; kind: string; payload: any };
@@ -63,8 +64,10 @@ async function revealChatHistory(messages: ChatMessage[], encryptionKey: string 
 export default function CallsPage({ token, userId, userName }: { token: string; userId: string; userName: string }) {
   const initialRoom = new URLSearchParams(window.location.search).get("meeting") ?? "";
   const [meetingCode, setMeetingCode] = useState(initialRoom);
+  const [meetingType, setMeetingType] = useState<MeetingType>("GROUP");
   const [meetingEncryptionKey, setMeetingEncryptionKey] = useState(() => readMeetingEncryptionKey(window.location.hash));
   const [meeting, setMeeting] = useState<Meeting | null>(null);
+  const [callConnectionReady, setCallConnectionReady] = useState(false);
   const [prejoinState, setPrejoinState] = useState<{ active: boolean; isStarting: boolean; code: string } | null>(
     initialRoom ? { active: true, isStarting: false, code: initialRoom } : null,
   );
@@ -107,6 +110,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
   const socketRef = useRef<WebSocket | null>(null);
   const livekitSessionRef = useRef<LiveKitCallSession | null>(null);
+  const callProviderRef = useRef<"livekit" | "p2p">("p2p");
   const gridContainerRef = useRef<HTMLDivElement>(null);
 
   const isCallModerator = Boolean(meeting?.host || meeting?.coHostUserIds?.includes(userId));
@@ -134,6 +138,12 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const linkCopiedTimer = useRef<number | null>(null);
   const leaveLocalRef = useRef<((notify?: boolean, exitMessage?: string) => Promise<void>) | null>(null);
   const stopScreenShareRef = useRef<((screen: MediaStream) => Promise<void>) | null>(null);
+
+  const refreshLiveKitLocalStream = () => {
+    const stream = livekitSessionRef.current?.getLocalMediaStream() ?? null;
+    localStreamRef.current = stream;
+    setLocalStream(stream);
+  };
 
   const clearIncomingFile = (id: string) => {
     incomingFiles.current.delete(id);
@@ -462,14 +472,39 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
       // 2. If LiveKit SFU provider is returned, connect via LiveKit SFU Client
       if (tokenResponse.data.provider === "livekit" && tokenResponse.data.serverUrl) {
+        // Prevent concurrently arriving signaling events from starting a P2P
+        // peer while the LiveKit connection is still being established.
+        callProviderRef.current = "livekit";
         try {
           const session = new LiveKitCallSession({
             onStreamsChanged: (streams) => setRemoteStreams({ ...streams }),
             onActiveSpeakersChanged: (speakerIds) => {
+              const activeSpeakers = new Set(speakerIds);
               setSpeakingByUser((current) => {
-                const next: Record<string, boolean | null> = { ...current };
-                speakerIds.forEach((id) => { next[id] = true; });
-                return next;
+                const participantIds = new Set([...Object.keys(current), ...speakerIds]);
+                return Object.fromEntries([...participantIds].map((id) => [id, activeSpeakers.has(id)]));
+              });
+              setLocalSpeaking(activeSpeakers.has(userId));
+            },
+            onTrackMuteChanged: (participantId, kind, muted) => {
+              setMeeting((current) => current ? {
+                ...current,
+                participants: current.participants.map((participant) => participant.userId === participantId
+                  ? { ...participant, ...(kind === "audio" ? { muted } : { cameraOff: muted }) }
+                  : participant),
+              } : current);
+            },
+            onScreenShareChanged: (isSharing) => {
+              setSharing(isSharing);
+              refreshLiveKitLocalStream();
+              if (!livekitSessionRef.current) return;
+              void updateScreenSharingState(roomId, isSharing).catch(async (cause) => {
+                if (isSharing) {
+                  await livekitSessionRef.current?.setScreenShareEnabled(false);
+                  refreshLiveKitLocalStream();
+                  setSharing(false);
+                }
+                setError(cause instanceof Error ? `Screen sharing state could not be synchronized: ${cause.message}` : "Screen sharing state could not be synchronized.");
               });
             },
             onConnectionStateChanged: (state) => {
@@ -502,7 +537,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           });
 
           livekitSessionRef.current = session;
+          callProviderRef.current = "livekit";
           setCallProvider("livekit");
+          refreshLiveKitLocalStream();
           await syncLocalDeviceState(roomId, session.isMicrophoneEnabled(), session.isCameraEnabled());
           setNotice(encryptionKey
             ? "LiveKit media, chat, and shared files are end-to-end encrypted. Keep the full invite link private."
@@ -510,7 +547,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           return;
         } catch {
           // If LiveKit server connection failed, fall through to P2P fallback
-          setNotice("LiveKit connection unavailable; falling back to peer-to-peer development mode.");
+          callProviderRef.current = "p2p";
+          setNotice("LiveKit could not connect, so this call is using the peer-to-peer fallback. Large group calls and some networks require LiveKit and TURN to be configured.");
         }
       }
     } catch {
@@ -518,6 +556,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     }
 
     // 3. Fallback: Local P2P WebRTC mesh with STUN/TURN
+    callProviderRef.current = "p2p";
     setCallProvider("p2p");
     const stream = await startLocalMedia(settings);
     await syncLocalDeviceState(
@@ -555,11 +594,16 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       const response = await apiFetch("/calls", token, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: "Vidora meeting" }),
+        body: JSON.stringify({
+          title: "Vidora meeting",
+          type: meetingType,
+          maxParticipants: meetingType === "ONE_TO_ONE" ? 2 : 50,
+        }),
       }) as { data: Meeting };
       setMeetingEncryptionKey(encryptionKey);
 
       resetSignalCursor(response.data.signalCursor ?? 0);
+      setCallConnectionReady(false);
       setMeeting(response.data);
       saveActiveMeetingSession(response.data);
       setMeetingCode(response.data.id);
@@ -568,8 +612,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
       window.history.replaceState({}, "", buildMeetingInviteUrl(window.location.href, response.data.id, encryptionKey));
       await initializeCallConnection(response.data.id, settings, encryptionKey);
+      setCallConnectionReady(true);
       void loadMeetingChatAndFiles(response.data.id, encryptionKey);
     } catch (cause) {
+      await leaveLocalRef.current?.(true, cause instanceof Error ? cause.message : "Could not create the meeting.");
       stopMediaStream(localStreamRef.current);
       localStreamRef.current = null;
       setLocalStream(null);
@@ -592,14 +638,17 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       setMeetingEncryptionKey(encryptionKey);
 
       resetSignalCursor(response.data.signalCursor ?? 0);
+      setCallConnectionReady(false);
       setMeeting(response.data);
       saveActiveMeetingSession(response.data);
       setMessages(await revealChatHistory(response.data.chat ?? [], encryptionKey));
 
       await initializeCallConnection(response.data.id, settings, encryptionKey);
+      setCallConnectionReady(true);
       void loadMeetingChatAndFiles(response.data.id, encryptionKey);
       window.history.replaceState({}, "", buildMeetingInviteUrl(window.location.href, response.data.id, encryptionKey));
     } catch (cause) {
+      await leaveLocalRef.current?.(true, cause instanceof Error ? cause.message : "Could not join the meeting.");
       stopMediaStream(localStreamRef.current);
       localStreamRef.current = null;
       setLocalStream(null);
@@ -620,26 +669,26 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       setRemoteStreams((current) => { const next = { ...current }; delete next[joinedId]; return next; });
       setConnectionStates((current) => { const next = { ...current }; delete next[joinedId]; return next; });
       setSpeakingByUser((current) => { const next = { ...current }; delete next[joinedId]; return next; });
-      if (callProvider === "p2p") {
+      if (callProviderRef.current === "p2p") {
         const peer = getPeer(joinedId, true);
         const recovered = await createAndSendOffer(peer, (description) => postSignal(joinedId, "OFFER", description));
         if (!recovered) setError("A participant rejoined, but media negotiation failed. Ask them to leave and rejoin the meeting.");
       }
-    } else if (signal.kind === "OFFER" && callProvider === "p2p") {
+    } else if (signal.kind === "OFFER" && callProviderRef.current === "p2p") {
       const peer = getPeer(signal.fromUserId);
       await peer.setRemoteDescription(signal.payload as RTCSessionDescriptionInit);
       for (const candidate of pendingCandidates.current.get(signal.fromUserId) ?? []) await peer.addIceCandidate(candidate);
       pendingCandidates.current.delete(signal.fromUserId);
       const answer = await peer.createAnswer(); await peer.setLocalDescription(answer);
       await postSignal(signal.fromUserId, "ANSWER", peer.localDescription);
-    } else if (signal.kind === "ANSWER" && callProvider === "p2p") {
+    } else if (signal.kind === "ANSWER" && callProviderRef.current === "p2p") {
       const peer = getPeer(signal.fromUserId);
       if (peer.signalingState === "have-local-offer") {
         await peer.setRemoteDescription(signal.payload as RTCSessionDescriptionInit);
         for (const candidate of pendingCandidates.current.get(signal.fromUserId) ?? []) await peer.addIceCandidate(candidate);
         pendingCandidates.current.delete(signal.fromUserId);
       }
-    } else if (signal.kind === "ICE" && callProvider === "p2p") {
+    } else if (signal.kind === "ICE" && callProviderRef.current === "p2p") {
       const peer = getPeer(signal.fromUserId);
       if (peer.remoteDescription) await peer.addIceCandidate(signal.payload as RTCIceCandidateInit);
       else pendingCandidates.current.set(signal.fromUserId, [...(pendingCandidates.current.get(signal.fromUserId) ?? []), signal.payload as RTCIceCandidateInit]);
@@ -689,8 +738,16 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         } : current);
       }
     } else if (signal.kind === "SCREEN_SHARE_STOP") {
-      const screen = displayStreamRef.current;
-      if (screen && stopScreenShareRef.current) await stopScreenShareRef.current(screen);
+      const session = livekitSessionRef.current;
+      if (session) {
+        await session.setScreenShareEnabled(false);
+        refreshLiveKitLocalStream();
+        setSharing(false);
+        if (meeting) void updateScreenSharingState(meeting.id, false).catch(() => undefined);
+      } else {
+        const screen = displayStreamRef.current;
+        if (screen && stopScreenShareRef.current) await stopScreenShareRef.current(screen);
+      }
     } else if (signal.kind === "PARTICIPANT_STATE") {
       const participant = signal.payload as Participant;
       setMeeting((current) => current ? { ...current, participants: current.participants.map((item) => item.userId === participant.userId ? participant : item) } : current);
@@ -715,7 +772,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   };
 
   useEffect(() => {
-    if (!meeting?.id || !token) {
+    if (!meeting?.id || !token || !callConnectionReady) {
       if (socketRef.current) {
         socketRef.current.close();
         socketRef.current = null;
@@ -799,10 +856,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         if (socketRef.current === ws) socketRef.current = null;
       }
     };
-  }, [meeting?.id, meetingEncryptionKey, token]);
+  }, [meeting?.id, meetingEncryptionKey, token, callConnectionReady]);
 
   useEffect(() => {
-    if (!meeting) return;
+    if (!meeting || !callConnectionReady) return;
     let active = true;
     let polling = false;
     const poll = async () => {
@@ -848,7 +905,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     const intervalMs = wsConnected ? 2500 : 700;
     const timer = window.setInterval(() => void poll(), intervalMs);
     return () => { active = false; window.clearInterval(timer); };
-  }, [meeting?.id, meetingEncryptionKey, token, userId, wsConnected]);
+  }, [meeting?.id, meetingEncryptionKey, token, userId, wsConnected, callConnectionReady]);
 
   // Network recovery: online / offline listeners
   useEffect(() => {
@@ -1002,7 +1059,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     stopMediaStream(localStreamRef.current); localStreamRef.current = null;
     void livekitSessionRef.current?.disconnect();
     livekitSessionRef.current = null;
-    setLocalStream(null); setRemoteStreams({}); setSpeakingByUser({}); setLocalSpeaking(null); setMeeting(null); setMessages([]); setSeconds(0); setTurnRelayAvailable(false); setIceConfigLoaded(false); iceServersRef.current = fallbackIceServers;
+    callProviderRef.current = "p2p";
+    setCallProvider("p2p");
+    setLocalStream(null); setRemoteStreams({}); setSpeakingByUser({}); setLocalSpeaking(null); setMeeting(null); setCallConnectionReady(false); setMessages([]); setSeconds(0); setTurnRelayAvailable(false); setIceConfigLoaded(false); iceServersRef.current = fallbackIceServers;
     setIsFullscreen(false);
     setShowDeviceSettings(false);
     setFloatingReactions([]);
@@ -1080,6 +1139,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       setError(`Could not ${targetEnabled ? "enable" : "disable"} the ${kind === "audio" ? "microphone" : "camera"}. Check device permissions and try again.`);
       return;
     }
+    if (session) refreshLiveKitLocalStream();
 
     if (kind === "audio") setLocalMicrophoneEnabled(targetEnabled);
     else setLocalCameraEnabled(targetEnabled);
@@ -1104,12 +1164,16 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
   // In-call camera device switch
   const switchCameraDevice = async (deviceId: string) => {
-    setActiveCameraId(deviceId);
     if (livekitSessionRef.current) {
       const switched = await livekitSessionRef.current.switchCamera(deviceId);
-      if (switched) setNotice("Camera switched.");
+      if (switched) {
+        setActiveCameraId(deviceId);
+        refreshLiveKitLocalStream();
+        setNotice("Camera switched.");
+      }
       return;
     }
+    setActiveCameraId(deviceId);
 
     // P2P replacement
     let nextStream: MediaStream | null = null;
@@ -1143,12 +1207,16 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
   // In-call microphone device switch
   const switchMicrophoneDevice = async (deviceId: string) => {
-    setActiveMicId(deviceId);
     if (livekitSessionRef.current) {
       const switched = await livekitSessionRef.current.switchMicrophone(deviceId);
-      if (switched) setNotice("Microphone switched.");
+      if (switched) {
+        setActiveMicId(deviceId);
+        refreshLiveKitLocalStream();
+        setNotice("Microphone switched.");
+      }
       return;
     }
+    setActiveMicId(deviceId);
 
     let nextStream: MediaStream | null = null;
     let currentTrack: MediaStreamTrack | null = null;
@@ -1182,23 +1250,37 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const switchCamera = async () => {
     if (sharing || !meeting) return;
     const nextFacing = cameraFacing === "user" ? "environment" : "user";
-    setCameraFacing(nextFacing);
+    const livekitSession = livekitSessionRef.current;
+    if (livekitSession) {
+      const switched = await livekitSession.switchCameraFacingMode(nextFacing);
+      if (!switched) {
+        setError("Could not switch camera facing mode. Check whether another camera is available.");
+        return;
+      }
+      setCameraFacing(nextFacing);
+      refreshLiveKitLocalStream();
+      setError("");
+      setNotice("Camera switched.");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: nextFacing } }, audio: false });
       const nextTrack = stream.getVideoTracks()[0];
+      if (!nextTrack) throw new Error("Selected camera did not provide a video track.");
       const currentTrack = localStreamRef.current?.getVideoTracks()[0];
-      if (nextTrack) {
-        for (const peer of peerConnections.current.values()) {
-          const sender = peer.getSenders().find((item) => item.track?.kind === "video");
-          if (sender) await sender.replaceTrack(nextTrack);
-        }
-        currentTrack?.stop();
-        const combined = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), nextTrack]);
-        localStreamRef.current = combined; setLocalStream(combined);
-        setNotice("Camera switched.");
+      nextTrack.enabled = currentTrack?.enabled ?? true;
+      for (const peer of peerConnections.current.values()) {
+        const sender = peer.getSenders().find((item) => item.track?.kind === "video");
+        if (sender) await sender.replaceTrack(nextTrack);
       }
-    } catch {
-      setError("Could not switch camera facing mode.");
+      currentTrack?.stop();
+      const combined = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), nextTrack]);
+      localStreamRef.current = combined; setLocalStream(combined);
+      setCameraFacing(nextFacing);
+      setError("");
+      setNotice("Camera switched.");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not switch camera facing mode.");
     }
   };
 
@@ -1206,10 +1288,12 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (displayStreamRef.current !== screen) return;
     displayStreamRef.current = null;
     screen.getTracks().forEach((track) => { track.onended = null; track.stop(); });
-    const stateUpdate = meeting ? updateScreenSharingState(meeting.id, false) : Promise.resolve();
+    const livekitSession = livekitSessionRef.current;
+    const stateUpdate = livekitSession ? Promise.resolve() : meeting ? updateScreenSharingState(meeting.id, false) : Promise.resolve();
 
-    if (livekitSessionRef.current) {
-      await livekitSessionRef.current.setScreenShareEnabled(false);
+    if (livekitSession) {
+      await livekitSession.setScreenShareEnabled(false);
+      refreshLiveKitLocalStream();
     } else {
       const camera = localStreamRef.current?.getVideoTracks()[0] ?? null;
       for (const peer of peerConnections.current.values()) {
@@ -1231,6 +1315,22 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   };
   stopScreenShareRef.current = stopScreenShare;
 
+  const stopSharing = async () => {
+    const livekitSession = livekitSessionRef.current;
+    if (livekitSession) {
+      const stopped = await livekitSession.setScreenShareEnabled(false);
+      if (!stopped) {
+        setError("Could not stop screen sharing. Try stopping it from the browser's screen sharing indicator.");
+        return;
+      }
+      setSharing(false);
+      refreshLiveKitLocalStream();
+      setNotice("Screen sharing stopped.");
+      return;
+    }
+    if (displayStreamRef.current) await stopScreenShare(displayStreamRef.current);
+  };
+
   const shareScreen = async () => {
     if (!meeting) return;
     if (participantScreenSharingBlocked) { setError("The host has disabled participant screen sharing in this meeting."); return; }
@@ -1239,7 +1339,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       const success = await livekitSessionRef.current.setScreenShareEnabled(true);
       if (success) {
         setSharing(true);
-        await updateScreenSharingState(meeting.id, true);
+        refreshLiveKitLocalStream();
+        setError("");
         setNotice("Screen sharing started.");
       }
       return;
@@ -1497,6 +1598,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   };
 
   const currentParticipant = meeting?.participants.find((item) => item.userId === userId);
+  const localDisplayStream = callProvider === "p2p" && sharing
+    ? displayStreamRef.current ?? localStream
+    : localStream;
 
   // Assemble participant items for the responsive video grid
   const gridParticipants: GridParticipant[] = meeting
@@ -1504,10 +1608,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         {
           userId,
           name: userName,
-          stream: localStream,
+          stream: localDisplayStream,
           isLocal: true,
           isMuted: !localMicrophoneEnabled,
-          isCameraOff: !localCameraEnabled,
+          isCameraOff: !localCameraEnabled && !sharing,
           isSpeaking: Boolean(localSpeaking),
           isHost: meeting.hostId === userId,
           isCoHost: meeting.coHostUserIds?.includes(userId),
@@ -1523,7 +1627,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
             stream: remoteStreams[p.userId] ?? null,
             isLocal: false,
             isMuted: Boolean(p.muted),
-            isCameraOff: Boolean(p.cameraOff),
+            isCameraOff: Boolean(p.cameraOff) && !Boolean(meeting.screenSharingUserIds?.includes(p.userId)),
             isSpeaking: Boolean(speakingByUser[p.userId]),
             isHost: meeting.hostId === p.userId,
             isCoHost: meeting.coHostUserIds?.includes(p.userId),
@@ -1539,7 +1643,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       <div className="eyebrow"><span className="live-dot" /> VIDORA WORKSPACE</div>
       <h1>Live classes and calls</h1>
       <p className="muted">
-        Real-time audio and video calling powered by LiveKit SFU with secure participant authorization.
+        LiveKit SFU calling when configured, with WebRTC peer-to-peer fallback and secure participant authorization.
       </p>
 
       {error && <p role="alert">{error}</p>}
@@ -1572,6 +1676,16 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
             <div className="call-lobby-start">
               <span className="call-option-label">Create a room</span>
               <p>Start a private room and share the full invite link to include its media encryption key.</p>
+              <label className="call-option-label" htmlFor="call-type">Call type</label>
+              <select
+                id="call-type"
+                value={meetingType}
+                onChange={(event) => setMeetingType(event.target.value as MeetingType)}
+                disabled={busy}
+              >
+                <option value="GROUP">Group call</option>
+                <option value="ONE_TO_ONE">One-to-one call</option>
+              </select>
               <button
                 className="primary-button"
                 disabled={busy}
@@ -1671,10 +1785,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
             <button
               type="button"
               aria-pressed={sharing}
-              onClick={() => void shareScreen()}
-              disabled={sharing || participantScreenSharingBlocked}
+              onClick={() => void (sharing ? stopSharing() : shareScreen())}
+              disabled={!sharing && participantScreenSharingBlocked}
             >
-              {sharing ? "Sharing screen…" : participantScreenSharingBlocked ? "Screen sharing disabled" : "Share screen"}
+              {sharing ? "Stop sharing" : participantScreenSharingBlocked ? "Screen sharing disabled" : "Share screen"}
             </button>
             <button
               type="button"

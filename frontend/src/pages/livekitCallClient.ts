@@ -24,6 +24,7 @@ export type LiveKitClientCallbacks = {
   onParticipantDisconnected?: (participant: RemoteParticipant) => void;
   onStreamsChanged?: (streams: LiveKitRemoteStreamMap) => void;
   onTrackMuteChanged?: (userId: string, kind: "audio" | "video", muted: boolean) => void;
+  onScreenShareChanged?: (sharing: boolean) => void;
   onActiveSpeakersChanged?: (speakerUserIds: string[]) => void;
   onConnectionStateChanged?: (state: ConnectionState) => void;
   onConnectionQualityChanged?: (userId: string, quality: "excellent" | "good" | "poor" | "lost") => void;
@@ -34,6 +35,7 @@ export type LiveKitClientCallbacks = {
 export class LiveKitCallSession {
   private room: Room | null = null;
   private encryptionWorker: Worker | null = null;
+  private preferredCameraFacingMode: "user" | "environment" | null = null;
   private remoteStreams: LiveKitRemoteStreamMap = {};
   private callbacks: LiveKitClientCallbacks = {};
 
@@ -98,10 +100,17 @@ export class LiveKitCallSession {
     try {
       await room.connect(serverUrl, token);
 
+      // Supplying an E2EE manager only configures the worker and key provider.
+      // LiveKit also requires explicit activation before local tracks are published.
+      if (e2eeOptions) {
+        await room.setE2EEEnabled(true);
+      }
+
       // Publish local media according to initial state
       if (options.cameraEnabled !== false) {
         await room.localParticipant.setCameraEnabled(true, {
-          deviceId: options.videoDeviceId,
+          ...(options.videoDeviceId ? { deviceId: options.videoDeviceId } : {}),
+          ...(!options.videoDeviceId && this.preferredCameraFacingMode ? { facingMode: this.preferredCameraFacingMode } : {}),
         }).catch((err) => {
           this.callbacks.onError?.(new Error(`Could not publish camera: ${err.message}`));
         });
@@ -161,6 +170,18 @@ export class LiveKitCallSession {
 
     room.on(sdk.RoomEvent.ParticipantConnected, (participant: RemoteParticipant) => {
       this.callbacks.onParticipantConnected?.(participant);
+    });
+
+    room.on(sdk.RoomEvent.LocalTrackPublished, (publication) => {
+      if (publication.source === sdk.Track.Source.ScreenShare) {
+        this.callbacks.onScreenShareChanged?.(true);
+      }
+    });
+
+    room.on(sdk.RoomEvent.LocalTrackUnpublished, (publication) => {
+      if (publication.source === sdk.Track.Source.ScreenShare) {
+        this.callbacks.onScreenShareChanged?.(false);
+      }
     });
 
     room.on(sdk.RoomEvent.ParticipantDisconnected, (participant: RemoteParticipant) => {
@@ -230,7 +251,12 @@ export class LiveKitCallSession {
   public async setCameraEnabled(enabled: boolean, deviceId?: string): Promise<boolean> {
     if (!this.room) return false;
     try {
-      await this.room.localParticipant.setCameraEnabled(enabled, deviceId ? { deviceId } : undefined);
+      const options = deviceId
+        ? { deviceId }
+        : this.preferredCameraFacingMode
+          ? { facingMode: this.preferredCameraFacingMode }
+          : undefined;
+      await this.room.localParticipant.setCameraEnabled(enabled, options);
       return this.isCameraEnabled() === enabled;
     } catch (err) {
       this.callbacks.onError?.(err instanceof Error ? err : new Error("Could not toggle camera"));
@@ -257,13 +283,51 @@ export class LiveKitCallSession {
     return Boolean(this.room?.localParticipant.isMicrophoneEnabled);
   }
 
+  /** Returns a display stream containing local media publications, if present. */
+  public getLocalMediaStream(): MediaStream | null {
+    if (!this.room || typeof MediaStream === "undefined") return null;
+    const publications = this.room.localParticipant.getTrackPublications();
+    const tracks = publications
+      .filter((publication) => publication.source === "screen_share" || publication.source === "camera" || publication.source === "microphone")
+      .sort((left, right) => {
+        // When presenting, show the shared screen in the local video tile.
+        if (left.source === "screen_share") return -1;
+        if (right.source === "screen_share") return 1;
+        return 0;
+      })
+      .map((publication) => publication.track?.mediaStreamTrack)
+      .filter((track): track is MediaStreamTrack => Boolean(track && track.readyState !== "ended"));
+    return tracks.length ? new MediaStream(tracks) : null;
+  }
+
   public async switchCamera(deviceId: string): Promise<boolean> {
     if (!this.room) return false;
     try {
       await this.room.switchActiveDevice("videoinput", deviceId);
+      this.preferredCameraFacingMode = null;
       return true;
     } catch (err) {
       this.callbacks.onError?.(err instanceof Error ? err : new Error("Could not switch camera device"));
+      return false;
+    }
+  }
+
+  /**
+   * Switches the current camera facing mode in place. If the camera is off and
+   * has no published track yet, remember the preference for the next enable.
+   */
+  public async switchCameraFacingMode(facingMode: "user" | "environment"): Promise<boolean> {
+    if (!this.room) return false;
+    this.preferredCameraFacingMode = facingMode;
+    const camera = this.room.localParticipant.getTrackPublications().find((publication) => publication.source === "camera")?.track as
+      | { restartTrack?: (options: { facingMode: "user" | "environment" }) => Promise<void> }
+      | undefined;
+    if (!camera?.restartTrack) return true;
+    try {
+      await camera.restartTrack({ facingMode });
+      return true;
+    } catch (err) {
+      this.callbacks.onError?.(err instanceof Error ? err : new Error("Could not switch camera facing mode"));
       return false;
     }
   }
@@ -302,5 +366,6 @@ export class LiveKitCallSession {
     this.encryptionWorker?.terminate();
     this.encryptionWorker = null;
     this.remoteStreams = {};
+    this.preferredCameraFacingMode = null;
   }
 }

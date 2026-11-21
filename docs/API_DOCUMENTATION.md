@@ -181,8 +181,12 @@ geo-IP enrichment is configured with `GEOLOCATION_API_URL`.
 
 Authenticated endpoints under `/calls` create/join rooms, return LiveKit grants
 when LiveKit credentials are configured, or exchange WebRTC offer/answer/ICE
-messages in the P2P fallback, and support host controls. LiveKit mode provides
-adaptive stream selection and dynamic track publishing for group calls. The
+messages in the P2P fallback, and support host controls. The call lobby lets the
+host create either a one-to-one room (two participants maximum) or a group room.
+LiveKit mode provides adaptive stream selection and dynamic track publishing
+for group calls. Without LiveKit configuration the app uses its WebRTC mesh
+fallback; keep that fallback to small rooms (four participants or fewer), and
+configure TURN for networks that block direct peer connections. The
 current signaling store is process memory; rooms expire after six hours and an
 ended room is retained for up to one minute so participants can receive the end
 signal. Authenticated signal polling renews each participant's in-memory lease.
@@ -225,17 +229,17 @@ participant shares and sends a stop signal so clients restore camera video.
 In P2P mode, a modified client can bypass application-level screen-share
 signaling by sending media directly; strict enforcement against a modified
 client requires a media relay. A configured TURN relay improves connectivity
-across restrictive networks, but no live relay is bundled with Vidora. File
-sharing remains peer-to-peer and is unaffected by the chat restriction; it
-accepts an allowlist of extensions with a 10 MB
-per-file limit; incoming filenames and declared MIME types are checked,
-unfinished transfers expire, and only the five latest files are retained in
-page memory. LiveKit media can use SDK frame encryption: Vidora creates a
-random 256-bit room key in the invitation URL fragment, which browsers do not
-send to the server. Guests must use the full link to decrypt LiveKit media; keep
-that link private. P2P media uses browser WebRTC transport encryption. Meeting
-chat and server-backed file sharing are not end-to-end encrypted, and call
-recording is not implemented.
+across restrictive networks, but no live relay is bundled with Vidora. The
+in-call file panel uploads files encrypted in the browser, with a 10 MB limit;
+the server stores only the encrypted payload. When a full invitation link
+includes the random 256-bit room key,
+the LiveKit client configures its external key provider and explicitly enables
+SDK frame encryption before publishing media. Browsers do not send the URL
+fragment to the server. Guests must use the complete link; keep it private.
+Without the key, LiveKit media is encrypted in transit only. P2P media uses
+browser WebRTC transport encryption. Meeting chat and persistent shared files
+are encrypted in the browser with AES-GCM using the invitation key before they
+are sent to the server. Call recording is not implemented.
 
 ## Video playback
 

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ConnectionState } from "livekit-client";
+import { ConnectionState, RoomEvent, Track } from "livekit-client";
 import { LiveKitCallSession } from "./livekitCallClient";
 
 // Create hoisted mock definitions for Room
@@ -7,6 +7,8 @@ const { mockRoomInstance } = vi.hoisted(() => {
   const listeners: Record<string, Function[]> = {};
   let cameraEnabled = false;
   let microphoneEnabled = false;
+  let e2eeEnabled = false;
+  let publications: Array<{ source: string; track?: unknown }> = [];
 
   const mockLocalParticipant = {
     get isCameraEnabled() { return cameraEnabled; },
@@ -14,11 +16,13 @@ const { mockRoomInstance } = vi.hoisted(() => {
     setCameraEnabled: vi.fn().mockImplementation(async (enabled: boolean) => { cameraEnabled = enabled; }),
     setMicrophoneEnabled: vi.fn().mockImplementation(async (enabled: boolean) => { microphoneEnabled = enabled; }),
     setScreenShareEnabled: vi.fn().mockResolvedValue(undefined),
+    getTrackPublications: vi.fn(() => publications),
   };
 
   const mockRoom = {
     state: "disconnected",
     localParticipant: mockLocalParticipant,
+    setE2EEEnabled: vi.fn().mockImplementation(async (enabled: boolean) => { e2eeEnabled = enabled; }),
     connect: vi.fn().mockImplementation(async () => {
       mockRoom.state = "connected";
       listeners["connected"]?.forEach((fn) => fn());
@@ -39,14 +43,18 @@ const { mockRoomInstance } = vi.hoisted(() => {
       mockRoom.state = "disconnected";
       cameraEnabled = false;
       microphoneEnabled = false;
+      e2eeEnabled = false;
+      publications = [];
       for (const k of Object.keys(listeners)) delete listeners[k];
       mockLocalParticipant.setCameraEnabled.mockClear();
       mockLocalParticipant.setMicrophoneEnabled.mockClear();
       mockLocalParticipant.setScreenShareEnabled.mockClear();
       mockRoom.connect.mockClear();
       mockRoom.disconnect.mockClear();
+      mockRoom.setE2EEEnabled.mockClear();
       mockRoom.switchActiveDevice.mockClear();
       mockRoom.on.mockClear();
+      mockLocalParticipant.getTrackPublications.mockClear();
     },
   };
 
@@ -57,6 +65,7 @@ vi.mock("livekit-client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("livekit-client")>();
   return {
     ...actual,
+    isE2EESupported: vi.fn().mockReturnValue(true),
     Room: vi.fn().mockImplementation(function () {
       return mockRoomInstance;
     }),
@@ -68,7 +77,8 @@ describe("LiveKitCallSession", () => {
     mockRoomInstance.reset();
     if (typeof MediaStream === "undefined") {
       class MockMediaStream {
-        private tracks: MediaStreamTrack[] = [];
+        private tracks: MediaStreamTrack[];
+        constructor(tracks: MediaStreamTrack[] = []) { this.tracks = [...tracks]; }
         addTrack(t: MediaStreamTrack) { this.tracks.push(t); }
         removeTrack(t: MediaStreamTrack) { this.tracks = this.tracks.filter((track) => track !== t); }
         getVideoTracks() { return this.tracks.filter((t) => t.kind === "video"); }
@@ -110,6 +120,32 @@ describe("LiveKitCallSession", () => {
 
     expect(mockRoomInstance.localParticipant.setCameraEnabled).toHaveBeenCalledWith(false);
     expect(mockRoomInstance.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
+  });
+
+  it("activates configured end-to-end encryption before publishing local tracks", async () => {
+    const workerTerminate = vi.fn();
+    vi.stubGlobal("Worker", class { terminate = workerTerminate; });
+    const session = new LiveKitCallSession();
+
+    await session.connect("wss://livekit.example.com", "mock-token", {
+      encryptionKey: "test-meeting-key",
+      cameraEnabled: true,
+      microphoneEnabled: true,
+    });
+
+    expect(mockRoomInstance.setE2EEEnabled).toHaveBeenCalledWith(true);
+    expect(mockRoomInstance.setE2EEEnabled.mock.invocationCallOrder[0]).toBeLessThan(
+      mockRoomInstance.localParticipant.setCameraEnabled.mock.invocationCallOrder[0],
+    );
+    await session.disconnect();
+    expect(workerTerminate).toHaveBeenCalledOnce();
+    vi.unstubAllGlobals();
+  });
+
+  it("does not enable frame encryption when no meeting encryption key is supplied", async () => {
+    const session = new LiveKitCallSession();
+    await session.connect("wss://livekit.example.com", "mock-token");
+    expect(mockRoomInstance.setE2EEEnabled).not.toHaveBeenCalled();
   });
 
   it("exposes the actual local device state after each toggle", async () => {
@@ -181,6 +217,34 @@ describe("LiveKitCallSession", () => {
     expect(onActiveSpeakersChanged).toHaveBeenCalledWith(["speaker-1", "speaker-2"]);
   });
 
+  it("reports local screen-share publish and stop events", async () => {
+    const onScreenShareChanged = vi.fn();
+    const session = new LiveKitCallSession({ onScreenShareChanged });
+    await session.connect("wss://livekit.example.com", "mock-token");
+
+    mockRoomInstance.emit(RoomEvent.LocalTrackPublished, { source: Track.Source.ScreenShare });
+    mockRoomInstance.emit(RoomEvent.LocalTrackUnpublished, { source: Track.Source.ScreenShare });
+
+    expect(onScreenShareChanged).toHaveBeenNthCalledWith(1, true);
+    expect(onScreenShareChanged).toHaveBeenNthCalledWith(2, false);
+  });
+
+  it("exposes local LiveKit publications for the video tile and audio activity monitor", async () => {
+    const cameraTrack = { kind: "video", id: "camera", readyState: "live" } as unknown as MediaStreamTrack;
+    const micTrack = { kind: "audio", id: "microphone", readyState: "live" } as unknown as MediaStreamTrack;
+    const screenTrack = { kind: "video", id: "screen", readyState: "live" } as unknown as MediaStreamTrack;
+    mockRoomInstance.localParticipant.getTrackPublications.mockReturnValue([
+      { source: Track.Source.Camera, track: { mediaStreamTrack: cameraTrack } },
+      { source: Track.Source.Microphone, track: { mediaStreamTrack: micTrack } },
+      { source: Track.Source.ScreenShare, track: { mediaStreamTrack: screenTrack } },
+    ]);
+    const session = new LiveKitCallSession();
+    await session.connect("wss://livekit.example.com", "mock-token");
+
+    const stream = session.getLocalMediaStream() as unknown as { getTracks: () => MediaStreamTrack[] };
+    expect(stream.getTracks()).toEqual([screenTrack, cameraTrack, micTrack]);
+  });
+
   it("switches camera and microphone devices", async () => {
     const session = new LiveKitCallSession();
     await session.connect("wss://livekit.example.com", "mock-token");
@@ -192,6 +256,26 @@ describe("LiveKitCallSession", () => {
     const micSwitched = await session.switchMicrophone("new-mic-id");
     expect(micSwitched).toBe(true);
     expect(mockRoomInstance.switchActiveDevice).toHaveBeenCalledWith("audioinput", "new-mic-id");
+  });
+
+  it("switches a LiveKit camera using facing mode without replacing the room", async () => {
+    const restartTrack = vi.fn().mockResolvedValue(undefined);
+    mockRoomInstance.localParticipant.getTrackPublications.mockReturnValue([
+      { source: "camera", track: { restartTrack } },
+    ]);
+    const session = new LiveKitCallSession();
+    await session.connect("wss://livekit.example.com", "mock-token");
+
+    await expect(session.switchCameraFacingMode("environment")).resolves.toBe(true);
+    expect(restartTrack).toHaveBeenCalledWith({ facingMode: "environment" });
+  });
+
+  it("remembers a facing-mode choice made while the LiveKit camera is off", async () => {
+    const session = new LiveKitCallSession();
+    await session.connect("wss://livekit.example.com", "mock-token", { cameraEnabled: false });
+    await expect(session.switchCameraFacingMode("environment")).resolves.toBe(true);
+    await expect(session.setCameraEnabled(true)).resolves.toBe(true);
+    expect(mockRoomInstance.localParticipant.setCameraEnabled).toHaveBeenLastCalledWith(true, { facingMode: "environment" });
   });
 
   it("disconnects cleanly", async () => {

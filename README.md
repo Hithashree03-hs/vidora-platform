@@ -23,11 +23,11 @@ See the project documentation in the docs directory.
 
 ## Real-Time Video Calling Architecture
 
-Vidora includes a production-grade real-time video calling subsystem supporting both SFU media routing and decentralized P2P fallback:
+Vidora implements one-to-one and group call flows with LiveKit SFU support and a WebRTC peer-to-peer fallback. LiveKit and TURN require the backend credentials described in [External Service Setup](docs/EXTERNAL_SERVICE_SETUP.md); hosted calling is not verified until two-device checks pass.
 
 ### 1. Media Architecture
-- **Primary Media Engine (SFU)**: Integrated with LiveKit SFU via official JavaScript SDK (`livekit-client`). Generates short-lived HMAC-signed video grants and enables adaptive streaming (`adaptiveStream: true`), dynacast (`dynacast: true`), active speaker detection, and automated simulcast.
-- **Development & Offline Mode (P2P Mesh)**: Fallback full-mesh WebRTC topology using WebSocket signaling with RFC 5766 time-limited HMAC-SHA1 TURN relay credentials and STUN fallback.
+- **Primary Media Engine (SFU)**: When configured, the backend issues short-lived room-scoped LiveKit grants. The client enables adaptive streaming, dynacast, active speaker detection, device selection, and optional frame encryption for complete invitation links.
+- **Peer-to-Peer fallback**: When LiveKit is unavailable, Vidora uses a WebRTC mesh with authenticated WebSocket signaling. TURN credentials are issued only when the backend has a Coturn-compatible relay configured; without TURN, some networks cannot connect.
 
 ### 2. Network Recovery & Session Reliability
 - **Connection Recovery**: Automatic reconnect handling with exponential backoff on network interface transitions (e.g. Wi-Fi drops, Wi-Fi to cellular data switching).

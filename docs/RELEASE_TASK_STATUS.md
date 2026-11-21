@@ -1,4 +1,4 @@
-# Release task status - 20 November 2026
+# Release task status - 21 November 2026
 
 | Priority | Task | Status | Evidence / remaining work |
 |---:|---|---|---|
@@ -6,7 +6,7 @@
 | 2 | Complete manual browser checks | **Blocked by browser availability** | CUA exposed no apps or browsers; Edge and the in-app browser could not be opened. No account-specific browser, responsive, player, download, or two-account checks were performed.
 | 3 | Configure a controlled QA inbox and verify OTP delivery | **Blocked** | SMTP credentials are present, but no independent QA recipient is configured (`QA_EMAIL_TO` is absent). No OTP or receipt email was sent.
 | 4 | Configure Razorpay test credentials and a public webhook | **Partially configured** | Test key ID and key secret are present. Webhook secret is absent; `API_PUBLIC_URL` resolves to local HTTP rather than a public HTTPS host. No provider payment or webhook was completed.
-| 5 | Configure LiveKit and TURN, then test with two devices | **Blocked** | LiveKit URL/key/secret and TURN URI/shared secret are absent. No second authenticated device or call test was available.
+| 5 | Configure LiveKit and TURN, then test with two devices | **Call implementation updated; live verification blocked** | Added one-to-one/group selection, explicit LiveKit frame-E2EE activation, local track preview, LiveKit front/rear camera switching, and screen-share stop/state synchronization. Focused call tests pass (96 frontend, 33 backend). `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `TURN_URLS`, and `TURN_SHARED_SECRET` are not configured; no authenticated two-device browser call was performed. Set service values in `backend/.env`, restart the backend, then follow the manual call checklist in `docs/EXTERNAL_SERVICE_SETUP.md`.
 | 6 | Review and correct Python Basics subtitles with your approval | **Corrected; browser verification pending** | You approved the correction. The VTT now covers 180/180 narration words, its cue edges align to detected audio boundaries, and the local LessonSubtitle URL now points to `/subtitles/01-python-basics.vtt`. The original is preserved at `frontend/.subtitle-backups/01-python-basics.original-20261120.vtt`. Browser playback/listening was not verified.
 | 7 | Review the complete security requirements | **Reviewed with source limitation** | Repository controls were reviewed and the production CORS issue was fixed. The supplied security requirements stop at `SQL`; complete requirement traceability requires the missing remainder.
 | 8 | Reassess performance and run final regression tests | **Automated checks passed; release checks remain** | On Node 22.23.5, frontend 45 files / 425 tests passed; backend 58 files passed, 1 skipped, with 592 passed and 3 skipped against isolated QA schema `vidora_qa_release_20261119`. Root production build passed. The deferred LiveKit chunk remains 599.01 kB; no load benchmark or production deployment target is configured.
