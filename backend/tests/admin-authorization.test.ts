@@ -35,6 +35,7 @@ const { prismaMock, transactionMock } = vi.hoisted(() => ({
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
 
 import videoRoutes from "../src/routes/video.routes.js";
+import commentRoutes from "../src/routes/comment.routes.js";
 import { registerUser } from "../src/services/auth.service.js";
 import { saveUserProfile } from "../src/controllers/security.controller.js";
 import type { AuthenticatedRequest } from "../src/middleware/auth.js";
@@ -45,6 +46,7 @@ function app() {
   const instance = express();
   instance.use(express.json());
   instance.use("/api/v1/videos", videoRoutes);
+  instance.use("/api/v1/comments", commentRoutes);
   return instance;
 }
 
@@ -127,6 +129,30 @@ describe("Admin Authorization Middleware (requireAdmin)", () => {
       .set("Authorization", bearer("user-1"))
       .send({ subtitles: [{ language: "en", label: "English", url: "https://captions.example.test/python.vtt" }] });
     expect(resSubtitles.status).toBe(403);
+  });
+
+  it("keeps comment moderation queues and actions ADMIN-only at the route boundary", async () => {
+    const server = app();
+    process.env.COMMENT_MODERATOR_EMAILS = "student@example.test";
+    prismaMock.user.findUnique.mockResolvedValue({ id: "user-1", role: "USER", email: "student@example.test" });
+
+    const pending = await request(server)
+      .get("/api/v1/comments/moderation/pending")
+      .set("Authorization", bearer("user-1"));
+    const reports = await request(server)
+      .get("/api/v1/comments/moderation/reports")
+      .set("Authorization", bearer("user-1"));
+    const review = await request(server)
+      .patch("/api/v1/comments/comment-1/moderation")
+      .set("Authorization", bearer("user-1"))
+      .send({ status: "APPROVED" });
+
+    expect(pending.status).toBe(403);
+    expect(reports.status).toBe(403);
+    expect(review.status).toBe(403);
+    expect(pending.body.message).toMatch(/Administrator access required/i);
+    expect(reports.body.message).toMatch(/Administrator access required/i);
+    expect(review.body.message).toMatch(/Administrator access required/i);
   });
 
   it("allows an authenticated administrator to configure lesson subtitles", async () => {

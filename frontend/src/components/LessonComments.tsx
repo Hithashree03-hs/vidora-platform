@@ -503,7 +503,7 @@ export default function LessonComments({
   const captchaElement = useRef<HTMLDivElement>(null);
   const captchaWidget = useRef<string | null>(null);
   const captchaSiteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY as string | undefined;
-  const isModerator = isUserModerator(email, import.meta.env.VITE_COMMENT_MODERATOR_EMAILS, userRole);
+  const isModerator = isUserModerator(userRole);
 
   // Helper to obtain a stable ref for report trigger button
   const getReportTriggerRef = (commentId: string): React.RefObject<HTMLButtonElement | null> => {

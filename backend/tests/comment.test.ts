@@ -41,7 +41,7 @@ const comment = {
 beforeEach(() => {
   vi.clearAllMocks();
 
-  process.env.COMMENT_MODERATOR_EMAILS = "moderator@example.test";
+  delete process.env.COMMENT_MODERATOR_EMAILS;
 
   prismaMock.comment.findUnique.mockResolvedValue(comment);
 
@@ -130,6 +130,7 @@ describe("deleteLessonComment", () => {
     });
 
     prismaMock.user.findUnique.mockResolvedValue({
+      role: "ADMIN",
       email: "moderator@example.test",
     });
 

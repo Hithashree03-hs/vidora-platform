@@ -1,24 +1,154 @@
 import { describe, expect, it } from "vitest";
 import { inspectCommentContent } from "../src/services/commentSafety.js";
 
-describe("comment safety normalization", () => {
+describe("comment safety normalization and profanity", () => {
   it.each(["f.u.c.k", "f u c k", "sh1t", "b!tch", "ＦＵＣＫ", "f\u200Bu\u200Bc\u200Bk"])(
     "blocks obfuscated abusive terms: %s",
     (content) => {
-      expect(inspectCommentContent(content).violations).toContain("PROFANITY");
+      const result = inspectCommentContent(content);
+      expect(result.violations).toContain("PROFANITY");
+      expect(result.isProhibited).toBe(true);
     },
   );
 
   it("detects spam phrases after spacing and leetspeak normalization", () => {
-    expect(inspectCommentContent("fr33 m0ney now").violations).toContain("SPAM");
+    const result = inspectCommentContent("fr33 m0ney now");
+    expect(result.violations).toContain("SPAM");
+    expect(result.isProhibited).toBe(true);
   });
 
-  it("keeps ordinary text and multilingual content available", () => {
-    expect(inspectCommentContent("Great lesson! ಕನ್ನಡದಲ್ಲಿ ಚೆನ್ನಾಗಿದೆ.").violations).toEqual([]);
+  it("keeps ordinary text and multilingual praise available", () => {
+    const result = inspectCommentContent("Great lesson! ಕನ್ನಡದಲ್ಲಿ ಚೆನ್ನಾಗಿದೆ.");
+    expect(result.violations).toEqual([]);
+    expect(result.isProhibited).toBe(false);
+    expect(result.requiresReview).toBe(false);
   });
 
   it("continues blocking links and repeated emoji", () => {
     expect(inspectCommentContent("Visit https://example.test now").violations).toContain("LINK");
     expect(inspectCommentContent("🔥🔥🔥🔥🔥🔥🔥🔥").violations).toContain("REPEATED_SYMBOLS");
+  });
+});
+
+describe("comment personal insults vs legitimate criticism distinction", () => {
+  it("distinguishes legitimate course & pedagogy criticism from personal attacks", () => {
+    // Comment 1 from production issue: legitimate harsh feedback on course and teaching style
+    const comment1 = inspectCommentContent(
+      "This course is completely useless and the instructor has no idea how to teach.",
+    );
+    expect(comment1.isProhibited).toBe(false);
+    expect(comment1.requiresReview).toBe(false);
+    expect(comment1.violations).toEqual([]);
+
+    // Legitimate critique of course utility and need for improvement
+    const critique = inspectCommentContent(
+      "This course is useless and needs improvement.",
+    );
+    expect(critique.isProhibited).toBe(false);
+    expect(critique.requiresReview).toBe(false);
+    expect(critique.violations).toEqual([]);
+
+    // Legitimate teaching style feedback
+    const teachingCritique = inspectCommentContent(
+      "The explanation was confusing, the pacing was too fast, and the code examples were unclear.",
+    );
+    expect(teachingCritique.isProhibited).toBe(false);
+    expect(teachingCritique.requiresReview).toBe(false);
+  });
+
+  it("flags direct personal attacks, insults, and harassment for moderator review", () => {
+    // Comment 2 from production issue: targeted personal insults and silencing harassment
+    const comment2 = inspectCommentContent(
+      "You are a worthless idiot. Shut up, nobody wants to hear your nonsense.",
+    );
+    expect(comment2.isProhibited).toBe(false); // Not severe obscenity, but requires review
+    expect(comment2.requiresReview).toBe(true);
+    expect(comment2.violations).toContain("HARASSMENT");
+    expect(comment2.violations).toContain("PERSONAL_ATTACK");
+    expect(comment2.reviewReason).toMatch(/personal insults or harassment/iu);
+  });
+
+  it.each([
+    "You are an idiot.",
+    "Shut up loser, nobody asked you.",
+    "You are a pathetic clown and waste of space.",
+    "This instructor is an idiot.",
+    "Get lost, nobody cares about you.",
+  ])("flags English harassment & insults: %s", (comment) => {
+    const result = inspectCommentContent(comment);
+    expect(result.requiresReview).toBe(true);
+  });
+
+  it.each([
+    "y0u @re an 1di0t",
+    "s.h.u.t u.p, nobody wants to hear you",
+    "idiiiiiiooooot",
+    "shuuuut uuuuup",
+    "w o r t h l e s s",
+    "y\u043eu are an id\u0456ot", // Cyrillic lookalikes in an English insult.
+    "ｙｏｕ ａｒｅ ａ ｉｄｉｏｔ", // Fullwidth Unicode compatibility characters.
+    "you are an iiiiiidiot",
+  ])("flags obfuscated / leetspeak / repeated-character insults: %s", (comment) => {
+    const result = inspectCommentContent(comment);
+    expect(result.requiresReview).toBe(true);
+  });
+});
+
+describe("multilingual harassment and insult detection", () => {
+  it.each([
+    "तू एक बेवकूफ है, बकवास बंद कर",
+    "tu gadha hai chup kar",
+    "muh band rakh nalayak",
+    "kamine chup kar",
+  ])("flags Hindi insults & harassment: %s", (comment) => {
+    const result = inspectCommentContent(comment);
+    expect(result.requiresReview).toBe(true);
+  });
+
+  it.each([
+    "ನೀನು ಬೇವರ್ಸಿ, ಬಾಯಿ ಮುಚ್ಕೋ",
+    "neenu ondu bevarsi, muchkondu iru",
+    "tholagu daridra",
+    "ninage buddhi illa",
+  ])("flags Kannada insults & harassment: %s", (comment) => {
+    const result = inspectCommentContent(comment);
+    expect(result.requiresReview).toBe(true);
+  });
+
+  it.each([
+    "Eres un idiota inútil, cállate",
+    "Sos un payaso miserable, cierra la boca",
+  ])("flags Spanish insults & harassment: %s", (comment) => {
+    const result = inspectCommentContent(comment);
+    expect(result.requiresReview).toBe(true);
+  });
+
+  it.each([
+    "Tu es un crétin, ferme ta gueule",
+    "T'es un abruti nul, dégage d'ici",
+  ])("flags French insults & harassment: %s", (comment) => {
+    const result = inspectCommentContent(comment);
+    expect(result.requiresReview).toBe(true);
+  });
+
+  it.each([
+    "Du bist ein Idiot, halt die Klappe",
+    "Halt's Maul du Depp",
+  ])("flags German insults & harassment: %s", (comment) => {
+    const result = inspectCommentContent(comment);
+    expect(result.requiresReview).toBe(true);
+  });
+
+  it.each([
+    "यह कोर्स बहुत उपयोगी और अच्छा है।",
+    "ಪಾಠ ತುಂಬಾ ಚೆನ್ನಾಗಿದೆ, ಧನ್ಯವಾದಗಳು!",
+    "Este curso es excelente, aprendí mucho sobre diseño.",
+    "Merci beaucoup pour cette vidéo très claire.",
+    "Vielen Dank für diese hervorragende Lektion.",
+  ])("preserves legitimate multilingual comments across languages: %s", (comment) => {
+    const result = inspectCommentContent(comment);
+    expect(result.isProhibited).toBe(false);
+    expect(result.requiresReview).toBe(false);
+    expect(result.violations).toEqual([]);
   });
 });

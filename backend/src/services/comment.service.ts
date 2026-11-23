@@ -20,20 +20,9 @@ export class CommentAccessError extends Error {
 export async function isCommentModerator(userId: string): Promise<boolean> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { email: true, role: true },
+    select: { role: true },
   });
-  if (!user) return false;
-
-  if (user.role === "ADMIN") {
-    return true;
-  }
-
-  const configured = (process.env.COMMENT_MODERATOR_EMAILS ?? "")
-    .split(",")
-    .map((email) => email.trim().toLowerCase())
-    .filter(Boolean);
-
-  return Boolean(user.email && configured.includes(user.email.toLowerCase()));
+  return user?.role === "ADMIN";
 }
 
 async function assertLessonAccess(userId: string, lessonId: string, checkModerator = false) {
@@ -77,38 +66,13 @@ function validateCommentContent(content: string): string {
   if (!normalized || [...normalized].length > 2000) {
     throw new CommentAccessError("Comments must contain between 1 and 2,000 characters.", 400);
   }
-  const blockedTerms = [
-    "fuck", "shit", "bitch", "asshole", "bastard", "cunt",
-    "chutiya", "madarchod", "behenchod", "bhosdi", "gandu", "randi",
-    "puta", "mierda", "joder", "pendejo", "putain", "merde", "connard", "schei\u00dfe", "arschloch",
-    "\u091a\u0942\u0924\u093f\u092f\u093e", "\u092e\u093e\u0926\u0930\u091a\u094b\u0926", "\u092c\u0939\u0928\u091a\u094b\u0926", "\u092d\u094b\u0938\u0921\u093c\u0940", "\u0930\u0902\u0921\u0940",
-    ...((process.env.COMMENT_BLOCKED_TERMS ?? "")
-    .split(",").map((term) => term.trim()).filter(Boolean))];
-  const lower = normalized.toLocaleLowerCase();
-  const containsBlockedTerm = blockedTerms.some((term) =>
-    new RegExp(`(?:^|[^\\p{L}\\p{N}])${term.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?:$|[^\\p{L}\\p{N}])`, "iu").test(lower),
-  );
-  const linkCheckText = normalized.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu, "");
-  const links = /(?:\b(?:https?|ftp):\/\/|www\.\S+|\b(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b)/iu.test(linkCheckText);
-  const visibleChars = [...normalized].filter((char) => !/\s/u.test(char));
-  const unusualChars = visibleChars.filter((char) => /[^\p{L}\p{N}]/u.test(char));
-  const compact = normalized.replace(/\s/gu, "");
-  const repeatedCharacters = /(.)\1{7,}/u.test(compact);
-  const repeatedPunctuation = /([^\p{L}\p{N}\s])\1{5,}/u.test(normalized);
-  const repeatedEmoji = /(\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)\1{3,}/u.test(normalized);
-  const emojiCount = [...normalized.matchAll(/\p{Extended_Pictographic}/gu)].length;
-  const excessiveEmoji = emojiCount >= 8 || (emojiCount >= 5 && emojiCount / Math.max(1, visibleChars.length) >= 0.5);
-  const spamTerms = ["click here", "free money", "crypto giveaway", "buy followers", ...((process.env.COMMENT_SPAM_TERMS ?? "")
-    .split(",").map((term) => term.trim()).filter(Boolean))];
-  const containsSpamTerm = spamTerms.some((term) =>
-    new RegExp(`(?:^|[^\\p{L}\\p{N}])${term.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?:$|[^\\p{L}\\p{N}])`, "iu").test(normalized),
-  );
-  if (containsBlockedTerm || containsSpamTerm || links || repeatedCharacters || repeatedPunctuation || repeatedEmoji || excessiveEmoji ||
-    (visibleChars.length > 8 && unusualChars.length / visibleChars.length > 0.7)) {
-    throw new CommentAccessError("Comment blocked by the safety filter. Remove abusive terms, links, or repeated symbols.", 400);
-  }
-  const obfuscatedContent = inspectCommentContent(normalized, { blockedTerms, spamTerms });
-  if (obfuscatedContent.violations.includes("PROFANITY") || obfuscatedContent.violations.includes("SPAM")) {
+  const blockedTerms = (process.env.COMMENT_BLOCKED_TERMS ?? "")
+    .split(",").map((term) => term.trim()).filter(Boolean);
+  const spamTerms = (process.env.COMMENT_SPAM_TERMS ?? "")
+    .split(",").map((term) => term.trim()).filter(Boolean);
+
+  const inspection = inspectCommentContent(normalized, { blockedTerms, spamTerms });
+  if (inspection.isProhibited) {
     throw new CommentAccessError("Comment blocked by the safety filter. Remove abusive terms, links, or repeated symbols.", 400);
   }
   return normalized;
@@ -140,20 +104,12 @@ export async function suggestMentionUsers(
     throw new CommentAccessError("Lesson not found.", 404);
   }
 
-  const configuredModerators = (process.env.COMMENT_MODERATOR_EMAILS ?? "")
-    .split(",")
-    .map((email) => email.trim().toLowerCase())
-    .filter(Boolean);
-
   const cleanQuery = query.trim().replace(/^@/u, "");
 
   const accessOr: Array<Record<string, unknown>> = [
     { enrollments: { some: { courseId: lesson.courseId } } },
     { role: "ADMIN" },
   ];
-  if (configuredModerators.length) {
-    accessOr.push({ email: { in: configuredModerators } });
-  }
 
   const whereConditions: Array<Record<string, unknown>> = [
     { id: { not: userId } },
@@ -187,7 +143,7 @@ export async function suggestMentionUsers(
     name: u.name,
     username: u.username,
     avatarUrl: u.avatarUrl,
-    isModerator: u.role === "ADMIN" || configuredModerators.includes(u.id),
+    isModerator: u.role === "ADMIN",
   }));
 }
 
@@ -529,9 +485,15 @@ export async function createLessonComment(
     if (concurrentDuplicates.some((item) => normalizeForDuplicateCheck(item.content) === normalizeForDuplicateCheck(normalized))) {
       throw new CommentAccessError("This comment was already posted recently.", 409);
     }
-    const shouldPreModerate = process.env.COMMENT_REQUIRE_PRE_MODERATION === "true" ||
+    const inspection = inspectCommentContent(normalized);
+    const requiresReview = inspection.requiresReview;
+    const shouldPreModerate = requiresReview ||
+      process.env.COMMENT_REQUIRE_PRE_MODERATION === "true" ||
       (process.env.NODE_ENV === "test" && process.env.COMMENT_AUTO_APPROVE !== "true");
     const initialStatus = shouldPreModerate ? CommentStatus.PENDING : CommentStatus.APPROVED;
+    const initialReason = requiresReview
+      ? (inspection.reviewReason || "Flagged for moderator review: detected personal insults or harassment")
+      : (initialStatus === CommentStatus.APPROVED ? "Auto-approved: passed content safety filters" : "Submitted for moderation");
 
     const comment = await tx.comment.create({
       data: {
@@ -550,7 +512,7 @@ export async function createLessonComment(
         commentId: comment.id,
         actorId: userId,
         action: initialStatus,
-        reason: initialStatus === CommentStatus.APPROVED ? "Auto-approved: passed content safety filters" : "Submitted for moderation",
+        reason: initialReason,
       },
     });
     return comment;
@@ -583,9 +545,15 @@ export async function editLessonComment(userId: string, commentId: string, conte
   }
   const mentionedUsers = await findMentionedUsers(normalized);
   await prisma.$transaction(async (tx) => {
-    const shouldPreModerate = process.env.COMMENT_REQUIRE_PRE_MODERATION === "true" ||
+    const inspection = inspectCommentContent(normalized);
+    const requiresReview = inspection.requiresReview;
+    const shouldPreModerate = requiresReview ||
+      process.env.COMMENT_REQUIRE_PRE_MODERATION === "true" ||
       (process.env.NODE_ENV === "test" && process.env.COMMENT_AUTO_APPROVE !== "true");
     const editStatus = shouldPreModerate ? CommentStatus.PENDING : CommentStatus.APPROVED;
+    const editReason = requiresReview
+      ? (inspection.reviewReason || "Flagged for moderator review: detected personal insults or harassment in edit")
+      : (editStatus === CommentStatus.APPROVED ? "Edited comment passed safety filters" : "Edited comment requires review");
 
     const result = await tx.comment.updateMany({
       where: { id: commentId, userId, revisionVersion: comment.revisionVersion },
@@ -604,7 +572,7 @@ export async function editLessonComment(userId: string, commentId: string, conte
         commentId,
         actorId: userId,
         action: editStatus,
-        reason: editStatus === CommentStatus.APPROVED ? "Edited comment passed safety filters" : "Edited comment requires review",
+        reason: editReason,
       },
     });
   });

@@ -174,34 +174,11 @@ describe("shouldShowReportButton", () => {
 });
 
 describe("isUserModerator", () => {
-  const envList = "admin@vidora.com, MOD@vidora.COM , team-lead@vidora.org ";
-
-  it("identifies moderator correctly with case insensitivity and whitespace trimming", () => {
-    expect(isUserModerator("admin@vidora.com", envList)).toBe(true);
-    expect(isUserModerator("Admin@vidora.COM", envList)).toBe(true);
-    expect(isUserModerator("mod@vidora.com", envList)).toBe(true);
-    expect(isUserModerator("TEAM-LEAD@vidora.org", envList)).toBe(true);
-  });
-
-  it("returns false for non-moderators", () => {
-    expect(isUserModerator("regular@vidora.com", envList)).toBe(false);
-    expect(isUserModerator("hacker@bad.com", envList)).toBe(false);
-  });
-
-  it("returns false safely when email or environment variable is missing", () => {
-    expect(isUserModerator(null, envList)).toBe(false);
-    expect(isUserModerator(undefined, envList)).toBe(false);
-    expect(isUserModerator("admin@vidora.com", null)).toBe(false);
-    expect(isUserModerator("admin@vidora.com", "")).toBe(false);
-  });
-
-  it("recognizes an authenticated ADMIN role without an email allowlist", () => {
-    expect(isUserModerator("admin@vidora.com", undefined, "ADMIN")).toBe(true);
-    expect(isUserModerator(null, null, "ADMIN")).toBe(true);
-  });
-
-  it("does not treat a learner role as a moderator without the configured allowlist", () => {
-    expect(isUserModerator("learner@vidora.com", undefined, "USER")).toBe(false);
+  it("shows moderation controls only to users with the ADMIN role", () => {
+    expect(isUserModerator("ADMIN")).toBe(true);
+    expect(isUserModerator("USER")).toBe(false);
+    expect(isUserModerator(null)).toBe(false);
+    expect(isUserModerator(undefined)).toBe(false);
   });
 });
 

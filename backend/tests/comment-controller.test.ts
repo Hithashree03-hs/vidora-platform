@@ -126,6 +126,42 @@ describe("moderation queue scope", () => {
 });
 
 describe("editComment conflict response", () => {
+  it("reports that an edited comment is pending when it was sent to moderation", async () => {
+    editLessonCommentMock.mockResolvedValue({ id: "comment-1", status: "PENDING" });
+    const req = {
+      userId: "user-1",
+      params: { commentId: "comment-1" },
+      body: { content: "Updated comment", language: "en" },
+    } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await editComment(req, res as unknown as Response);
+
+    expect(res.json).toHaveBeenCalledWith({
+      success: true,
+      message: "Comment updated and sent for review.",
+      data: { id: "comment-1", status: "PENDING" },
+    });
+  });
+
+  it("reports successful update when an edited comment remains approved", async () => {
+    editLessonCommentMock.mockResolvedValue({ id: "comment-1", status: "APPROVED" });
+    const req = {
+      userId: "user-1",
+      params: { commentId: "comment-1" },
+      body: { content: "Updated comment", language: "en" },
+    } as unknown as AuthenticatedRequest;
+    const res = makeResponse();
+
+    await editComment(req, res as unknown as Response);
+
+    expect(res.json).toHaveBeenCalledWith({
+      success: true,
+      message: "Comment updated successfully.",
+      data: { id: "comment-1", status: "APPROVED" },
+    });
+  });
+
   it("returns the service's 409 reason to the caller", async () => {
     const message = "Comment changed while you were editing. Reload and try again.";
     editLessonCommentMock.mockRejectedValue(new CommentAccessError(message, 409));

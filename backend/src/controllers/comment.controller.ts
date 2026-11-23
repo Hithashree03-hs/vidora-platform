@@ -244,7 +244,12 @@ export async function editComment(req: AuthenticatedRequest, res: Response) {
   const input = editSchema.safeParse(req.body);
   if (!id.success || !input.success) return void res.status(400).json({ success: false, message: "Provide valid comment text and language." });
   try {
-    res.json({ success: true, message: "Comment updated and sent for review.", data: await editLessonComment(req.userId, id.data, input.data.content, input.data.language) });
+    const updated = await editLessonComment(req.userId, id.data, input.data.content, input.data.language);
+    res.json({
+      success: true,
+      message: updated.status === "APPROVED" ? "Comment updated successfully." : "Comment updated and sent for review.",
+      data: updated,
+    });
   } catch (error) { sendError(res, error, "Unable to edit comment."); }
 }
 

@@ -256,7 +256,7 @@ The repository contains **30 migration folders** in `backend/prisma/migrations/`
 - `CALL_STUN_URL`: Set to `stun:stun.l.google.com:19302`.
 - `TURN_URLS`, `TURN_SHARED_SECRET`: Optional coturn credentials for restrictive firewalls.
 - `LESSON_COMPLETION_THRESHOLD_PERCENT`: Default `90`.
-- `COMMENT_BLOCKED_TERMS`, `COMMENT_SPAM_TERMS`, `COMMENT_MODERATOR_EMAILS`.
+- `COMMENT_BLOCKED_TERMS`, `COMMENT_SPAM_TERMS`; comment moderation permissions come only from the database `ADMIN` role.
 - `BHASINI_API_KEY`, `TRANSLATION_API_URL`, `TRANSLATION_API_KEY`.
 - `TURNSTILE_SECRET_KEY`: Cloudflare Turnstile CAPTCHA secret.
 

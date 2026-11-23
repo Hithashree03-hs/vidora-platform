@@ -107,20 +107,7 @@ export function shouldShowReportButton(
   return !hasReported;
 }
 
-/**
- * Evaluates whether an email belongs to the moderator group.
- */
-export function isUserModerator(
-  email: string | undefined | null,
-  moderatorEmailsEnv: string | undefined | null,
-  role?: "USER" | "ADMIN" | null,
-): boolean {
-  if (role === "ADMIN") return true;
-  if (!email || !moderatorEmailsEnv) return false;
-  const cleanEmail = email.trim().toLowerCase();
-  const allowed = moderatorEmailsEnv
-    .split(",")
-    .map((e) => e.trim().toLowerCase())
-    .filter(Boolean);
-  return allowed.includes(cleanEmail);
+/** Only an account with the ADMIN role receives moderation controls. */
+export function isUserModerator(role?: "USER" | "ADMIN" | null): boolean {
+  return role === "ADMIN";
 }

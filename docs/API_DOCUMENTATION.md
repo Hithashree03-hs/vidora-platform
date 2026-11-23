@@ -19,11 +19,16 @@ Endpoint specifications will be documented as the APIs are implemented.
 ## Lesson comments and moderation
 
 All endpoints require a bearer token. Reading and posting requires enrollment
-in the course containing the lesson (configured moderators may bypass that
-check). Comments accept Unicode text up to 2,000 characters and an optional
-BCP 47 language tag such as `en`, `hi`, or `zh-Hans`. New comments are stored
-as `PENDING`; only approved comments are visible to other learners. Each user
-has a unique username for `@username` mentions. Authors can see their own
+in the course containing the lesson (ADMIN accounts may bypass that check).
+Only accounts with the database role `ADMIN` can access moderation queues,
+review comments or reports, or use moderator-only comment actions. Comments
+accept Unicode text up to 2,000 characters and an optional BCP 47 language tag
+such as `en`, `hi`, or `zh-Hans`. Suspicious personal
+attacks and harassment are held as `PENDING`; clear profanity, spam, malicious
+links, and symbol flooding are rejected. Other comments may be auto-approved
+unless `COMMENT_REQUIRE_PRE_MODERATION=true`. Only approved comments are visible
+to other learners. Each user has a unique username for `@username` mentions.
+Authors can see their own
 pending comments and edit or delete them during the configured time windows.
 
 - `GET /comments/lessons/:lessonId?sort=newest|oldest|mostLiked|relevant` — sort the comment list.
@@ -32,10 +37,6 @@ pending comments and edit or delete them during the configured time windows.
 - `DELETE /comments/:commentId` — soft-delete as its author within the delete window or as a moderator at any time.
 - `GET /comments/moderation/pending` — list pending comments for moderators.
 - `PATCH /comments/:commentId/moderation` — review with `{ "status": "APPROVED" }` or `{ "status": "REJECTED" }`.
-
-Set `COMMENT_MODERATOR_EMAILS` on the backend to a comma-separated list of
-moderator account emails. Mirror that list in
-`VITE_COMMENT_MODERATOR_EMAILS` to show moderation controls in the frontend.
 
 Additional comment operations:
 

@@ -194,7 +194,6 @@ Based on technical compatibility, cost-free operation, and reliability:
 |---|:---:|---|---|
 | `VITE_API_BASE_URL` | **Yes** | `https://vidora-api.onrender.com/api/v1` | Public backend endpoint for all frontend API calls. |
 | `VITE_STUN_URL` | Optional | `stun:stun.l.google.com:19302` | Fallback STUN server for WebRTC calls. |
-| `VITE_COMMENT_MODERATOR_EMAILS` | Optional | `moderator@vidora.com` | Account emails that receive frontend moderation UI. |
 
 ---
 

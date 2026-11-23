@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAdmin, requireAuth } from "../middleware/auth.js";
 import { commentCaptchaChallengeRateLimiter, commentRateLimiter, commentReactionRateLimiter, commentReportRateLimiter } from "../middleware/rateLimiter.js";
 import {
   getLessonComments,
@@ -24,12 +24,12 @@ const router = Router();
 
 router.get("/captcha/challenge", requireAuth, commentCaptchaChallengeRateLimiter, getCommentCaptchaChallenge);
 router.get("/languages", requireAuth, getCommentTranslationLanguages);
-router.get("/moderation/pending", requireAuth, getModerationQueue);
+router.get("/moderation/pending", requireAuth, requireAdmin, getModerationQueue);
 router.get("/:commentId/history", requireAuth, getCommentRevisionHistory);
-router.get("/moderation/reports", requireAuth, getReportQueue);
-router.patch("/moderation/reports/:reportId", requireAuth, reviewReport);
+router.get("/moderation/reports", requireAuth, requireAdmin, getReportQueue);
+router.patch("/moderation/reports/:reportId", requireAuth, requireAdmin, reviewReport);
 router.post("/lessons/:lessonId/:commentId/translate", requireAuth, translateComment);
-router.patch("/:commentId/moderation", requireAuth, reviewComment);
+router.patch("/:commentId/moderation", requireAuth, requireAdmin, reviewComment);
 router.patch("/:commentId", requireAuth, editComment);
 router.put("/:commentId/reaction", requireAuth, commentReactionRateLimiter, reactToComment);
 router.delete("/:commentId/reaction", requireAuth, commentReactionRateLimiter, deleteReaction);

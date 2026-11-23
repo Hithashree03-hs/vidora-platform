@@ -223,7 +223,7 @@ describe("Phase 4: Persistent Translation Caching & Model/Provider Isolation", (
 describe("Phase 5: Threading, Mentions & Persisted Notifications", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.COMMENT_MODERATOR_EMAILS = "mod@vidora.test";
+    delete process.env.COMMENT_MODERATOR_EMAILS;
     prismaMock.lesson.findFirst.mockResolvedValue({ id: "lesson-1", courseId: "course-1" });
     prismaMock.lesson.findUnique.mockResolvedValue({ id: "lesson-1", courseId: "course-1" });
     prismaMock.enrollment.findUnique.mockResolvedValue({ id: "enrollment-1" });
@@ -314,7 +314,7 @@ describe("Phase 5: Threading, Mentions & Persisted Notifications", () => {
   });
 
   describe("mention autocomplete suggestions", () => {
-    it("suggests enrolled users and moderators matching the query, excluding self", async () => {
+    it("suggests enrolled users and ADMIN accounts matching the query, excluding self", async () => {
       prismaMock.user.findMany.mockResolvedValue([
         { id: "user-2", name: "Alice Smith", username: "alicesmith", avatarUrl: null, role: "USER" },
         { id: "mod-1", name: "Bob Jones", username: "bobjones", avatarUrl: null, role: "ADMIN" },
@@ -335,7 +335,6 @@ describe("Phase 5: Threading, Mentions & Persisted Notifications", () => {
                 OR: [
                   { enrollments: { some: { courseId: "course-1" } } },
                   { role: "ADMIN" },
-                  { email: { in: ["mod@vidora.test"] } },
                 ],
               },
               {

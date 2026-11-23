@@ -53,7 +53,7 @@ const createdComment = {
 beforeEach(() => {
   vi.clearAllMocks();
 
-  process.env.COMMENT_MODERATOR_EMAILS = "";
+  delete process.env.COMMENT_MODERATOR_EMAILS;
 
   prismaMock.lesson.findFirst.mockResolvedValue({
     id: "lesson-1",
@@ -91,6 +91,44 @@ beforeEach(() => {
 });
 
 describe("comment mention records", () => {
+  it("auto-approves criticism but queues a direct personal attack in production", async () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    const originalPreModeration = process.env.COMMENT_REQUIRE_PRE_MODERATION;
+    const originalAutoApprove = process.env.COMMENT_AUTO_APPROVE;
+    process.env.NODE_ENV = "production";
+    delete process.env.COMMENT_REQUIRE_PRE_MODERATION;
+    delete process.env.COMMENT_AUTO_APPROVE;
+
+    try {
+      await createLessonComment(
+        "author-1",
+        "lesson-1",
+        "This course is completely useless and the instructor has no idea how to teach.",
+        "en",
+      );
+      await createLessonComment(
+        "author-1",
+        "lesson-1",
+        "You are a worthless idiot. Shut up, nobody wants to hear your nonsense.",
+        "en",
+      );
+
+      const createdStatuses = prismaMock.comment.create.mock.calls.map(([args]) => args.data.status);
+      expect(createdStatuses).toEqual(["APPROVED", "PENDING"]);
+      expect(prismaMock.commentModerationAction.create.mock.calls[0]?.[0].data.reason)
+        .toBe("Auto-approved: passed content safety filters");
+      expect(prismaMock.commentModerationAction.create.mock.calls[1]?.[0].data.reason)
+        .toMatch(/personal insults or harassment/iu);
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+      if (originalPreModeration === undefined) delete process.env.COMMENT_REQUIRE_PRE_MODERATION;
+      else process.env.COMMENT_REQUIRE_PRE_MODERATION = originalPreModeration;
+      if (originalAutoApprove === undefined) delete process.env.COMMENT_AUTO_APPROVE;
+      else process.env.COMMENT_AUTO_APPROVE = originalAutoApprove;
+    }
+  });
+
   it("stores resolved @mentions with a new moderated comment", async () => {
     await createLessonComment(
       "author-1",

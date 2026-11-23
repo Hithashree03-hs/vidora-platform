@@ -18,7 +18,7 @@ describe("comment translation integration", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.COMMENT_MODERATOR_EMAILS = "";
+    delete process.env.COMMENT_MODERATOR_EMAILS;
     process.env.TRANSLATION_API_URL = "https://translate.example.test/translate";
     delete process.env.TRANSLATION_API_KEY;
     prismaMock.lesson.findFirst.mockResolvedValue({ id: "lesson-1", courseId: "course-1" });

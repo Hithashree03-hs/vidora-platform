@@ -46,7 +46,7 @@ const revisionQuery = {
 beforeEach(() => {
   vi.clearAllMocks();
 
-  process.env.COMMENT_MODERATOR_EMAILS = "moderator@example.test";
+  delete process.env.COMMENT_MODERATOR_EMAILS;
 
   prismaMock.comment.findUnique.mockResolvedValue({
     id: "comment-1",
@@ -90,7 +90,7 @@ describe("getCommentHistory", () => {
     expect(prismaMock.commentReport.findMany).not.toHaveBeenCalled();
   });
 
-  it("includes report history for a configured moderator", async () => {
+  it("includes report history for an administrator", async () => {
     const report = {
       id: "report-1",
       reason: "SPAM",
@@ -98,6 +98,7 @@ describe("getCommentHistory", () => {
     };
 
     prismaMock.user.findUnique.mockResolvedValue({
+      role: "ADMIN",
       email: "moderator@example.test",
     });
 

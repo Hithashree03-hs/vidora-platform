@@ -28,6 +28,7 @@ vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
 import {
   isCommentModerator,
   listLessonComments,
+  moderateComment,
   CommentAccessError,
 } from "../src/services/comment.service.js";
 
@@ -48,11 +49,11 @@ describe("Task 4 Phase 2: Moderator Authorization", () => {
     expect(isMod).toBe(true);
     expect(prismaMock.user.findUnique).toHaveBeenCalledWith({
       where: { id: "admin-1" },
-      select: { email: true, role: true },
+      select: { role: true },
     });
   });
 
-  it("authorizes an email explicitly configured in COMMENT_MODERATOR_EMAILS for a USER role", async () => {
+  it("does not authorize an email allowlisted in the legacy setting unless its database role is ADMIN", async () => {
     process.env.COMMENT_MODERATOR_EMAILS = "lead-ta@vidora.io, mod@example.com";
     prismaMock.user.findUnique.mockResolvedValue({
       id: "mod-user",
@@ -61,7 +62,19 @@ describe("Task 4 Phase 2: Moderator Authorization", () => {
     });
 
     const isMod = await isCommentModerator("mod-user");
-    expect(isMod).toBe(true);
+    expect(isMod).toBe(false);
+  });
+
+  it("prevents a configured ordinary user from approving a pending comment", async () => {
+    process.env.COMMENT_MODERATOR_EMAILS = "mod@example.com";
+    prismaMock.user.findUnique.mockResolvedValue({
+      id: "mod-user",
+      email: "mod@example.com",
+      role: "USER",
+    });
+
+    await expect(moderateComment("mod-user", "pending-comment", "APPROVED"))
+      .rejects.toEqual(new CommentAccessError("Moderator access is required.", 403));
   });
 
   it("rejects an ordinary USER whose email is not configured in COMMENT_MODERATOR_EMAILS", async () => {
@@ -83,8 +96,7 @@ describe("Task 4 Phase 2: Moderator Authorization", () => {
     expect(isMod).toBe(false);
   });
 
-  it("handles missing/empty COMMENT_MODERATOR_EMAILS gracefully without blocking ADMIN", async () => {
-    process.env.COMMENT_MODERATOR_EMAILS = "";
+  it("grants moderation eligibility only to the ADMIN database role", async () => {
     prismaMock.user.findUnique.mockResolvedValue({
       id: "admin-2",
       email: "root@vidora.io",
