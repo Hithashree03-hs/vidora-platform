@@ -1138,7 +1138,7 @@ export default function LessonComments({
             <button type="button" disabled={commentActionBusyId !== null} onClick={() => setEditingCommentId(null)}>Cancel</button>
           </div>
         </form>}
-        {!comment.deletedAt && comment.status === "APPROVED" && <div className="comment-actions">
+        {!comment.deletedAt && (comment.status === "APPROVED" || comment.userId === userId) && <div className="comment-actions">
           {/* Like button — optimistic */}
           <button
             type="button"

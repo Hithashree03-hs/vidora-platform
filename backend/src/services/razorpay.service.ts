@@ -29,14 +29,24 @@ export async function createRazorpayOrder(
 ) {
   const razorpay = getRazorpayClient();
 
-  const orderPayload = {
+  const orderPayload: Record<string, unknown> = {
     amount: amountPaise,
     currency: "INR",
     receipt,
     ...(checkoutConfigId ? { checkout_config_id: checkoutConfigId } : {}),
   };
 
-  return razorpay.orders.create(orderPayload);
+  try {
+    return await razorpay.orders.create(orderPayload as any);
+  } catch (error: any) {
+    // If the failure was due to an invalid/non-existent checkout_config_id, retry without it
+    if (checkoutConfigId && (error?.statusCode === 400 || error?.error?.code === "BAD_REQUEST_ERROR")) {
+      console.warn("Razorpay order creation with checkout_config_id failed; retrying without checkout_config_id:", error?.error?.description || error?.message);
+      delete orderPayload.checkout_config_id;
+      return await razorpay.orders.create(orderPayload as any);
+    }
+    throw error;
+  }
 }
 
 export function verifyRazorpayPayment(

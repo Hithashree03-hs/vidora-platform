@@ -175,7 +175,7 @@ export async function postLessonComment(req: AuthenticatedRequest, res: Response
       : await createLessonComment(...commentArguments);
     res.status(201).json({
       success: true,
-      message: "Comment submitted for moderation.",
+      message: comment.status === "APPROVED" ? "Comment posted successfully." : "Comment submitted for moderation.",
       data: comment,
     });
   } catch (error) {

@@ -261,10 +261,13 @@ export async function createOrder(
       return;
     }
 
-    console.error("Create subscription order failed.");
+    console.error("Create subscription order failed:", error);
+    const details = error instanceof Error ? error.message : "Could not create payment order.";
     res.status(500).json({
       success: false,
-      message: "Could not create payment order.",
+      message: details.includes("connect") || details.includes("network")
+        ? "Payment gateway is currently unreachable. Check your network or retry in a few moments."
+        : "Could not create payment order.",
     });
   }
 }

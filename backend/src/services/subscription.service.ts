@@ -574,9 +574,9 @@ export async function createSubscriptionOrder(
       billingPeriod,
 
       keyId: process.env.RAZORPAY_KEY_ID,
-
-      checkoutConfigId,
-
+      checkoutConfigId: (order as { checkout_config_id?: string }).checkout_config_id !== undefined
+        ? (order as { checkout_config_id?: string }).checkout_config_id
+        : checkoutConfigId,
     };
 
   } catch (error) {

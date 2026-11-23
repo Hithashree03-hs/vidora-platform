@@ -101,7 +101,7 @@ export const SEED_COURSES = [
         description: "Principles of human-centered product design, user personas, journey mapping, and empathy.",
         durationSec: 305,
         position: 1,
-        videoUrl: "https://res.cloudinary.com/xhrqpyre/video/upload/Introduction_to_UI_UX.mp4",
+        videoUrl: "https://res.cloudinary.com/xhrqpyre/video/upload/01-introduction-to-ui-ux.mp4",
         youtubeVideoId: "2QQQtiFwXjU",
       },
       {
@@ -127,7 +127,7 @@ export const SEED_COURSES = [
 ];
 
 export async function seedDatabase() {
-  console.log("Starting idempotent course seeding...");
+  console.log("Starting idempotent production course seeding...");
 
   for (const courseData of SEED_COURSES) {
     const { lessons, ...courseFields } = courseData;
@@ -164,6 +164,7 @@ export async function seedDatabase() {
           description: lesson.description,
           durationSec: lesson.durationSec,
           videoUrl: lesson.videoUrl,
+          youtubeVideoId: lesson.youtubeVideoId,
         },
         create: {
           id: lesson.id,
@@ -183,6 +184,7 @@ export async function seedDatabase() {
 
   console.log(`\nSuccessfully verified and seeded ${SEED_COURSES.length} courses and 9 lessons.`);
   console.log("Existing user progress, subscriptions, and enrollments remain completely untouched.");
+  console.log("No users, comments, or demo accounts were created or modified.");
 }
 
 async function main() {

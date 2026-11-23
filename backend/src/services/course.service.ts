@@ -63,8 +63,10 @@ function hasPlanAccess(userPlan: string, minimumPlan: string) {
 export function isMultiRenditionCloudinaryUrl(videoUrl: string | null): boolean {
   if (!videoUrl || typeof videoUrl !== "string") return false;
   if (!videoUrl.includes("res.cloudinary.com")) return false;
-  // Specific known 404 asset on Cloudinary (lesson "01-introduction-to-ui-ux.mp4" which is local only)
+  // Specific known 404 / sample assets on Cloudinary
   if (videoUrl.includes("01-introduction-to-ui-ux.mp4")) return false;
+  if (videoUrl.includes("Introduction_to_UI_UX.mp4")) return false;
+  if (videoUrl.includes("flower.mp4")) return false;
   return true;
 }
 

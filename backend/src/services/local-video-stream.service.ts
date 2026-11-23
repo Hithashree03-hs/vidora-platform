@@ -15,6 +15,8 @@ interface LessonVideoManifestEntry {
 
 function getLessonVideoManifestEntry(lessonId: string): LessonVideoManifestEntry | null {
   const candidateManifests = [
+    path.resolve(process.cwd(), "assets", "videos", "production-manifest.json"),
+    path.resolve(process.cwd(), "backend", "assets", "videos", "production-manifest.json"),
     path.resolve(process.cwd(), "..", "generated-videos", "production-manifest.json"),
     path.resolve(process.cwd(), "generated-videos", "production-manifest.json"),
   ];
@@ -23,7 +25,14 @@ function getLessonVideoManifestEntry(lessonId: string): LessonVideoManifestEntry
     try {
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as LessonVideoManifestEntry[];
       const entry = manifest.find((item) => item.lesson_id === lessonId);
-      if (entry && fs.existsSync(entry.path)) return entry;
+      if (entry) {
+        if (fs.existsSync(entry.path)) return entry;
+        const manifestDir = path.dirname(manifestPath);
+        const relativeCandidate = path.resolve(manifestDir, entry.path);
+        if (fs.existsSync(relativeCandidate)) return { ...entry, path: relativeCandidate };
+        const basenameCandidate = path.resolve(manifestDir, path.basename(entry.path));
+        if (fs.existsSync(basenameCandidate)) return { ...entry, path: basenameCandidate };
+      }
     } catch {
       // Ignore a missing or malformed local media manifest and try the next location.
     }

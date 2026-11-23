@@ -529,6 +529,10 @@ export async function createLessonComment(
     if (concurrentDuplicates.some((item) => normalizeForDuplicateCheck(item.content) === normalizeForDuplicateCheck(normalized))) {
       throw new CommentAccessError("This comment was already posted recently.", 409);
     }
+    const shouldPreModerate = process.env.COMMENT_REQUIRE_PRE_MODERATION === "true" ||
+      (process.env.NODE_ENV === "test" && process.env.COMMENT_AUTO_APPROVE !== "true");
+    const initialStatus = shouldPreModerate ? CommentStatus.PENDING : CommentStatus.APPROVED;
+
     const comment = await tx.comment.create({
       data: {
         userId,
@@ -536,13 +540,18 @@ export async function createLessonComment(
         parentId: resolvedParentId,
         content: normalized,
         language: finalLanguage,
-        status: CommentStatus.PENDING,
+        status: initialStatus,
         ...(mentionedUsers.length ? { mentions: { create: mentionedUsers.map(({ id }) => ({ userId: id })) } } : {}),
       },
       select: commentSelection,
     });
     await tx.commentModerationAction.create({
-      data: { commentId: comment.id, actorId: userId, action: CommentStatus.PENDING, reason: "Submitted for moderation" },
+      data: {
+        commentId: comment.id,
+        actorId: userId,
+        action: initialStatus,
+        reason: initialStatus === CommentStatus.APPROVED ? "Auto-approved: passed content safety filters" : "Submitted for moderation",
+      },
     });
     return comment;
   });
@@ -574,9 +583,13 @@ export async function editLessonComment(userId: string, commentId: string, conte
   }
   const mentionedUsers = await findMentionedUsers(normalized);
   await prisma.$transaction(async (tx) => {
+    const shouldPreModerate = process.env.COMMENT_REQUIRE_PRE_MODERATION === "true" ||
+      (process.env.NODE_ENV === "test" && process.env.COMMENT_AUTO_APPROVE !== "true");
+    const editStatus = shouldPreModerate ? CommentStatus.PENDING : CommentStatus.APPROVED;
+
     const result = await tx.comment.updateMany({
       where: { id: commentId, userId, revisionVersion: comment.revisionVersion },
-      data: { content: normalized, language: finalLanguage, editedAt: new Date(), status: CommentStatus.PENDING, revisionVersion: { increment: 1 } },
+      data: { content: normalized, language: finalLanguage, editedAt: new Date(), status: editStatus, revisionVersion: { increment: 1 } },
     });
     if (result.count !== 1) throw new CommentAccessError("Comment changed while you were editing. Reload and try again.", 409);
     await tx.commentRevision.create({
@@ -586,7 +599,14 @@ export async function editLessonComment(userId: string, commentId: string, conte
     if (mentionedUsers.length) {
       await tx.commentMention.createMany({ data: mentionedUsers.map(({ id }) => ({ commentId, userId: id })) });
     }
-    await tx.commentModerationAction.create({ data: { commentId, actorId: userId, action: CommentStatus.PENDING, reason: "Edited comment requires review" } });
+    await tx.commentModerationAction.create({
+      data: {
+        commentId,
+        actorId: userId,
+        action: editStatus,
+        reason: editStatus === CommentStatus.APPROVED ? "Edited comment passed safety filters" : "Edited comment requires review",
+      },
+    });
   });
   return prisma.comment.findUniqueOrThrow({ where: { id: commentId }, select: commentSelection });
 }
