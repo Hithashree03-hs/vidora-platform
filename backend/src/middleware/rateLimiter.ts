@@ -121,3 +121,17 @@ export const callControlRateLimiter = createRateLimiter({
   },
   message: "Too many call control requests. Please wait a moment.",
 });
+
+export const forgotPasswordRateLimiter = createRateLimiter({
+  windowMs: 15 * 60_000,
+  limit: 5,
+  key: (req) => `forgot-password:${req.ip}`,
+  message: "Too many password reset requests. Try again in 15 minutes.",
+});
+
+export const passwordResetVerifyRateLimiter = createRateLimiter({
+  windowMs: 15 * 60_000,
+  limit: 10,
+  key: (req) => `reset-verify:${req.ip}`,
+  message: "Too many verification attempts. Try again in 15 minutes.",
+});

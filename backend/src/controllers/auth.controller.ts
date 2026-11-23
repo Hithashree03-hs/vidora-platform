@@ -3,7 +3,7 @@ import type { Request, Response } from "express";
 import { ZodError } from "zod";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { OtpEmailDeliveryError } from "../services/email.service.js";
-import { getAuthenticatedUserProfile, loginUser, registerUser, terminateCurrentSession, verifyLoginOtp } from "../services/auth.service.js";
+import { getAuthenticatedUserProfile, loginUser, registerUser, requestPasswordReset, resetPasswordWithToken, terminateCurrentSession, verifyLoginOtp, verifyPasswordResetOtp } from "../services/auth.service.js";
 
 function respondWithOtpDeliveryError(res: Response, error: unknown): boolean {
   if (!(error instanceof OtpEmailDeliveryError)) return false;
@@ -209,5 +209,141 @@ export async function logout(
   } catch (error) {
     console.error("Logout error:", error);
     res.status(500).json({ success: false, message: "Could not log out." });
+  }
+}
+
+export async function forgotPassword(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const result = await requestPasswordReset(req.body, {
+      ipAddress: req.ip,
+      userAgent: req.get("user-agent"),
+      deviceModel: req.get("sec-ch-ua-model"),
+    });
+
+    res.status(200).json({
+      success: true,
+      message: result.message,
+      data: {
+        email: result.email,
+        resendCooldown: result.resendCooldown,
+      },
+    });
+  } catch (error: unknown) {
+    if (error instanceof ZodError) {
+      res.status(400).json({
+        success: false,
+        message: "Please provide a valid email address.",
+      });
+      return;
+    }
+
+    console.error("Forgot password error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Could not process password reset request.",
+    });
+  }
+}
+
+export async function verifyResetOtp(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const result = await verifyPasswordResetOtp(req.body, {
+      ipAddress: req.ip,
+      userAgent: req.get("user-agent"),
+      deviceModel: req.get("sec-ch-ua-model"),
+    });
+
+    res.status(200).json({
+      success: true,
+      message: "Verification code confirmed.",
+      data: result,
+    });
+  } catch (error: unknown) {
+    if (error instanceof ZodError) {
+      res.status(400).json({
+        success: false,
+        message: "Enter the 6 digit verification code and a valid email.",
+      });
+      return;
+    }
+
+    if (error instanceof Error) {
+      if (["OTP_EXPIRED", "OTP_REUSED", "OTP_TOO_MANY_ATTEMPTS", "OTP_INVALID"].includes(error.message)) {
+        res.status(400).json({
+          success: false,
+          message: "The verification code is invalid or expired. Check it and try again, or request a new code.",
+        });
+        return;
+      }
+    }
+
+    console.error("Verify reset OTP error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Could not verify code.",
+    });
+  }
+}
+
+export async function resetPassword(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    await resetPasswordWithToken(req.body, {
+      ipAddress: req.ip,
+      userAgent: req.get("user-agent"),
+      deviceModel: req.get("sec-ch-ua-model"),
+    });
+
+    res.status(200).json({
+      success: true,
+      message: "Password has been reset successfully. You can now log in with your new password.",
+    });
+  } catch (error: unknown) {
+    if (error instanceof ZodError) {
+      const firstIssue = error.issues[0]?.message || "Password does not meet security requirements.";
+      res.status(400).json({
+        success: false,
+        message: firstIssue,
+      });
+      return;
+    }
+
+    if (error instanceof Error) {
+      if (error.message === "CANNOT_REUSE_CURRENT_PASSWORD") {
+        res.status(400).json({
+          success: false,
+          message: "New password cannot be the same as your current password.",
+        });
+        return;
+      }
+      if (error.message === "RESET_TOKEN_INVALID" || error.message === "RESET_TOKEN_UNVERIFIED") {
+        res.status(400).json({
+          success: false,
+          message: "Invalid or expired reset session. Please request a new code.",
+        });
+        return;
+      }
+      if (error.message === "OTP_REUSED") {
+        res.status(400).json({
+          success: false,
+          message: "This reset code has already been used. Please request a new code.",
+        });
+        return;
+      }
+    }
+
+    console.error("Reset password error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Could not reset password.",
+    });
   }
 }

@@ -4,7 +4,7 @@ import jwt from "jsonwebtoken";
 import crypto from "node:crypto";
 import { z } from "zod";
 import prisma from "../config/prisma.js";
-import { sendLoginOtp } from "./email.service.js";
+import { sendLoginOtp, sendPasswordResetOtp } from "./email.service.js";
 import { lookupIpLocation, type LocationResult } from "./geolocation.service.js";
 import { createSecurityAlert, SecurityEventTypes } from "./security-notification.service.js";
 
@@ -777,6 +777,354 @@ export async function changeUserPassword(
     type: SecurityEventTypes.PASSWORD_CHANGED,
     title: "Password changed successfully",
     message: "Your account password was successfully updated. All other active sessions have been signed out.",
+    ipAddress: metadata.ipAddress,
+    browser: agent.browser,
+    operatingSystem: agent.operatingSystem,
+    deviceType: agent.deviceType,
+    city: loc.city,
+    state: loc.state,
+    country: loc.country,
+  });
+
+  return { success: true };
+}
+
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().email("Please provide a valid email address.").max(254),
+});
+
+const verifyResetOtpSchema = z.object({
+  email: z.string().trim().email("Please provide a valid email address.").max(254),
+  code: z.string().trim().regex(/^\d{6}$/, "Verification code must be 6 digits."),
+});
+
+const resetPasswordWithTokenSchema = z
+  .object({
+    resetToken: z.string().min(1, "Reset token is required."),
+    newPassword: z.string().min(12, "New password must be at least 12 characters long.").max(72),
+    confirmPassword: z.string().min(1, "Confirm password is required."),
+  })
+  .refine((data) => data.newPassword === data.confirmPassword, {
+    message: "New password and confirmation password do not match.",
+    path: ["confirmPassword"],
+  })
+  .refine((data) => /[A-Z]/.test(data.newPassword), {
+    message: "New password must contain at least one uppercase letter.",
+    path: ["newPassword"],
+  })
+  .refine((data) => /[a-z]/.test(data.newPassword), {
+    message: "New password must contain at least one lowercase letter.",
+    path: ["newPassword"],
+  })
+  .refine((data) => /[0-9]/.test(data.newPassword), {
+    message: "New password must contain at least one number.",
+    path: ["newPassword"],
+  })
+  .refine((data) => /[^A-Za-z0-9]/.test(data.newPassword), {
+    message: "New password must contain at least one special character.",
+    path: ["newPassword"],
+  });
+
+export function createPasswordResetToken(userId: string, challengeId: string): string {
+  return jwt.sign(
+    { sub: userId, cid: challengeId, purpose: "password_reset" },
+    getJwtSecret(),
+    { expiresIn: "15m" }
+  );
+}
+
+export function verifyPasswordResetToken(token: string): { userId: string; challengeId: string } {
+  try {
+    const payload = jwt.verify(token, getJwtSecret()) as {
+      sub: string;
+      cid: string;
+      purpose: string;
+    };
+    if (payload.purpose !== "password_reset" || !payload.sub || !payload.cid) {
+      throw new Error("RESET_TOKEN_INVALID");
+    }
+    return { userId: payload.sub, challengeId: payload.cid };
+  } catch {
+    throw new Error("RESET_TOKEN_INVALID");
+  }
+}
+
+export async function requestPasswordReset(input: unknown, metadata: LoginMetadata = {}) {
+  const data = forgotPasswordSchema.parse(input);
+  const email = data.email.toLowerCase();
+
+  const user = await prisma.user.findUnique({
+    where: { email },
+    select: { id: true, name: true, email: true },
+  });
+
+  const genericResult = {
+    sent: true,
+    message: "If an account with that email exists, a verification code has been sent.",
+    email,
+    resendCooldown: 60,
+  };
+
+  if (!user) {
+    // Keep the unregistered-address path close to the registered path's password
+    // hash work so response timing does not trivially disclose account existence.
+    await bcrypt.hash("password-reset-request", 12);
+    return genericResult;
+  }
+
+  const agent = parseLoginMetadata(metadata);
+  const now = new Date();
+
+  // Enforce account-level rate limit (max 5 per 15 min)
+  const recentOtpCount = await prisma.loginRecord.count({
+    where: {
+      userId: user.id,
+      event: { in: ["PASSWORD_RESET_OTP_SENT", "PASSWORD_RESET_OTP_DELIVERY_FAILED"] },
+      createdAt: { gte: new Date(now.getTime() - 15 * 60_000) },
+    },
+  });
+  if (recentOtpCount >= 5) {
+    return genericResult;
+  }
+
+  // Enforce account-level cooldown (60s)
+  const recentOtp = await prisma.loginRecord.findFirst({
+    where: {
+      userId: user.id,
+      event: { in: ["PASSWORD_RESET_OTP_SENT", "PASSWORD_RESET_OTP_DELIVERY_FAILED"] },
+      createdAt: { gte: new Date(now.getTime() - 60_000) },
+    },
+    select: { id: true },
+  });
+  if (recentOtp) {
+    return genericResult;
+  }
+
+  const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, "0");
+  const expiresAt = new Date(now.getTime() + 10 * 60_000);
+
+  const challenge = await prisma.loginChallenge.create({
+    data: {
+      userId: user.id,
+      codeHash: getLoginOtpHash(code),
+      deviceHash: `RESET_PASSWORD:${agent.deviceHash}`,
+      ipAddress: metadata.ipAddress,
+      browser: agent.browser,
+      operatingSystem: agent.operatingSystem,
+      deviceType: agent.deviceType,
+      deviceModel: agent.deviceModel,
+      expiresAt,
+    },
+  });
+
+  try {
+    await sendPasswordResetOtp(user.email, user.name, code);
+  } catch (error) {
+    try {
+      await prisma.loginChallenge.delete({ where: { id: challenge.id } });
+    } catch (cleanupError) {
+      console.error("Failed to remove reset challenge after OTP delivery failed", cleanupError);
+    }
+    try {
+      await createLoginRecord(user.id, metadata, "PASSWORD_RESET_OTP_DELIVERY_FAILED", false, false);
+    } catch (recordError) {
+      console.error("Failed to record reset OTP delivery failure", recordError);
+    }
+    // Keep the same response for existing and unknown accounts. The failed
+    // delivery is recorded for operators; never disclose whether this address
+    // belongs to a Vidora user through the public response.
+    return genericResult;
+  }
+
+  // Invalidate previous unverified reset challenges
+  await prisma.loginChallenge.updateMany({
+    where: {
+      userId: user.id,
+      id: { not: challenge.id },
+      deviceHash: { startsWith: "RESET_PASSWORD:" },
+      verifiedAt: null,
+      expiresAt: { gt: now },
+      attempts: { lt: 5 },
+    },
+    data: { attempts: 5 },
+  });
+
+  const loginLocation = await lookupIpLocation(metadata.ipAddress);
+  await createLoginRecord(user.id, metadata, "PASSWORD_RESET_OTP_SENT", false, false, loginLocation);
+
+  return genericResult;
+}
+
+export async function verifyPasswordResetOtp(input: unknown, metadata: LoginMetadata = {}) {
+  const data = verifyResetOtpSchema.parse(input);
+  const email = data.email.toLowerCase();
+
+  const user = await prisma.user.findUnique({
+    where: { email },
+    select: { id: true },
+  });
+
+  if (!user) {
+    throw new Error("OTP_INVALID");
+  }
+
+  const now = new Date();
+  const challenge = await prisma.loginChallenge.findFirst({
+    where: {
+      userId: user.id,
+      deviceHash: { startsWith: "RESET_PASSWORD:" },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
+  if (!challenge) {
+    throw new Error("OTP_INVALID");
+  }
+
+  if (challenge.verifiedAt) {
+    throw new Error("OTP_REUSED");
+  }
+
+  if (challenge.attempts >= 5) {
+    throw new Error("OTP_TOO_MANY_ATTEMPTS");
+  }
+
+  if (challenge.expiresAt <= now) {
+    throw new Error("OTP_EXPIRED");
+  }
+
+  const expected = Buffer.from(challenge.codeHash, "hex");
+  const received = Buffer.from(getLoginOtpHash(data.code), "hex");
+
+  if (expected.length !== received.length || !crypto.timingSafeEqual(expected, received)) {
+    const failedAttempt = await prisma.loginChallenge.updateMany({
+      where: {
+        id: challenge.id,
+        verifiedAt: null,
+        expiresAt: { gt: now },
+        attempts: { lt: 5 },
+      },
+      data: { attempts: { increment: 1 } },
+    });
+    try {
+      await createLoginRecord(user.id, metadata, "PASSWORD_RESET_OTP_FAILED", false, false);
+    } catch (error) {
+      console.error("Failed to record password reset verification attempt", error);
+    }
+
+    if (failedAttempt.count === 0 || challenge.attempts + 1 >= 5) {
+      throw new Error("OTP_TOO_MANY_ATTEMPTS");
+    }
+    throw new Error("OTP_INVALID");
+  }
+
+  const resetExpiresAt = new Date(now.getTime() + 15 * 60_000);
+  const verified = await prisma.loginChallenge.updateMany({
+    where: {
+      id: challenge.id,
+      userId: user.id,
+      deviceHash: { startsWith: "RESET_PASSWORD:" },
+      verifiedAt: null,
+      expiresAt: { gt: now },
+      attempts: { equals: challenge.attempts, lt: 5 },
+      codeHash: challenge.codeHash,
+    },
+    data: { verifiedAt: now, expiresAt: resetExpiresAt },
+  });
+  if (verified.count !== 1) throw new Error("OTP_REUSED");
+
+  try {
+    await createLoginRecord(user.id, metadata, "PASSWORD_RESET_OTP_VERIFIED", true, true);
+  } catch (error) {
+    console.error("Failed to record password reset verification", error);
+  }
+
+  const resetToken = createPasswordResetToken(user.id, challenge.id);
+  return {
+    verified: true,
+    resetToken,
+  };
+}
+
+export async function resetPasswordWithToken(input: unknown, metadata: LoginMetadata = {}) {
+  const data = resetPasswordWithTokenSchema.parse(input);
+  const { userId, challengeId } = verifyPasswordResetToken(data.resetToken);
+
+  const challenge = await prisma.loginChallenge.findUnique({
+    where: { id: challengeId },
+  });
+
+  if (!challenge || challenge.userId !== userId) {
+    throw new Error("RESET_TOKEN_INVALID");
+  }
+
+  if (!challenge.verifiedAt) {
+    throw new Error("RESET_TOKEN_UNVERIFIED");
+  }
+
+  if (challenge.attempts >= 5) {
+    throw new Error("OTP_REUSED");
+  }
+
+  const now = new Date();
+  if (challenge.expiresAt <= now) {
+    throw new Error("RESET_TOKEN_INVALID");
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, passwordHash: true, email: true, name: true },
+  });
+
+  if (!user) {
+    throw new Error("USER_NOT_FOUND");
+  }
+
+  const isSamePassword = await bcrypt.compare(data.newPassword, user.passwordHash);
+  if (isSamePassword) {
+    throw new Error("CANNOT_REUSE_CURRENT_PASSWORD");
+  }
+
+  const newPasswordHash = await bcrypt.hash(data.newPassword, 12);
+  await prisma.$transaction(async (tx) => {
+    const claimed = await tx.loginChallenge.updateMany({
+      where: {
+        id: challenge.id,
+        userId,
+        deviceHash: { startsWith: "RESET_PASSWORD:" },
+        verifiedAt: { not: null },
+        expiresAt: { gt: now },
+        attempts: { equals: challenge.attempts, lt: 5 },
+      },
+      data: { attempts: 5, expiresAt: now },
+    });
+    if (claimed.count !== 1) throw new Error("OTP_REUSED");
+
+    await tx.user.update({
+      where: { id: userId },
+      data: { passwordHash: newPasswordHash },
+    });
+
+    await tx.session.updateMany({
+      where: { userId, revokedAt: null },
+      data: { revokedAt: now },
+    });
+
+  });
+
+  try {
+    await createLoginRecord(userId, metadata, "PASSWORD_RESET_SUCCESS", true, true);
+  } catch (error) {
+    console.error("Failed to record password reset event", error);
+  }
+
+  const loc = await lookupIpLocation(metadata.ipAddress);
+  const agent = parseLoginMetadata(metadata);
+  await createSecurityAlert({
+    userId,
+    type: SecurityEventTypes.PASSWORD_CHANGED,
+    title: "Password reset completed",
+    message: "Your Vidora account password was successfully reset via email verification. All other active sessions have been signed out.",
     ipAddress: metadata.ipAddress,
     browser: agent.browser,
     operatingSystem: agent.operatingSystem,

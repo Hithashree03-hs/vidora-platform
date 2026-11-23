@@ -171,6 +171,15 @@ export async function sendLoginOtp(email: string, name: string, code: string): P
   return { deliveredTo: email };
 }
 
+export async function sendPasswordResetOtp(email: string, name: string, code: string): Promise<OtpEmailDeliveryResult> {
+  await deliverEmail({
+    to: email,
+    subject: "Your Vidora password reset code",
+    text: `Hello ${name}, your Vidora password reset code is ${code}. It expires in 10 minutes. If you did not request a password reset, you can safely ignore this email.`,
+  });
+  return { deliveredTo: email };
+}
+
 export async function sendSecurityAlertEmail(input: {
   email: string;
   name: string;

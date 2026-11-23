@@ -489,6 +489,90 @@ footer { display: flex; justify-content: space-between; gap: 15px; margin-top: 4
   cursor: pointer;
 }
 
+
+.auth-forgot-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: -6px;
+  margin-bottom: 2px;
+}
+
+.auth-forgot-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: #c4b5fd;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.auth-forgot-link:hover {
+  text-decoration: underline;
+  color: #ddd6fe;
+}
+
+html[data-theme="light"] .auth-forgot-link {
+  color: #6045c6;
+}
+
+html[data-theme="light"] .auth-forgot-link:hover {
+  color: #4c33a8;
+}
+
+.auth-back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: #a78bfa;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.auth-back-link:hover {
+  text-decoration: underline;
+  color: #c4b5fd;
+}
+
+html[data-theme="light"] .auth-back-link {
+  color: #6045c6;
+}
+
+.auth-req-list {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 10px 0;
+  font-size: 12px;
+  color: #9ca3af;
+}
+
+.auth-req-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.auth-req-item.valid {
+  color: #86efac;
+}
+
+.auth-req-item.invalid {
+  color: #9ca3af;
+}
+
+.auth-notice {
+  margin: 0;
+  color: #86efac;
+  font-size: 13px;
+}
+
 .auth-footer {
   margin-top: 30px;
   text-align: center;
