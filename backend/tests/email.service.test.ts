@@ -1,13 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sendLoginOtp } from "../src/services/email.service.js";
 
-const trackedEnv = ["NODE_ENV", "RESEND_API_KEY", "EMAIL_FROM"] as const;
+const { createTransportMock, sendMailMock } = vi.hoisted(() => ({
+  createTransportMock: vi.fn(),
+  sendMailMock: vi.fn(),
+}));
+
+vi.mock("nodemailer", () => ({
+  default: { createTransport: createTransportMock },
+}));
+
+import { OtpEmailDeliveryError, sendLoginOtp } from "../src/services/email.service.js";
+
+const trackedEnv = [
+  "NODE_ENV", "RESEND_API_KEY", "EMAIL_FROM", "EMAIL_PROVIDER", "DEV_OTP_ENABLED", "DEV_OTP_RECIPIENT",
+  "SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "SMTP_USER", "SMTP_PASS",
+] as const;
 const originalEnv = new Map(trackedEnv.map((name) => [name, process.env[name]]));
 
 beforeEach(() => {
-  delete process.env.RESEND_API_KEY;
-  delete process.env.EMAIL_FROM;
+  vi.clearAllMocks();
+  for (const name of trackedEnv) delete process.env[name];
   process.env.NODE_ENV = "test";
+  createTransportMock.mockReturnValue({ sendMail: sendMailMock });
+  sendMailMock.mockResolvedValue({ messageId: "mock-message-id" });
 });
 
 afterEach(() => {
@@ -54,6 +69,7 @@ describe("sendLoginOtp", () => {
 
   it("continues to send through the configured email provider", async () => {
     process.env.NODE_ENV = "development";
+    process.env.EMAIL_PROVIDER = "resend";
     process.env.RESEND_API_KEY = "test-resend-key";
     process.env.EMAIL_FROM = "Vidora <test@example.test>";
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
@@ -65,5 +81,135 @@ describe("sendLoginOtp", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(info).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls[0][1].body).toContain("123456");
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string).to).toEqual(["learner@example.test"]);
+  });
+
+  it("returns a safe recipient error for Resend 403 without logging provider details or the OTP", async () => {
+    process.env.NODE_ENV = "development";
+    process.env.EMAIL_PROVIDER = "resend";
+    process.env.RESEND_API_KEY = "test-resend-key";
+    process.env.EMAIL_FROM = "Vidora <test@example.test>";
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const responseText = vi.fn().mockResolvedValue("recipient is not allowed");
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 403, text: responseText });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const error = await sendLoginOtp("learner@example.test", "Learner", "619204").catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(OtpEmailDeliveryError);
+    expect(error).toMatchObject({ code: "OTP_RECIPIENT_REJECTED", providerStatus: 403 });
+    expect(String(error)).not.toContain("619204");
+    expect(errorLog).not.toHaveBeenCalled();
+    expect(responseText).not.toHaveBeenCalled();
+  });
+
+  it("does not fall back to Resend when SMTP is selected but is misconfigured", async () => {
+    process.env.EMAIL_PROVIDER = "smtp";
+    process.env.EMAIL_FROM = "sender@gmail.test";
+    process.env.RESEND_API_KEY = "test-resend-key";
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(sendLoginOtp("learner@example.test", "Learner", "123456"))
+      .rejects.toThrow("OTP_EMAIL_NOT_CONFIGURED");
+
+    expect(createTransportMock).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { port: 465, secure: true },
+    { port: 587, secure: false },
+  ])("sends successfully over Gmail SMTP on port $port", async ({ port, secure }) => {
+    process.env.EMAIL_PROVIDER = "smtp";
+    process.env.EMAIL_FROM = "sender@gmail.test";
+    process.env.SMTP_HOST = "smtp.gmail.com";
+    process.env.SMTP_PORT = String(port);
+    process.env.SMTP_SECURE = String(secure);
+    process.env.SMTP_USER = "sender@gmail.test";
+    process.env.SMTP_PASS = "mock-app-password";
+
+    const result = await sendLoginOtp("learner@example.test", "Learner", "482701");
+
+    expect(createTransportMock).toHaveBeenCalledWith(expect.objectContaining({
+      host: "smtp.gmail.com",
+      port,
+      secure,
+      requireTLS: !secure,
+      auth: { user: "sender@gmail.test", pass: "mock-app-password" },
+      tls: { minVersion: "TLSv1.2" },
+    }));
+    expect(sendMailMock).toHaveBeenCalledWith(expect.objectContaining({
+      from: "sender@gmail.test",
+      to: "learner@example.test",
+      subject: "Your Vidora sign-in verification code",
+      text: expect.stringContaining("482701"),
+    }));
+    expect(result).toEqual({ deliveredTo: "learner@example.test" });
+  });
+
+  it.each(["development", "production"] as const)(
+    "sends OTP to the exact user address when NODE_ENV=%s even if DEV_OTP_ENABLED is true",
+    async (nodeEnv) => {
+      process.env.NODE_ENV = nodeEnv;
+      process.env.DEV_OTP_ENABLED = "true";
+      process.env.DEV_OTP_RECIPIENT = "developer@example.test";
+      process.env.EMAIL_PROVIDER = "smtp";
+      process.env.EMAIL_FROM = "sender@gmail.test";
+      process.env.SMTP_HOST = "smtp.gmail.com";
+      process.env.SMTP_PORT = "465";
+      process.env.SMTP_SECURE = "true";
+      process.env.SMTP_USER = "sender@gmail.test";
+      process.env.SMTP_PASS = "mock-app-password";
+
+      const result = await sendLoginOtp("learner@example.test", "Learner", "482701");
+
+      expect(sendMailMock.mock.calls[0][0].to).toBe("learner@example.test");
+      expect(sendMailMock.mock.calls[0][0].to).not.toBe("developer@example.test");
+      expect(result).toEqual({ deliveredTo: "learner@example.test" });
+      expect(JSON.stringify(result)).not.toContain("482701");
+    },
+  );
+
+  it("sanitizes SMTP authentication failures without logging credentials or the OTP", async () => {
+    process.env.EMAIL_PROVIDER = "smtp";
+    process.env.EMAIL_FROM = "sender@gmail.test";
+    process.env.SMTP_HOST = "smtp.gmail.com";
+    process.env.SMTP_PORT = "465";
+    process.env.SMTP_SECURE = "true";
+    process.env.SMTP_USER = "sender@gmail.test";
+    process.env.SMTP_PASS = "mock-app-password";
+    sendMailMock.mockRejectedValue(Object.assign(new Error("535 auth failed mock-app-password"), {
+      code: "EAUTH",
+      responseCode: 535,
+    }));
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const error = await sendLoginOtp("learner@example.test", "Learner", "619204").catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(OtpEmailDeliveryError);
+    expect(error).toMatchObject({ code: "OTP_SMTP_AUTH_FAILED" });
+    expect(String(error)).not.toContain("mock-app-password");
+    expect(String(error)).not.toContain("619204");
+    expect(errorLog).not.toHaveBeenCalled();
+  });
+
+  it("sanitizes SMTP connection failures", async () => {
+    process.env.EMAIL_PROVIDER = "smtp";
+    process.env.EMAIL_FROM = "sender@gmail.test";
+    process.env.SMTP_HOST = "smtp.gmail.com";
+    process.env.SMTP_PORT = "587";
+    process.env.SMTP_SECURE = "false";
+    process.env.SMTP_USER = "sender@gmail.test";
+    process.env.SMTP_PASS = "mock-app-password";
+    sendMailMock.mockRejectedValue(Object.assign(new Error("connect ECONNREFUSED smtp.gmail.com:587"), {
+      code: "ECONNECTION",
+    }));
+
+    const error = await sendLoginOtp("learner@example.test", "Learner", "482701").catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(OtpEmailDeliveryError);
+    expect(error).toMatchObject({ code: "OTP_SMTP_CONNECTION_FAILED" });
+    expect(String(error)).not.toContain("ECONNREFUSED");
   });
 });

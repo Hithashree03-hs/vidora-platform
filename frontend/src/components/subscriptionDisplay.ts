@@ -9,3 +9,11 @@ export function getBillingRecordDisplayStatus(
   }
   return status;
 }
+
+export function isDemoBillingRecord(
+  invoiceNumber: string | null,
+  razorpayOrderId: string | null,
+  razorpayPaymentId: string | null,
+): boolean {
+  return invoiceNumber?.startsWith("DEMO-") === true && !razorpayOrderId && !razorpayPaymentId;
+}

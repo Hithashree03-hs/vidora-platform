@@ -1,23 +1,27 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import type React from "react";
 
 import { API_BASE_URL, apiFetch, checkBackendHealth, getCourses } from "./services/api";
 import { getAuthorizedDownloadUrl } from "./services/downloadUrl";
-import { isCurrentSubscriptionSnapshot, persistSubscriptionPlan } from "./services/subscriptionState";
-import { getCheckoutStartError, isValidTestCheckoutOrder } from "./services/subscriptionCheckout";
+import { downloadLesson, triggerBrowserDownload } from "./services/downloadService";
+import { getCurrentPlanAction, isCurrentSubscriptionSnapshot, persistSubscriptionPlan } from "./services/subscriptionState";
+import { createRazorpaySubscriptionCheckoutOptions, loadRazorpayCheckout, requestRazorpayTestOrder } from "./services/subscriptionCheckout";
 import AuthScreen from "./AuthScreen";
 import LessonComments from "./components/LessonComments";
 import DownloadHistory from "./components/DownloadHistory";
 import SubscriptionHistory from "./components/SubscriptionHistory";
-import SecurityDashboard from "./components/SecurityDashboard";
 import MentionNotifications from "./components/MentionNotifications";
 import VideoPlayer from "./components/video/VideoPlayer";
 import YouTubePlayer from "./components/video/YouTubePlayer";
+import { isVerifiedMatchingYouTubeVideo } from "./components/video/youtube";
 import { getLessonDurationLabel } from "./components/video/mediaDuration";
-import { canDownloadLesson, findLessonById, findNextPlayableLesson, getDownloadUnavailableReason, getLessonContentAction } from "./components/video/lessonContent";
-import CallsPage from "./pages/CallsPage";
+import { formatISTDateTime } from "./services/dateTimeFormat";
+import { canDownloadLesson, findLessonById, findNextPlayableLesson, findPreviousPlayableLesson, getDownloadUnavailableReason, getLessonContentAction } from "./components/video/lessonContent";
+import { defaultPlans } from "./pages/SubscriptionsPage";
 import ProjectDashboard from "./pages/ProjectDashboard";
+import SecurityPage from "./pages/SecurityPage";
+import { computeDashboardStats, formatWatchTime } from "./services/dashboardStats";
 import {
   getCoursePageView,
   parseCourseRoute,
@@ -26,32 +30,74 @@ import {
   saveCourseRouteToStorage,
   syncBrowserCourseRoute,
 } from "./courseNavigation";
-import { normalizeThemePreference, readThemePreference, resolveDarkMode, saveThemePreference, type ThemePreference } from "./services/themePreference";
+import {
+  applyThemePreferenceToDocument,
+  getInitialThemePreference,
+  getMillisecondsUntilNextISTThemeChange,
+  normalizeThemePreference,
+  resolveDarkMode,
+  saveAccountThemePreference,
+  saveThemePreference,
+  type ThemePreference,
+} from "./services/themePreference";
+
+const CallsPage = lazy(() => import("./pages/CallsPage"));
 
 type Lesson = {
-
   id: string;
-
   title: string;
-
   position: number;
-
   durationSec?: number;
   videoUrl?: string | null;
+  qualities?: import("./components/video/playbackControls").VideoQualityOption[];
+  previewThumbnailUrlTemplate?: string | null;
+  hasStaticThumbnails?: boolean;
   downloadAvailable?: boolean;
   youtubeVideoId?: string | null;
+  youtubeVerified?: boolean;
   externalLearningUrl?: string | null;
+  fileSizeBytes?: number | null;
   captionUrl?: string | null;
   captionLanguage?: string | null;
+  subtitles?: Array<{ id: string; language: string; label: string; url: string }>;
   progress?: {
     watchedSeconds: number;
     completed: boolean;
     lastWatchedAt: string | null;
   };
-
 };
 
-type SubscriptionPlanView = { id: string; name: string; amountPaise: number; downloadsPerDay: number | null; billingOptions: Array<{ period: string; amountPaise: number; months: number }> };
+type SubscriptionPlanView = { id: string; name: string; amountPaise: number; downloadsPerDay: number | null; downloadsPerMonth?: number | null; dailyWatchMinutes?: number | null; maxStreamingQuality?: "480p" | "720p" | "1080p"; priorityContent?: boolean; adFree?: boolean; billingOptions: Array<{ period: string; amountPaise: number; months: number }> };
+
+type WatchQuota = {
+  plan: string;
+  watchedSeconds: number;
+  limitSeconds: number | null;
+  remainingSeconds: number | null;
+  nextResetTime: string;
+};
+
+function planDailyWatchMinutes(plan: SubscriptionPlanView): number | null {
+  if (plan.dailyWatchMinutes !== undefined) return plan.dailyWatchMinutes;
+  return plan.id === "GOLD" ? null : plan.id === "SILVER" ? 480 : plan.id === "BRONZE" ? 240 : 120;
+}
+
+function formatDailyWatchLimit(minutes: number | null): string {
+  if (minutes === null) return "Unlimited";
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  if (!hours) return `${remainder} minutes`;
+  return remainder ? `${hours}h ${remainder}m` : `${hours} hours`;
+}
+
+type AuthenticatedUserProfile = {
+  id: string;
+  name: string;
+  username: string;
+  email: string;
+  plan: string;
+  role: "USER" | "ADMIN";
+};
 
 type Course = {
 
@@ -95,6 +141,14 @@ const navItems = [
 
 ];
 
+
+function getNavigationGroup(name: string): string {
+  if (name === "Dashboard") return "Overview";
+  if (["Explore Courses", "My Learning", "Downloads"].includes(name)) return "Learning";
+  if (["Subscriptions", "Security"].includes(name)) return "Account";
+  if (name === "Live Classes") return "Community";
+  return "Workspace";
+}
 
 function getCourseColor(category: string) {
 
@@ -220,19 +274,15 @@ export default function App() {
 
   const [themePreference, setThemePreference] = useState<ThemePreference>(() => {
     if (typeof window === "undefined") return "AUTO";
-    const stored = readThemePreference(window.localStorage);
-    if (stored) return stored;
-    try {
-      const authState = JSON.parse(window.sessionStorage.getItem("vidora-auth") ?? "null") as { themePreference?: unknown; theme?: unknown } | null;
-      return normalizeThemePreference(authState?.themePreference) ?? normalizeThemePreference(authState?.theme) ?? "AUTO";
-    } catch { return "AUTO"; }
+    return getInitialThemePreference(window.localStorage, window.sessionStorage.getItem("vidora-auth"));
   });
-  const [systemDark, setSystemDark] = useState(() => typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-  const dark = resolveDarkMode(themePreference, systemDark);
+  const [currentTime, setCurrentTime] = useState(() => new Date());
+  const dark = resolveDarkMode(themePreference, currentTime);
+  const themePreferenceRevisionRef = useRef(0);
   const [themeError, setThemeError] = useState("");
   const [themeSaving, setThemeSaving] = useState(false);
   const [billingPeriod, setBillingPeriod] = useState<"MONTHLY" | "QUARTERLY" | "YEARLY">("MONTHLY");
-  const [plans, setPlans] = useState<SubscriptionPlanView[]>([]);
+  const [plans, setPlans] = useState<SubscriptionPlanView[]>(defaultPlans);
   useEffect(() => { void apiFetch("/subscriptions/plans").then((response) => setPlans((response as { data: SubscriptionPlanView[] }).data)).catch(() => setPlans([])); }, []);
 
   const [backendStatus, setBackendStatus] =
@@ -249,20 +299,88 @@ export default function App() {
   try { return JSON.parse(sessionStorage.getItem("vidora-auth") ?? "null"); }
   catch { return null; }
 });
+  const [authenticatedProfile, setAuthenticatedProfile] = useState<AuthenticatedUserProfile | null>(null);
+  const [currentSubscriptionPlan, setCurrentSubscriptionPlan] = useState("FREE");
+
   useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const update = () => setSystemDark(media.matches);
-    update();
-    if (media.addEventListener) media.addEventListener("change", update);
-    else media.addListener(update);
-    return () => {
-      if (media.removeEventListener) media.removeEventListener("change", update);
-      else media.removeListener(update);
+    applyThemePreferenceToDocument(document, themePreference, currentTime);
+  }, [themePreference, currentTime]);
+
+  // Reliable schedule watcher for automatic IST theme transitions without page reload
+  useEffect(() => {
+    if (themePreference !== "AUTO") return;
+
+    let timeoutId: number | undefined;
+
+    const scheduleNextTransition = () => {
+      const ms = getMillisecondsUntilNextISTThemeChange(new Date());
+      timeoutId = window.setTimeout(() => {
+        setCurrentTime(new Date());
+        scheduleNextTransition();
+      }, ms);
     };
-  }, []);
+
+    scheduleNextTransition();
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        setCurrentTime(new Date());
+      }
+    };
+
+    // Heartbeat check every 30 seconds as safeguard for system sleep/wake
+    const intervalId = window.setInterval(() => {
+      setCurrentTime(new Date());
+    }, 30000);
+
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+
+    return () => {
+      if (timeoutId) window.clearTimeout(timeoutId);
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+    };
+  }, [themePreference]);
+
+  // Synchronize authenticated user's database theme preference on mount/login
   useEffect(() => {
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
-  }, [dark]);
+    if (!auth?.token) return;
+    let active = true;
+    const requestRevision = themePreferenceRevisionRef.current;
+    void apiFetch("/security/account", auth.token)
+      .then((res) => {
+        const dbTheme = normalizeThemePreference((res as { data?: { preferences?: { theme?: unknown } } })?.data?.preferences?.theme);
+        if (active && requestRevision === themePreferenceRevisionRef.current && dbTheme && dbTheme !== themePreference) {
+          applyThemePreference(dbTheme);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [auth?.token]);
+
+  // Resolve the current user's authoritative email and role for role-gated UI.
+  // This also refreshes profiles cached before the role field was added.
+  useEffect(() => {
+    setAuthenticatedProfile(null);
+    if (!auth?.token) return;
+    const token = auth.token;
+    const userId = auth.user.id;
+    let active = true;
+    void apiFetch("/auth/me", token)
+      .then((response) => {
+        const profile = (response as { data?: { user?: AuthenticatedUserProfile } }).data?.user;
+        if (active && profile?.id === userId) setAuthenticatedProfile(profile);
+      })
+      .catch(() => {
+        if (active) setAuthenticatedProfile(null);
+      });
+    return () => { active = false; };
+  }, [auth?.token, auth?.user.id]);
+
   const [subscriptionSyncError, setSubscriptionSyncError] = useState("");
   const [subscriptionSyncing, setSubscriptionSyncing] = useState(false);
   const [checkoutPlan, setCheckoutPlan] = useState<string | null>(null);
@@ -271,17 +389,21 @@ export default function App() {
   const [subscriptionRefreshKey, setSubscriptionRefreshKey] = useState(0);
   useEffect(() => {
     if (!auth?.token) {
+      setCurrentSubscriptionPlan("FREE");
       setSubscriptionSyncError("");
       setSubscriptionSyncing(false);
       return;
     }
     let active = true;
     const requestRevision = subscriptionRevisionRef.current;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
     setSubscriptionSyncing(true);
-    void apiFetch("/subscriptions/me", auth.token)
+    void apiFetch("/subscriptions/me", auth.token, { signal: controller.signal })
       .then((response) => {
         const plan = (response as { data?: { plan?: unknown } }).data?.plan;
         if (active && isCurrentSubscriptionSnapshot(requestRevision, subscriptionRevisionRef.current) && typeof plan === "string" && plan) {
+          setCurrentSubscriptionPlan(plan.toUpperCase());
           setAuth((current) => {
             if (!current || current.token !== auth.token) return current;
             return persistSubscriptionPlan(current, plan, sessionStorage);
@@ -290,17 +412,29 @@ export default function App() {
         }
       })
       .catch((cause: unknown) => {
-        if (active) setSubscriptionSyncError(cause instanceof Error ? cause.message : "Unable to refresh your current subscription.");
+        if (active) setSubscriptionSyncError(controller.signal.aborted
+          ? "Checking your current subscription timed out. Retry before choosing a plan."
+          : cause instanceof Error ? cause.message : "Unable to refresh your current subscription.");
       })
-      .finally(() => { if (active) setSubscriptionSyncing(false); });
-    return () => { active = false; };
-  }, [auth?.token]);
+      .finally(() => {
+        window.clearTimeout(timeout);
+        if (active) setSubscriptionSyncing(false);
+      });
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [auth?.token, subscriptionRefreshKey]);
   type DownloadUsage = {
     plan: "FREE" | "BRONZE" | "SILVER" | "GOLD";
     used: number;
     limit: number | null;
     remaining: number | null;
     expiresAt: string | null;
+    monthlyQuota?: { allowed: number | null; consumed: number; remaining: number | null };
+    dailyQuota?: { allowed: number | null; consumed: number; remaining: number | null };
+    nextResetTime?: string;
   };
 
   const [downloadUsage, setDownloadUsage] =
@@ -310,38 +444,41 @@ export default function App() {
   const [myCourses, setMyCourses] = useState<Course[]>([]);
   const [myCoursesLoading, setMyCoursesLoading] = useState(false);
   const [myCoursesError, setMyCoursesError] = useState("");
+  const dashboardStats = useMemo(() => computeDashboardStats(myCourses), [myCourses]);
   const [downloadingLessonId, setDownloadingLessonId] =
     useState<string | null>(null);
+  const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
 const applyThemePreference = (preference: ThemePreference) => {
+  themePreferenceRevisionRef.current += 1;
   setThemePreference(preference);
   saveThemePreference(window.localStorage, preference);
+  applyThemePreferenceToDocument(document, preference, currentTime);
   if (auth) {
-    const updated = { ...auth, themePreference: preference, theme: resolveDarkMode(preference, systemDark) ? "DARK" as const : "LIGHT" as const };
+    const updated = { ...auth, themePreference: preference, theme: resolveDarkMode(preference, currentTime) ? "DARK" as const : "LIGHT" as const };
     setAuth(updated);
     sessionStorage.setItem("vidora-auth", JSON.stringify(updated));
   }
 };
-const setPreferredTheme = async (preference: ThemePreference) => {
-  if (themeSaving) return;
+const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> => {
+  if (themeSaving) return false;
   const previous = themePreference;
   setThemeError("");
   if (!auth?.token) {
     applyThemePreference(preference);
-    return;
+    return true;
   }
   setThemeSaving(true);
   applyThemePreference(preference);
   try {
-    const result = await apiFetch("/security/theme", auth.token, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ theme: preference }),
-    }) as { data: { preference: ThemePreference } };
-    applyThemePreference(result.data.preference);
+    const savedPreference = await saveAccountThemePreference(apiFetch, auth.token, preference);
+    applyThemePreference(savedPreference);
+    return true;
   } catch (cause) {
     applyThemePreference(previous);
     setThemeError(cause instanceof Error ? cause.message : "Unable to save theme preference.");
+    return false;
   } finally {
     setThemeSaving(false);
   }
@@ -351,13 +488,38 @@ const setPreferredTheme = async (preference: ThemePreference) => {
   const [isEnrolled, setIsEnrolled] = useState(false);
   const [enrollmentLoading, setEnrollmentLoading] = useState(false);
   const [courseError, setCourseError] = useState("");
+  const [watchQuota, setWatchQuota] = useState<WatchQuota | null>(null);
+  const [watchLimitReached, setWatchLimitReached] = useState(false);
   const [currentLesson, setCurrentLesson] = useState<Lesson | null>(null);
   const coursePageView = getCoursePageView(active, selectedCourse !== null);
+
+  useEffect(() => {
+    let current = true;
+    if (!auth?.token || !selectedCourse) {
+      setWatchQuota(null);
+      setWatchLimitReached(false);
+      return () => { current = false; };
+    }
+    setWatchLimitReached(false);
+    void apiFetch("/courses/watch-usage", auth.token)
+      .then((response) => {
+        const data = (response as { data?: WatchQuota }).data;
+        if (!current || !data || typeof data.watchedSeconds !== "number") return;
+        setWatchQuota(data);
+        setWatchLimitReached(data.remainingSeconds === 0);
+      })
+      .catch(() => { if (current) setWatchQuota(null); });
+    return () => { current = false; };
+  }, [auth?.token, selectedCourse?.id]);
+
   const [mediaDurations, setMediaDurations] = useState<Record<string, number>>({});
+  const previousPlayableLesson = selectedCourse && currentLesson
+    ? findPreviousPlayableLesson(selectedCourse.lessons, currentLesson.id)
+    : null;
   const nextPlayableLesson = selectedCourse && currentLesson
     ? findNextPlayableLesson(selectedCourse.lessons, currentLesson.id)
     : null;
-  const progressSaveQueueRef = useRef(new Map<string, { latestSeconds: number | null; inFlight: boolean }>());
+  const progressSaveQueueRef = useRef(new Map<string, { latestSeconds: number | null; latestDurationSeconds: number | null; inFlight: boolean }>());
 
   function selectLesson(lesson: Lesson | null) {
     setCurrentLesson(lesson);
@@ -397,6 +559,9 @@ const setPreferredTheme = async (preference: ThemePreference) => {
   }
 
   const handleLogout = () => {
+    if (auth?.token) {
+      apiFetch("/auth/logout", auth.token, { method: "POST" }).catch(() => {});
+    }
     setAuth(null);
     sessionStorage.removeItem("vidora-auth");
     setSelectedCourse(null);
@@ -527,62 +692,51 @@ const setPreferredTheme = async (preference: ThemePreference) => {
     }
   };
 
-  const handleLessonDownload = async (lessonId: string) => {
+  const handleLessonDownload = async (lessonId: string, lessonTitle?: string, courseId?: string) => {
     if (!auth?.token) {
       window.alert("Please log in to download lessons.");
       return;
     }
 
-    const downloadWindow = window.open("about:blank", "_blank");
-    if (!downloadWindow) {
-      window.alert("Allow pop-ups for Vidora to download this lesson.");
-      return;
-    }
-    downloadWindow.opener = null;
     setDownloadingLessonId(lessonId);
+    setDownloadNotice(null);
+    setDownloadError(null);
 
     try {
-      const result = (await apiFetch(
-        `/downloads/${encodeURIComponent(lessonId)}`,
-        auth.token,
-        { method: "POST" },
-      )) as { data?: { downloadUrl?: string } };
+      const result = await downloadLesson(lessonId, auth.token, {
+        filename: lessonTitle,
+        courseId,
+      });
 
-      const downloadUrl = result.data?.downloadUrl;
-
-      if (!downloadUrl) {
-        throw new Error("The server did not return a download URL.");
-      }
-
-      const authorizedUrl = getAuthorizedDownloadUrl(downloadUrl);
-      if (downloadWindow.closed) {
-        throw new Error("The download window was closed before the download started.");
-      }
-      downloadWindow.location.replace(authorizedUrl);
+      setDownloadUsage(result.usage);
+      const noticeMsg = result.duplicate
+        ? `Download started for "${result.filename}". (Already downloaded today; daily quota not consumed).`
+        : `Download started for "${result.filename}".`;
+      setDownloadNotice(noticeMsg);
+      setTimeout(() => setDownloadNotice(null), 8000);
       await loadDownloadUsage(auth.token);
     } catch (error) {
-      downloadWindow.close();
-      window.alert(
-        error instanceof Error
-          ? error.message
-          : "Unable to download this lesson.",
-      );
-
+      const errorMsg = error instanceof Error ? error.message : "Unable to download this lesson.";
+      setDownloadError(errorMsg);
+      window.alert(errorMsg);
       await loadDownloadUsage(auth.token);
     } finally {
       setDownloadingLessonId(null);
     }
   };
   useEffect(() => {
-    if (active === "Downloads" && auth?.token) {
-      void loadDownloadUsage(auth.token);
-    } else if (!auth) {
+    if (auth?.token) {
       setDownloadUsage(null);
+      void loadDownloadUsage(auth.token);
+    } else {
+      setDownloadUsage(null);
+      setDownloadUsageError("");
+      setDownloadUsageLoading(false);
     }
-  }, [active, auth?.token]);
+  }, [auth?.token]);
 
   useEffect(() => {
-    if ((active !== "My Learning" && active !== "Downloads") || !auth?.token) {
+    if ((active !== "My Learning" && active !== "Downloads" && active !== "Dashboard") || !auth?.token) {
       if (!auth) setMyCourses([]);
       return;
     }
@@ -795,11 +949,14 @@ const setPreferredTheme = async (preference: ThemePreference) => {
     }
   }
 
-  async function saveLessonProgress(lesson: Lesson, watchedSeconds: number) {
+  async function saveLessonProgress(lesson: Lesson, watchedSeconds: number, mediaDurationSeconds = 0) {
     if (!auth?.token || !Number.isFinite(watchedSeconds) || watchedSeconds < 0) return;
     const queues = progressSaveQueueRef.current;
-    const pending = queues.get(lesson.id) ?? { latestSeconds: null, inFlight: false };
+    const pending = queues.get(lesson.id) ?? { latestSeconds: null, latestDurationSeconds: null, inFlight: false };
     pending.latestSeconds = Math.floor(watchedSeconds);
+    pending.latestDurationSeconds = Number.isFinite(mediaDurationSeconds) && mediaDurationSeconds > 0
+      ? Math.floor(mediaDurationSeconds)
+      : pending.latestDurationSeconds;
     if (pending.inFlight) {
       queues.set(lesson.id, pending);
       return;
@@ -810,7 +967,9 @@ const setPreferredTheme = async (preference: ThemePreference) => {
     try {
       while (pending.latestSeconds !== null) {
         const position = pending.latestSeconds;
+        const duration = pending.latestDurationSeconds;
         pending.latestSeconds = null;
+        pending.latestDurationSeconds = null;
         try {
           const result = await apiFetch(
             `/courses/lessons/${encodeURIComponent(lesson.id)}/progress`,
@@ -818,20 +977,34 @@ const setPreferredTheme = async (preference: ThemePreference) => {
             {
               method: "PUT",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ watchedSeconds: position }),
+              body: JSON.stringify({
+                watchedSeconds: position,
+                ...(duration ? { mediaDurationSeconds: duration } : {}),
+              }),
             },
           ) as { data: NonNullable<Lesson["progress"]> };
           const progress = result?.data;
           if (!progress || typeof progress.watchedSeconds !== "number" || typeof progress.completed !== "boolean") {
             throw new Error("The server returned an invalid lesson progress response.");
           }
+          const quota = (progress as NonNullable<Lesson["progress"]> & { watchQuota?: WatchQuota }).watchQuota;
+          if (quota) {
+            setWatchQuota(quota);
+            if (quota.remainingSeconds === 0) setWatchLimitReached(true);
+          }
           setSelectedCourse((course) => course ? {
             ...course,
             lessons: course.lessons.map((item) => item.id === lesson.id ? { ...item, progress } : item),
           } : course);
+          setMyCourses((courses) => courses.map((course) => ({
+            ...course,
+            lessons: course.lessons.map((item) => item.id === lesson.id ? { ...item, progress } : item),
+          })));
           setCurrentLesson((current) => current?.id === lesson.id ? { ...current, progress } : current);
         } catch (error) {
-          setCourseError(error instanceof Error ? error.message : "Could not save lesson progress.");
+          const message = error instanceof Error ? error.message : "Could not save lesson progress.";
+          setCourseError(message);
+          if (/daily watch limit/iu.test(message)) setWatchLimitReached(true);
           if (pending.latestSeconds === null) break;
         }
       }
@@ -849,9 +1022,10 @@ const setPreferredTheme = async (preference: ThemePreference) => {
 
     setCheckoutPlan(plan);
     setCheckoutError("");
+    let checkoutModalOpen = false;
     try {
       if (plan === "FREE") {
-        if (!window.confirm("Switch to the Free plan? Your paid access will continue until its expiry date.")) return;
+        if (!window.confirm("Switch to the Free plan?")) return;
         try {
           await apiFetch("/subscriptions/cancel", auth.token, { method: "POST" });
           window.alert("Your paid plan will remain active until expiry. Free access starts after that.");
@@ -865,50 +1039,27 @@ const setPreferredTheme = async (preference: ThemePreference) => {
         setSubscriptionRefreshKey((revision) => revision + 1);
         return;
       }
-      // First try to create a Razorpay order (only works when Razorpay keys are configured)
-      const orderResponse = await fetch(`${API_BASE_URL}/subscriptions/orders`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${auth.token}`,
-        },
-        body: JSON.stringify({ plan, billingPeriod: period }),
-      });
-      const orderResult = await orderResponse.json() as { success?: boolean; message?: string; data?: unknown };
-      const orderData = orderResult?.data;
+      // Create the server-verified test order before loading Checkout.
+      const order = await requestRazorpayTestOrder(
+        `${API_BASE_URL}/subscriptions/orders`,
+        auth.token,
+        plan,
+        period,
+      );
 
-      if (orderResponse.ok && orderResult?.success && isValidTestCheckoutOrder(orderData)) {
         // Razorpay is configured — open the payment sheet
-        type CheckoutOptions = {
-          key: string; amount: number; currency: string; name: string;
-          description: string; order_id: string;
-          prefill: { name: string; email: string };
-          handler: (payment: { razorpay_payment_id: string; razorpay_order_id: string; razorpay_signature: string }) => void;
-          modal?: { ondismiss?: () => void };
-        };
-        type CheckoutConstructor = new (options: CheckoutOptions) => {
-          open: () => void;
-          on: (event: "payment.failed", handler: () => void) => void;
-        };
-        let Checkout = (window as unknown as { Razorpay?: CheckoutConstructor }).Razorpay;
-        if (!Checkout) {
-          await new Promise<void>((resolve, reject) => {
-            const script = document.createElement("script");
-            script.src = "https://checkout.razorpay.com/v1/checkout.js";
-            script.onload = () => resolve();
-            script.onerror = () => reject(new Error("Could not load Razorpay Checkout."));
-            document.body.appendChild(script);
-          });
-          Checkout = (window as unknown as { Razorpay?: CheckoutConstructor }).Razorpay;
-        }
-        if (!Checkout) throw new Error("Razorpay Checkout is unavailable.");
-        const order = orderData;
-        const checkout = new Checkout({
-          key: order.keyId, amount: order.amount, currency: order.currency,
-          name: "Vidora", description: `${plan} subscription`, order_id: order.orderId,
-          prefill: { name: auth.user.name, email: auth.user.email },
-          modal: { ondismiss: () => window.alert("Checkout was closed. Choose the same plan to retry.") },
-          handler: (payment) => {
+        const Checkout = await loadRazorpayCheckout();
+        const checkout = new Checkout(createRazorpaySubscriptionCheckoutOptions(
+          order,
+          plan,
+          { name: auth.user.name, email: auth.user.email },
+          {
+            onDismiss: () => {
+            checkoutModalOpen = false;
+            setCheckoutPlan(null);
+            window.alert("Checkout was closed. Choose the same plan to retry.");
+            },
+            onPayment: (payment) => {
             void (async () => {
               let verified: { data: { plan: string } } | null = null;
               for (let attempt = 0; attempt < 3 && !verified; attempt += 1) {
@@ -935,101 +1086,36 @@ const setPreferredTheme = async (preference: ThemePreference) => {
               }
               if (!verified) { window.alert("Payment confirmation is pending. Do not pay again."); return; }
               subscriptionRevisionRef.current += 1;
+              setCurrentSubscriptionPlan(verified.data.plan.toUpperCase());
               setAuth((current) => persistSubscriptionPlan(current, verified!.data.plan, sessionStorage));
               setSubscriptionRefreshKey((revision) => revision + 1);
               window.alert(`✓ ${verified.data.plan} plan activated!`);
               navigateToSection("Subscriptions");
-            })().catch(() => window.alert("Payment confirmation is pending. Do not pay again."));
+            })()
+              .catch(() => window.alert("Payment confirmation is pending. Do not pay again."))
+              .finally(() => {
+                checkoutModalOpen = false;
+                setCheckoutPlan(null);
+              });
+            },
           },
+        ));
+        checkout.on("payment.failed", () => {
+          checkoutModalOpen = false;
+          setCheckoutPlan(null);
+          window.alert("Payment was not confirmed. No subscription access was granted.");
         });
-        checkout.on("payment.failed", () => window.alert("Payment was not confirmed. No subscription access was granted."));
         checkout.open();
+        checkoutModalOpen = true;
         return;
-      }
 
-      // Razorpay is not configured (503), so try the explicitly enabled development demo payment.
-      if (orderResponse.status === 503) {
-        const demoResponse = await fetch(`${API_BASE_URL}/subscriptions/demo-payment`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${auth.token}`,
-          },
-          body: JSON.stringify({ plan, billingPeriod: period, outcome: "success" }),
-        });
-        const demoResult = await demoResponse.json() as { success?: boolean; message?: string; data?: { plan: string } };
-        if (demoResponse.ok && demoResult.success && demoResult.data?.plan) {
-          subscriptionRevisionRef.current += 1;
-          setAuth((current) => persistSubscriptionPlan(current, demoResult.data!.plan, sessionStorage));
-          setSubscriptionRefreshKey((revision) => revision + 1);
-          window.alert(`✓ ${demoResult.data.plan} plan activated! (Demo mode — no real payment)`);
-          navigateToSection("Subscriptions");
-          return;
-        }
-        throw new Error(demoResult.message || "Could not activate the demo subscription.");
-      }
-
-      setCheckoutError((orderResult?.message as string | undefined) || "Could not create a payment order.");
     } catch (error) {
       setCheckoutError(error instanceof Error ? error.message : "Could not start checkout. Check that the backend is reachable.");
     } finally {
-      setCheckoutPlan(null);
+      if (!checkoutModalOpen) setCheckoutPlan(null);
     }
   }
 
-  async function testDownloadUsage() {
-    if (!auth?.token) {
-      alert("Please log in first.");
-      return;
-    }
-
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/downloads/usage`,
-        {
-          headers: {
-            Authorization: `Bearer ${auth.token}`,
-          },
-        },
-      );
-
-      const result = await response.json();
-
-      console.log("Download usage:", response.status, result);
-      alert(JSON.stringify(result, null, 2));
-    } catch (error) {
-      console.error(error);
-      alert("Could not connect to the backend.");
-    }
-  }
-  async function testLessonDownload() {
-    if (!auth?.token) {
-      alert("Please log in first.");
-      return;
-    }
-
-    const lessonId = "cmv58nseg000kzjykeptvwtd8";
-
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/downloads/${lessonId}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${auth.token}`,
-          },
-        },
-      );
-
-      const result = await response.json();
-
-      console.log("Lesson download:", response.status, result);
-      alert(JSON.stringify(result, null, 2));
-    } catch (error) {
-      console.error(error);
-      alert("Could not connect to the backend.");
-    }
-  }
   if (!auth) {
 
   return (
@@ -1065,36 +1151,28 @@ const setPreferredTheme = async (preference: ThemePreference) => {
 
         </div>
 
-        <div className="workspace-label">WORKSPACE</div>
+        <div className="workspace-label">VIDORA SPACE</div>
 
-        <nav>
-
-          {navItems.map((item) => (
-
-            <button
-
-              key={item.name}
-
-              className={`nav-item ${
-
-                active === item.name ? "active" : ""
-
-              }`}
-
-              onClick={() => {
-                navigateToSection(item.name);
-              }}
-
-            >
-
-              <span className="nav-icon">{item.icon}</span>
-
-              {item.name}
-
-            </button>
-
-          ))}
-
+        <nav aria-label="Primary navigation">
+          {navItems.map((item, index) => {
+            const group = getNavigationGroup(item.name);
+            const previousGroup = index === 0 ? null : getNavigationGroup(navItems[index - 1].name);
+            return (
+              <div className="nav-item-group" key={item.name}>
+                {group !== previousGroup && <span className="nav-section-label">{group}</span>}
+                <button
+                  type="button"
+                  title={item.name}
+                  aria-current={active === item.name ? "page" : undefined}
+                  className={`nav-item ${active === item.name ? "active" : ""}`}
+                  onClick={() => navigateToSection(item.name)}
+                >
+                  <span className="nav-icon" aria-hidden="true">{item.icon}</span>
+                  <span className="nav-label">{item.name}</span>
+                </button>
+              </div>
+            );
+          })}
         </nav>
 
         <div className="sidebar-bottom">
@@ -1177,20 +1255,33 @@ const setPreferredTheme = async (preference: ThemePreference) => {
 
         <header className="topbar">
 
+          <div className="topbar-context" aria-label="Current page">
+            <span>VIDORA / LEARNING SPACE</span>
+            <strong>{selectedCourse?.title ?? active}</strong>
+          </div>
+
           <div className="top-actions">
 
-            <button
-
-              className="theme-button"
-              disabled={themeSaving}
-
-              onClick={() => void setPreferredTheme(dark ? "LIGHT" : "DARK")}
-
-            >
-
-              {dark ? "☀ Light mode" : "☾ Dark mode"}
-
-            </button>
+            <div className="theme-toggle-group">
+              <button
+                className="theme-button"
+                disabled={themeSaving}
+                onClick={() => void setPreferredTheme(dark ? "LIGHT" : "DARK")}
+                title={dark ? "Switch to light mode" : "Switch to dark mode"}
+              >
+                {dark ? "☀ Light mode" : "☾ Dark mode"}
+              </button>
+              {themePreference !== "AUTO" && (
+                <button
+                  className="theme-button theme-auto-btn"
+                  disabled={themeSaving}
+                  title="Restore automatic IST schedule (5 AM - 12 PM Light, 12 PM - 5 AM Dark)"
+                  onClick={() => void setPreferredTheme("AUTO")}
+                >
+                  ↺ Auto (IST)
+                </button>
+              )}
+            </div>
 
             {themeError && <span role="alert" className="theme-error">{themeError}</span>}
 
@@ -1408,9 +1499,9 @@ const setPreferredTheme = async (preference: ThemePreference) => {
 
                   <span>Learning progress</span>
 
-                  <strong>—</strong>
+                  <strong>{auth ? `${dashboardStats.progressPercent}%` : "—"}</strong>
 
-                  <small>Connect your account to track</small>
+                  <small>{auth ? (myCourses.length > 0 ? `${dashboardStats.completedLessons} of ${dashboardStats.totalLessons} lessons completed` : "Enroll in courses to start learning") : "Connect your account to track"}</small>
 
                 </div>
 
@@ -1420,9 +1511,9 @@ const setPreferredTheme = async (preference: ThemePreference) => {
 
                   <span>Achievements</span>
 
-                  <strong>—</strong>
+                  <strong>{auth ? `${dashboardStats.completedCoursesCount}` : "—"}</strong>
 
-                  <small>Progress tracking not connected</small>
+                  <small>{auth ? (dashboardStats.completedCoursesCount > 0 ? `${dashboardStats.completedCoursesCount} courses completed (${formatWatchTime(dashboardStats.totalWatchTimeSeconds)} watched)` : myCourses.length > 0 ? `${formatWatchTime(dashboardStats.totalWatchTimeSeconds)} total watch time` : "Complete courses to earn certificates") : "Progress tracking not connected"}</small>
 
                 </div>
 
@@ -1716,29 +1807,74 @@ const setPreferredTheme = async (preference: ThemePreference) => {
 
                   {currentLesson && (
                     <div className="panel lesson-player">
-                      <h3>{currentLesson.title}</h3>
+                      <div className="lesson-player-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem", flexWrap: "wrap", gap: "0.5rem" }}>
+                        <h3 style={{ margin: 0 }}>{currentLesson.title}</h3>
+                        <div className="lesson-nav-buttons" style={{ display: "flex", gap: "8px" }}>
+                          {previousPlayableLesson && (
+                            <button
+                              type="button"
+                              className="continue-button"
+                              style={{ padding: "0.35rem 0.75rem", fontSize: "0.85rem" }}
+                              onClick={() => selectLesson(previousPlayableLesson)}
+                              title={`Previous: ${previousPlayableLesson.title}`}
+                            >
+                              ⏮ Previous
+                            </button>
+                          )}
+                          {nextPlayableLesson && (
+                            <button
+                              type="button"
+                              className="continue-button"
+                              style={{ padding: "0.35rem 0.75rem", fontSize: "0.85rem" }}
+                              onClick={() => selectLesson(nextPlayableLesson)}
+                              title={`Next: ${nextPlayableLesson.title}`}
+                            >
+                              Next ⏭
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {auth && watchQuota && <div className={`watch-quota-bar${watchQuota.remainingSeconds === 0 ? " watch-quota-exhausted" : ""}`}>
+                        <div className="watch-quota-copy">
+                          <span className="downloads-kicker">DAILY WATCH TIME · {watchQuota.plan}</span>
+                          <strong>{watchQuota.remainingSeconds === null ? "Unlimited time remaining" : `${Math.ceil(watchQuota.remainingSeconds / 60)} minutes remaining`}</strong>
+                          <small>Resets {formatISTDateTime(watchQuota.nextResetTime)}</small>
+                        </div>
+                        {watchQuota.limitSeconds !== null && <progress value={Math.min(watchQuota.watchedSeconds, watchQuota.limitSeconds)} max={Math.max(watchQuota.limitSeconds, 1)} aria-label="Daily watch time used" />}
+                      </div>}
                       {currentLesson.videoUrl ? (
-                                                <VideoPlayer
+                        <VideoPlayer
                           key={currentLesson.id}
                           src={currentLesson.videoUrl}
                           title={currentLesson.title}
+                          expectedDurationSeconds={currentLesson.durationSec}
+                          qualities={currentLesson.qualities}
+                          previewThumbnailUrlTemplate={currentLesson.previewThumbnailUrlTemplate}
+                          hasStaticThumbnails={currentLesson.hasStaticThumbnails}
                           captionUrl={currentLesson.captionUrl}
                           captionLanguage={currentLesson.captionLanguage}
-                          startAt={currentLesson.progress?.watchedSeconds ?? 0}
-                          onProgress={(seconds) => void saveLessonProgress(currentLesson, seconds)}
+                          subtitles={currentLesson.subtitles}
+                          startAt={currentLesson.progress?.completed ? 0 : (currentLesson.progress?.watchedSeconds ?? 0)}
+                          completed={currentLesson.progress?.completed}
+                          playbackBlockedMessage={watchLimitReached ? "You’ve reached today’s watch limit. Your viewing allowance resets at midnight IST." : undefined}
+                          onProgress={(seconds, mediaDuration) => void saveLessonProgress(currentLesson, seconds, mediaDuration)}
                           onDurationChange={(seconds) => setMediaDurations((current) => ({ ...current, [currentLesson.id]: seconds }))}
-                          onEnded={(durationSeconds) => void saveLessonProgress(currentLesson, durationSeconds)}
+                          onEnded={(durationSeconds, mediaDuration) => void saveLessonProgress(currentLesson, durationSeconds, mediaDuration)}
+                          onPrevious={previousPlayableLesson ? () => selectLesson(previousPlayableLesson) : undefined}
+                          hasPrevious={Boolean(previousPlayableLesson)}
                           onNext={nextPlayableLesson ? () => selectLesson(nextPlayableLesson) : undefined}
+                          hasNext={Boolean(nextPlayableLesson)}
                         />
-                      ) : currentLesson.youtubeVideoId ? (
+                      ) : currentLesson.youtubeVideoId && isVerifiedMatchingYouTubeVideo(currentLesson.id, currentLesson.youtubeVideoId, currentLesson.youtubeVerified) ? (
                         <YouTubePlayer
                           key={currentLesson.id}
                           videoId={currentLesson.youtubeVideoId}
                           title={currentLesson.title}
-                          startAt={currentLesson.progress?.watchedSeconds ?? 0}
-                          onProgress={(seconds) => void saveLessonProgress(currentLesson, seconds)}
+                          startAt={currentLesson.progress?.completed ? 0 : (currentLesson.progress?.watchedSeconds ?? 0)}
+                          playbackBlockedMessage={watchLimitReached ? "You’ve reached today’s watch limit. Your viewing allowance resets at midnight IST." : undefined}
+                          onProgress={(seconds) => void saveLessonProgress(currentLesson, seconds, mediaDurations[currentLesson.id] ?? 0)}
                           onDurationChange={(seconds) => setMediaDurations((current) => ({ ...current, [currentLesson.id]: seconds }))}
-                          onEnded={(durationSeconds) => void saveLessonProgress(currentLesson, durationSeconds)}
+                          onEnded={(durationSeconds) => void saveLessonProgress(currentLesson, durationSeconds, mediaDurations[currentLesson.id] ?? durationSeconds)}
                           onNext={nextPlayableLesson ? () => selectLesson(nextPlayableLesson) : undefined}
                         />
                       ) : currentLesson.externalLearningUrl ? (
@@ -1751,7 +1887,7 @@ const setPreferredTheme = async (preference: ThemePreference) => {
                         <p>No video or external learning page is configured.</p>
                       )}
                       {currentLesson.progress?.watchedSeconds ? (
-                        <p className="muted">
+                        <p className="muted" style={{ marginTop: "0.5rem" }}>
                           Saved progress: {Math.floor(currentLesson.progress.watchedSeconds / 60)} min
                           {currentLesson.progress.completed ? " · Completed" : ""}
                         </p>
@@ -1759,14 +1895,46 @@ const setPreferredTheme = async (preference: ThemePreference) => {
                     </div>
                   )}
 
-                  {currentLesson && auth && <LessonComments lessonId={currentLesson.id} token={auth.token} userId={auth.user.id} email={auth.user.email} />}
+                  {currentLesson && auth && <LessonComments
+                    lessonId={currentLesson.id}
+                    courseId={selectedCourse.id}
+                    token={auth.token}
+                    userId={auth.user.id}
+                    email={authenticatedProfile?.id === auth.user.id ? authenticatedProfile.email : auth.user.email}
+                    userRole={authenticatedProfile?.id === auth.user.id ? authenticatedProfile.role : undefined}
+                  />}
 
                   {selectedCourse.lessons.length === 0 ? (
                     <p className="muted">No lessons have been added to this course yet.</p>
                   ) : (
                     <div className="panel">
+                      <div className="download-quota-bar">
+                        <div className="download-quota-main">
+                          <span className="download-quota-label">DAILY DOWNLOAD QUOTA</span>
+                          <strong>{downloadUsage
+                            ? downloadUsage.remaining === null ? "Unlimited" : `${downloadUsage.remaining} remaining today`
+                            : downloadUsageLoading ? "Checking allowance…" : "Allowance unavailable"}</strong>
+                          {downloadUsageError && <small role="alert" title={downloadUsageError}>Could not refresh your allowance.</small>}
+                        </div>
+                        <div className="download-quota-plan">
+                          <span>Active plan</span>
+                          <strong>{downloadUsage?.plan || auth?.user.plan || "FREE"}</strong>
+                          {downloadUsageError && auth?.token && <button type="button" className="download-quota-refresh" disabled={downloadUsageLoading} onClick={() => void loadDownloadUsage(auth.token)}>{downloadUsageLoading ? "Retrying…" : "Retry"}</button>}
+                        </div>
+                      </div>
+                      {downloadNotice && <p role="status" style={{ background: "rgba(16, 185, 129, 0.15)", color: "#10b981", padding: "0.5rem 1rem", borderRadius: "6px", margin: "0.5rem 0" }}>{downloadNotice}</p>}
+                      {downloadError && <p role="alert" style={{ background: "rgba(239, 68, 68, 0.15)", color: "#ef4444", padding: "0.5rem 1rem", borderRadius: "6px", margin: "0.5rem 0" }}>{downloadError}</p>}
                       {selectedCourse.lessons.map((lesson, index) => {
-                        const unavailableReason = getDownloadUnavailableReason(lesson.downloadAvailable, lesson.videoUrl, lesson.youtubeVideoId, lesson.externalLearningUrl);
+                        const isMatchingYouTube = Boolean(
+                          lesson.youtubeVideoId &&
+                          isVerifiedMatchingYouTubeVideo(lesson.id, lesson.youtubeVideoId, lesson.youtubeVerified)
+                        );
+                        const unavailableReason = getDownloadUnavailableReason(
+                          lesson.downloadAvailable,
+                          lesson.videoUrl,
+                          isMatchingYouTube ? lesson.youtubeVideoId : null,
+                          lesson.externalLearningUrl
+                        );
                         const isDownloading = downloadingLessonId === lesson.id;
                         const canDl = canDownloadLesson(lesson.downloadAvailable);
                         return (
@@ -1776,50 +1944,96 @@ const setPreferredTheme = async (preference: ThemePreference) => {
                               <div className="lesson-row-meta">
                                 <span className="lesson-title">{lesson.title}</span>
                                 <span className="muted lesson-duration">
-                                  {getLessonDurationLabel(lesson.videoUrl, mediaDurations[lesson.id], lesson.youtubeVideoId, lesson.externalLearningUrl)}
+                                  {getLessonDurationLabel(lesson.videoUrl, mediaDurations[lesson.id], isMatchingYouTube ? lesson.youtubeVideoId : null, lesson.externalLearningUrl)}
+                                  {lesson.fileSizeBytes ? ` · ${(lesson.fileSizeBytes / 1024 / 1024).toFixed(1)} MB` : ""}
                                   {lesson.progress?.completed ? " · ✓ Completed" : lesson.progress?.watchedSeconds ? " · In progress" : ""}
                                 </span>
                               </div>
                             </div>
                             <div className="lesson-row-actions">
-                              {getLessonContentAction(lesson.videoUrl, lesson.youtubeVideoId, lesson.externalLearningUrl) === "external-learning" ? (
-                                <a className="continue-button" href={lesson.externalLearningUrl ?? undefined} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">▶ Watch lesson</a>
-                              ) : getLessonContentAction(lesson.videoUrl, lesson.youtubeVideoId, lesson.externalLearningUrl) === "youtube-video" ? (
+                              {lesson.videoUrl ? (
                                 <button
                                   className="continue-button"
-                                  onClick={() => {
-                                    const selectedLesson = findLessonById(selectedCourse.lessons, lesson.id);
-                                    if (selectedLesson) selectLesson(selectedLesson);
-                                  }}
-                                >
-                                  ▶ Play on YouTube
-                                </button>
-                              ) : (
-                                <button
-                                  className="continue-button"
-                                  disabled={!lesson.videoUrl}
                                   onClick={() => selectLesson(lesson)}
                                 >
-                                  {lesson.progress?.completed ? "↺ Replay" : lesson.progress?.watchedSeconds ? "▶ Resume" : lesson.videoUrl ? "▶ Play lesson" : "Video unavailable"}
+                                  {lesson.progress?.completed
+                                    ? "↺ Replay"
+                                    : lesson.progress?.watchedSeconds
+                                      ? "▶ Resume"
+                                      : "▶ Watch Video"}
+                                </button>
+                              ) : isMatchingYouTube ? (
+                                <button
+                                  className="continue-button"
+                                  onClick={() => selectLesson(lesson)}
+                                >
+                                  {lesson.progress?.completed
+                                    ? "↺ Replay"
+                                    : lesson.progress?.watchedSeconds
+                                      ? "▶ Resume"
+                                      : "▶ Watch on YouTube"}
+                                </button>
+                              ) : lesson.externalLearningUrl ? (
+                                <a
+                                  className="continue-button"
+                                  href={lesson.externalLearningUrl ?? undefined}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  referrerPolicy="no-referrer"
+                                >
+                                  ▶ Watch lesson
+                                </a>
+                              ) : (
+                                <button className="continue-button" disabled>
+                                  Video unavailable
                                 </button>
                               )}
 
-                              <button
-                                className={`lesson-download-btn${canDl ? " available" : " unavailable"}`}
-                                disabled={!canDl || isDownloading}
-                                title={unavailableReason ?? "Download this lesson video"}
-                                onClick={() => void handleLessonDownload(lesson.id)}
-                              >
-                                {isDownloading
-                                  ? "⏳ Preparing…"
-                                  : canDl
-                                    ? "⬇ Download"
-                                    : unavailableReason?.includes("YouTube")
-                                      ? "⬇ YouTube — not available"
-                                      : unavailableReason?.includes("externally")
-                                        ? "⬇ External — not available"
-                                        : "⬇ Download unavailable"}
-                              </button>
+                              {/* Separate button for YouTube ONLY when a verified matching YouTube video exists */}
+                              {lesson.videoUrl && isMatchingYouTube ? (
+                                <a
+                                  className="text-button"
+                                  style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", padding: "0.4rem 0.6rem" }}
+                                  href={`https://www.youtube.com/watch?v=${encodeURIComponent(lesson.youtubeVideoId!)}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  referrerPolicy="no-referrer"
+                                  title="Watch this verified lesson on YouTube"
+                                >
+                                  ▶ Watch on YouTube
+                                </a>
+                              ) : null}
+
+                              {canDl ? (
+                                <button
+                                  className="lesson-download-btn available"
+                                  disabled={!canDl || isDownloading || downloadUsage?.remaining === 0}
+                                  title={isDownloading ? "Starting download..." : "Download authorized MP4 video"}
+                                  onClick={() => void handleLessonDownload(lesson.id, lesson.title, selectedCourse.id)}
+                                >
+                                  {isDownloading
+                                    ? "⏳ Preparing…"
+                                    : lesson.fileSizeBytes
+                                      ? `⬇ Download Video (${(lesson.fileSizeBytes / 1024 / 1024).toFixed(1)} MB)`
+                                      : "⬇ Download Video"}
+                                </button>
+                              ) : isMatchingYouTube && !lesson.videoUrl ? (
+                                <span
+                                  className="lesson-download-btn unavailable"
+                                  title="This lesson is streamed from YouTube. An authorized MP4 video has not been uploaded yet."
+                                  style={{ cursor: "not-allowed", display: "inline-flex", alignItems: "center" }}
+                                >
+                                  ⬇ Offline MP4 not uploaded
+                                </span>
+                              ) : (
+                                <span
+                                  className="lesson-download-btn unavailable"
+                                  title={unavailableReason ?? "Download unavailable"}
+                                  style={{ cursor: "not-allowed", display: "inline-flex", alignItems: "center" }}
+                                >
+                                  ⬇ Download unavailable
+                                </span>
+                              )}
                             </div>
 
                           </div>
@@ -1883,82 +2097,83 @@ const setPreferredTheme = async (preference: ThemePreference) => {
             </section>
           )}
           {active === "Downloads" && (
-            <section className="subpage">
+            <section className="subpage downloads-page">
               <div className="eyebrow">
                 <span className="live-dot" /> VIDORA WORKSPACE
               </div>
 
               <h1>Downloads</h1>
-              <p className="muted">
-                Track your daily lesson download allowance.
-              </p>
-
-              <div className="panel">
-                <h2>
-                  Current plan: {downloadUsage?.plan || auth?.user.plan || "FREE"}
-                </h2>
-
-                {!auth ? (
-                  <p>Please log in to view your download allowance.</p>
-                ) : (
-                  <>
-                    <button
-                      className="continue-button"
-                      onClick={() => void loadDownloadUsage(auth.token)}
-                      disabled={downloadUsageLoading}
-                    >
-                      {downloadUsageLoading ? "Loading..." : "Refresh usage"}
-                    </button>
-
-                    {downloadUsageError && (
-                      <p role="alert">{downloadUsageError}</p>
-                    )}
-
-                    {downloadUsage && (
-                      <>
-                        <p>Downloads used today: {downloadUsage.used}</p>
-                        <p>
-                          Daily limit:{" "}
-                          {downloadUsage.limit === null
-                            ? "Unlimited"
-                            : downloadUsage.limit}
-                        </p>
-                        <p>
-                          Downloads remaining:{" "}
-                          {downloadUsage.remaining === null
-                            ? "Unlimited"
-                            : downloadUsage.remaining}
-                        </p>
-
-                        {downloadUsage.expiresAt && (
-                          <p>
-                            Plan expires:{" "}
-                            {new Date(downloadUsage.expiresAt).toLocaleDateString()}
-                          </p>
-                        )}
-
-                        {downloadUsage.remaining === 0 && (
-                          <p>
-                            You've reached your daily download limit. Upgrade your plan
-                            or try again tomorrow.
-                          </p>
-                        )}
-                      </>
-                    )}
-
-                    <button
-                      className="continue-button"
-                      onClick={() => navigateToSection("Subscriptions")}
-                    >
-                      View subscription plans ?
-                    </button>
-                  </>
-                )}
+              <div className="downloads-heading-row">
+                <p className="muted">Keep track of your offline lessons, plan allowance, and download history.</p>
+                {auth && <button
+                  className="continue-button downloads-refresh"
+                  onClick={() => void loadDownloadUsage(auth.token)}
+                  disabled={downloadUsageLoading}
+                >
+                  {downloadUsageLoading ? "Refreshing…" : "↻ Refresh allowance"}
+                </button>}
               </div>
+
+              {!auth ? (
+                <div className="panel downloads-empty-state">
+                  <span className="downloads-empty-icon" aria-hidden="true">↓</span>
+                  <h2>Your offline library</h2>
+                  <p>Sign in to see your plan allowance and saved lesson downloads.</p>
+                </div>
+              ) : (
+                <>
+                  {downloadUsageError && <p role="alert" className="checkout-error">{downloadUsageError}</p>}
+                  {downloadUsageLoading && !downloadUsage && <p role="status" className="muted">Loading your download allowance…</p>}
+                  {downloadUsage && <section className="panel downloads-overview" aria-labelledby="downloads-overview-title">
+                    <div className="downloads-overview-header">
+                      <div>
+                        <span className="downloads-kicker">CURRENT MEMBERSHIP</span>
+                        <h2 id="downloads-overview-title">{downloadUsage.plan} plan</h2>
+                        <p>{downloadUsage.expiresAt
+                          ? `Access until ${formatISTDateTime(downloadUsage.expiresAt)}`
+                          : downloadUsage.plan === "FREE" ? "Your learning space, ready to explore." : "Active plan access"}</p>
+                      </div>
+                      <span className={`plan-status-pill plan-status-${downloadUsage.plan.toLowerCase()}`}>{downloadUsage.plan}</span>
+                    </div>
+
+                    <div className="downloads-quota-grid">
+                      <article className="quota-card">
+                        <div className="quota-card-heading"><span>Today</span><span className="quota-card-icon" aria-hidden="true">◷</span></div>
+                        <strong>{downloadUsage.remaining === null ? "Unlimited" : downloadUsage.remaining}</strong>
+                        <small>{downloadUsage.remaining === null ? "downloads remaining" : `of ${downloadUsage.limit ?? 0} downloads remaining`}</small>
+                        {downloadUsage.limit !== null && <progress value={Math.min(downloadUsage.used, downloadUsage.limit)} max={Math.max(downloadUsage.limit, 1)} aria-label="Daily download usage" />}
+                        <span className="quota-card-footnote">{downloadUsage.used} used today</span>
+                      </article>
+                      <article className="quota-card">
+                        <div className="quota-card-heading"><span>This month</span><span className="quota-card-icon monthly" aria-hidden="true">▦</span></div>
+                        <strong>{downloadUsage.monthlyQuota?.remaining === null
+                          ? "Unlimited"
+                          : downloadUsage.monthlyQuota?.remaining ?? "—"}</strong>
+                        <small>{downloadUsage.monthlyQuota?.allowed === null
+                          ? "downloads remaining"
+                          : `of ${downloadUsage.monthlyQuota?.allowed ?? "—"} downloads remaining`}</small>
+                        {downloadUsage.monthlyQuota?.allowed !== null && downloadUsage.monthlyQuota?.allowed !== undefined && <progress value={Math.min(downloadUsage.monthlyQuota.consumed, downloadUsage.monthlyQuota.allowed)} max={Math.max(downloadUsage.monthlyQuota.allowed, 1)} aria-label="Monthly download usage" />}
+                        <span className="quota-card-footnote">{downloadUsage.monthlyQuota?.consumed ?? 0} used this month</span>
+                      </article>
+                    </div>
+
+                    <div className="downloads-overview-footer">
+                      <div className="downloads-reset-note">
+                        <span className="status-dot" aria-hidden="true" />
+                        <span>Daily allowance resets <strong>{downloadUsage.nextResetTime ? formatISTDateTime(downloadUsage.nextResetTime) : "at midnight IST"}</strong></span>
+                      </div>
+                      {downloadUsage.remaining === 0 && <p className="quota-limit-note">You’ve reached today’s download limit. Your allowance refreshes tomorrow.</p>}
+                      <button className="continue-button" onClick={() => navigateToSection("Subscriptions")}>Compare plans <span aria-hidden="true">→</span></button>
+                    </div>
+                  </section>}
+                </>
+              )}
               {auth && (
-                <div className="panel">
-                  <h2>Download course lessons</h2>
-                  <p>Downloadable lesson videos from your enrolled courses count toward today&apos;s allowance.</p>
+                <div className="panel downloads-courses-panel">
+                  <div className="section-heading downloads-section-heading">
+                    <div><span className="downloads-kicker">AVAILABLE OFFLINE</span><h2>Download course lessons</h2></div>
+                    <p>Authorized lesson videos count toward your daily and monthly allowance.</p>
+                  </div>
                   {myCoursesLoading && <p>Loading your courses...</p>}
                   {myCoursesError && <p role="alert">{myCoursesError}</p>}
                   {!myCoursesLoading && !myCoursesError && myCourses.length === 0 && <p>Enroll in a course to access its downloadable lessons.</p>}
@@ -1978,27 +2193,43 @@ const setPreferredTheme = async (preference: ThemePreference) => {
                         )}
                         {downloadableLessons.map((lesson) => (
                           <div className="lesson-row download-lesson-row" key={lesson.id}>
-                            <span className="lesson-title">{lesson.title}</span>
-                            <span className="muted lesson-duration">
-                              {getLessonDurationLabel(lesson.videoUrl, mediaDurations[lesson.id], lesson.youtubeVideoId, lesson.externalLearningUrl)}
-                            </span>
+                            <div className="lesson-row-meta">
+                              <span className="lesson-title">{lesson.title}</span>
+                              <span className="muted lesson-duration">
+                                {getLessonDurationLabel(lesson.videoUrl, mediaDurations[lesson.id], lesson.youtubeVideoId, lesson.externalLearningUrl)}
+                                {lesson.fileSizeBytes ? ` · ${(lesson.fileSizeBytes / 1024 / 1024).toFixed(1)} MB` : ""}
+                              </span>
+                            </div>
                             <button
                               className="lesson-download-btn available"
                               disabled={downloadingLessonId === lesson.id || downloadUsage?.remaining === 0}
-                              onClick={() => void handleLessonDownload(lesson.id)}
+                              onClick={() => void handleLessonDownload(lesson.id, lesson.title, course.id)}
                             >
-                              {downloadingLessonId === lesson.id ? "⏳ Preparing…" : "⬇ Download"}
+                              {downloadingLessonId === lesson.id
+                                ? "⏳ Preparing…"
+                                : lesson.fileSizeBytes
+                                  ? `⬇ Download Video (${(lesson.fileSizeBytes / 1024 / 1024).toFixed(1)} MB)`
+                                  : "⬇ Download Video"}
                             </button>
                           </div>
                         ))}
                         {downloadableLessons.length === 0 && (
                           <p className="muted">No downloadable video lessons in this course yet.</p>
                         )}
+                        {nonDownloadable.map((lesson) => (
+                          <div className="lesson-row download-lesson-row muted" key={lesson.id} style={{ opacity: 0.65 }}>
+                            <span className="lesson-title">{lesson.title}</span>
+                            <span className="muted" style={{ fontSize: "0.85rem" }}>
+                              {lesson.youtubeVideoId ? "YouTube stream (offline MP4 upload required)" : "Offline download unavailable"}
+                            </span>
+                          </div>
+                        ))}
                       </div>
                     );
                   })}
                 </div>
-              )}              {auth && <DownloadHistory token={auth.token} />}
+              )}
+              {auth && <DownloadHistory token={auth.token} />}
             </section>
           )}
 {active === "Subscriptions" && (
@@ -2015,53 +2246,97 @@ const setPreferredTheme = async (preference: ThemePreference) => {
 
               <p className="muted">
 
-                Compare plans and choose a subscription that fits your learning.
+                Unlock the course library and offline allowance that fit the way you learn.
 
               </p>
+              <p className="subscription-entitlements-note">Daily viewing allowances reset at midnight IST. Cloudinary videos are resized to your plan. Local lessons include 480p and 720p versions for capped playback.</p>
 
-              {subscriptionSyncError && <p role="alert">Could not refresh the current subscription: {subscriptionSyncError}</p>}
-              {subscriptionSyncing && <p role="status">Refreshing current subscription.</p>}
-              {checkoutPlan && <p role="status">Activating {checkoutPlan} plan…</p>}
+              {subscriptionSyncError && <p id="subscription-sync-error" role="alert">
+                Could not refresh the current subscription: {subscriptionSyncError}{" "}
+                <button type="button" onClick={() => {
+                  setSubscriptionSyncing(true);
+                  setSubscriptionSyncError("");
+                  setSubscriptionRefreshKey((revision) => revision + 1);
+                }}>Retry status check</button>
+              </p>}
+              {subscriptionSyncing && <p id="subscription-sync-status" role="status">Checking your current subscription before enabling plan selection.</p>}
+              {checkoutPlan && <p id="checkout-progress" role="status" className="checkout-progress">Preparing secure checkout for your {checkoutPlan} plan.</p>}
               {checkoutError && <p role="alert" className="checkout-error">{checkoutError}</p>}
-              <p className="current-plan" aria-live="polite">
-                Current plan: <strong>{auth.user.plan.toUpperCase()}</strong>
-              </p>
+              <div className="subscription-toolbar">
+                <p className="current-plan" aria-live="polite">
+                  <span className="plan-current-indicator" aria-hidden="true" />
+                  Current plan <strong>{currentSubscriptionPlan}</strong>
+                </p>
+                <label className="billing-period-control" htmlFor="billing-period">
+                  <span>Billing period</span>
+                  <select id="billing-period" value={billingPeriod} onChange={(event) => setBillingPeriod(event.target.value as "MONTHLY" | "QUARTERLY" | "YEARLY")}>
+                    <option value="MONTHLY">Monthly</option>
+                    <option value="QUARTERLY">Quarterly · save 10%</option>
+                    <option value="YEARLY">Yearly · save 20%</option>
+                  </select>
+                </label>
+              </div>
+              <div className="plans-grid">
 
-              <label htmlFor="billing-period">Billing period</label>
-              <select id="billing-period" value={billingPeriod} onChange={(event) => setBillingPeriod(event.target.value as "MONTHLY" | "QUARTERLY" | "YEARLY")}>
-                <option value="MONTHLY">Monthly</option>
-                <option value="QUARTERLY">Quarterly · save 10%</option>
-                <option value="YEARLY">Yearly · save 20%</option>
-              </select>              <div className="plans-grid">
+                {plans.map((plan) => {
+                  const billingOption = plan.billingOptions.find((option) => option.period === billingPeriod);
+                  const periodPrice = plan.id === "FREE" ? 0 : Math.round((billingOption?.amountPaise ?? 0) / 100);
+                  const monthlyDownloads = plan.downloadsPerMonth !== undefined
+                    ? plan.downloadsPerMonth
+                    : plan.downloadsPerDay === null ? null : plan.downloadsPerDay * 30;
+                  const tierRank: Record<string, number> = { FREE: 0, BRONZE: 1, SILVER: 2, GOLD: 3 };
+                  const isFeaturedPlan = plan.id === "SILVER";
+                  const isPlanCurrent = plan.id === currentSubscriptionPlan;
+                  const currentPlanAction = getCurrentPlanAction(plan.id, currentSubscriptionPlan);
 
-                {plans.map((plan) => (
+                  return (
 
-                  <article className="plan-card" key={plan.name}>
+                  <article className={`plan-card plan-card-${plan.id.toLowerCase()}${isFeaturedPlan ? " plan-card-featured" : ""}${isPlanCurrent ? " plan-card-current" : ""}`} key={plan.name}>
 
-                    <span className="plan-spark">✦</span>
+                    {isFeaturedPlan && !isPlanCurrent && <span className="plan-recommendation">Popular choice</span>}
+                    {isPlanCurrent && <span className="plan-selected-label">Your plan</span>}
 
-                    <h2>{plan.name}</h2>
+                    <div className="plan-card-title-row"><span className="plan-spark" aria-hidden="true">✦</span><h2>{plan.name}</h2></div>
 
                     <h3>
 
-                      {plan.id === "FREE" ? "INR 0" : `INR ${Math.round((plan.billingOptions.find((option) => option.period === billingPeriod)?.amountPaise ?? 0) / 100)}`}
+                      ₹{periodPrice.toLocaleString("en-IN")}
 
                       <small> / {billingPeriod.toLowerCase()}</small>
 
                     </h3>
 
-                    <p>{plan.downloadsPerDay === null ? "Unlimited downloads" : `${plan.downloadsPerDay} downloads/day`}</p>
+                    <ul className="plan-feature-list">
+                      <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>{plan.downloadsPerDay === null ? "Unlimited daily downloads" : `${plan.downloadsPerDay} lesson downloads each day`}</span></li>
+                      <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>{monthlyDownloads === null ? "Unlimited monthly downloads" : `${monthlyDownloads} lesson downloads each month`}</span></li>
+                      <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>{formatDailyWatchLimit(planDailyWatchMinutes(plan))} daily watch time</span></li>
+                      <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Up to {plan.maxStreamingQuality ?? "1080p"} on adaptive streams</span></li>
+                      <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Courses through {plan.name} tier</span></li>
+                      {plan.priorityContent && <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Access to higher-tier courses</span></li>}
+                      {plan.adFree !== false && <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Ad-free viewing</span></li>}
+                      <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Download history saved to your profile</span></li>
+                    </ul>
 
                     <button
 
-                      className="continue-button"
+                      className={`continue-button${isFeaturedPlan && !isPlanCurrent ? " plan-primary-button" : ""}`}
 
                       onClick={() => void handleChoosePlan(plan.id)}
-                      disabled={subscriptionSyncing || checkoutPlan !== null || plan.id === auth.user.plan.toUpperCase()}
+                      disabled={subscriptionSyncing || Boolean(subscriptionSyncError) || checkoutPlan !== null || currentPlanAction.disabled}
+                      aria-busy={subscriptionSyncing}
+                      aria-describedby={subscriptionSyncing
+                        ? "subscription-sync-status"
+                        : subscriptionSyncError
+                          ? "subscription-sync-error"
+                          : checkoutPlan === plan.id ? "checkout-progress" : undefined}
 
                     >
-                      {plan.id === auth.user.plan.toUpperCase()
-                        ? "Current plan"
+                      {subscriptionSyncing
+                        ? "Checking subscription..."
+                        : subscriptionSyncError
+                          ? "Plan check required"
+                        : isPlanCurrent
+                        ? currentPlanAction.label
                         : plan.id === "FREE"
                           ? checkoutPlan === "FREE" ? "Switching..." : "Switch to Free at expiry"
                           : checkoutPlan === plan.id
@@ -2071,9 +2346,37 @@ const setPreferredTheme = async (preference: ThemePreference) => {
 
                   </article>
 
-                ))}
+                );
+                })}
 
               </div>
+
+              <section className="panel plan-comparison" aria-labelledby="plan-comparison-title">
+                <div className="section-heading">
+                  <div><span className="downloads-kicker">AT A GLANCE</span><h2 id="plan-comparison-title">Compare membership benefits</h2></div>
+                  <p>Every paid plan includes access to lower course tiers.</p>
+                </div>
+                <div className="plan-comparison-scroll">
+                  <table>
+                    <thead><tr><th scope="col">Included</th>{plans.map((plan) => <th scope="col" key={plan.id}>{plan.name}</th>)}</tr></thead>
+                    <tbody>
+                      <tr><th scope="row">Course library</th>{plans.map((plan) => <td key={plan.id}>{["Free", "Bronze", "Silver", "Gold"].slice(0, ({ FREE: 1, BRONZE: 2, SILVER: 3, GOLD: 4 }[plan.id] ?? 1)).join(" + ")}</td>)}</tr>
+                      <tr><th scope="row">Daily downloads</th>{plans.map((plan) => <td key={plan.id}>{plan.downloadsPerDay === null ? "Unlimited" : plan.downloadsPerDay}</td>)}</tr>
+                      <tr><th scope="row">Monthly downloads</th>{plans.map((plan) => {
+                        const monthlyDownloads = plan.downloadsPerMonth !== undefined
+                          ? plan.downloadsPerMonth
+                          : plan.downloadsPerDay === null ? null : plan.downloadsPerDay * 30;
+                        return <td key={plan.id}>{monthlyDownloads === null ? "Unlimited" : monthlyDownloads ?? "—"}</td>;
+                      })}</tr>
+                      <tr><th scope="row">Daily watch time</th>{plans.map((plan) => <td key={plan.id}>{formatDailyWatchLimit(planDailyWatchMinutes(plan))}</td>)}</tr>
+                      <tr><th scope="row">Adaptive stream ceiling</th>{plans.map((plan) => <td key={plan.id}>{plan.maxStreamingQuality ?? "1080p"}</td>)}</tr>
+                      <tr><th scope="row">Higher-tier course access</th>{plans.map((plan) => <td key={plan.id}>{plan.priorityContent ? "Included" : "Standard"}</td>)}</tr>
+                      <tr><th scope="row">Ad-free viewing</th>{plans.map((plan) => <td key={plan.id}>{plan.adFree === false ? "Not included" : "Included"}</td>)}</tr>
+                      <tr><th scope="row">Download history</th>{plans.map((plan) => <td key={plan.id}><span className="comparison-check" aria-label="Included">✓</span></td>)}</tr>
+                    </tbody>
+                  </table>
+                </div>
+              </section>
 
               {auth && <SubscriptionHistory key={subscriptionRefreshKey} token={auth.token} />}
             </section>
@@ -2081,11 +2384,7 @@ const setPreferredTheme = async (preference: ThemePreference) => {
           )}
 
           {active === "Security" && auth && (
-            <section className="subpage">
-              <div className="eyebrow"><span className="live-dot" /> VIDORA WORKSPACE</div>
-              <h1>Security and devices</h1>
-              <p className="muted">Review login activity and trusted devices. New browsers and network addresses require email verification.</p>
-              <SecurityDashboard token={auth.token} onTheme={applyThemePreference} onProfile={(name) => {
+            <SecurityPage token={auth.token} themePreference={themePreference} onTheme={setPreferredTheme} onProfile={(name) => {
                 setAuth((current) => {
                   if (!current) return current;
                   const updated = { ...current, user: { ...current.user, name } };
@@ -2093,9 +2392,12 @@ const setPreferredTheme = async (preference: ThemePreference) => {
                   return updated;
                 });
               }} />
-            </section>
           )}
-                    {active === "Live Classes" && (auth ? <CallsPage token={auth.token} userId={auth.user.id} userName={auth.user.name} /> : <section className="subpage"><h1>Live classes</h1><p>Please sign in to start or join a call.</p></section>)}
+          {active === "Live Classes" && (auth
+            ? <Suspense fallback={<section className="subpage calls-loading" role="status"><h1>Loading live classes</h1><p>Preparing your secure meeting tools…</p></section>}>
+                <CallsPage token={auth.token} userId={auth.user.id} userName={auth.user.name} />
+              </Suspense>
+            : <section className="subpage"><h1>Live classes</h1><p>Please sign in to start or join a call.</p></section>)}
 
           {active === "Project Tracker" && <ProjectDashboard />}
 

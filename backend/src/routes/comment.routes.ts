@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { requireAuth } from "../middleware/auth.js";
-import { commentRateLimiter } from "../middleware/rateLimiter.js";
+import { commentCaptchaChallengeRateLimiter, commentRateLimiter, commentReactionRateLimiter, commentReportRateLimiter } from "../middleware/rateLimiter.js";
 import {
   getLessonComments,
   getModerationQueue,
@@ -9,15 +9,21 @@ import {
   editComment,
   postLessonComment,
   reactToComment,
+  deleteReaction,
   reportComment,
   removeComment,
   reviewComment,
   reviewReport,
   translateComment,
+  getMentionSuggestions,
+  getCommentCaptchaChallenge,
+  getCommentTranslationLanguages,
 } from "../controllers/comment.controller.js";
 
 const router = Router();
 
+router.get("/captcha/challenge", requireAuth, commentCaptchaChallengeRateLimiter, getCommentCaptchaChallenge);
+router.get("/languages", requireAuth, getCommentTranslationLanguages);
 router.get("/moderation/pending", requireAuth, getModerationQueue);
 router.get("/:commentId/history", requireAuth, getCommentRevisionHistory);
 router.get("/moderation/reports", requireAuth, getReportQueue);
@@ -25,8 +31,10 @@ router.patch("/moderation/reports/:reportId", requireAuth, reviewReport);
 router.post("/lessons/:lessonId/:commentId/translate", requireAuth, translateComment);
 router.patch("/:commentId/moderation", requireAuth, reviewComment);
 router.patch("/:commentId", requireAuth, editComment);
-router.put("/:commentId/reaction", requireAuth, reactToComment);
-router.post("/:commentId/report", requireAuth, reportComment);
+router.put("/:commentId/reaction", requireAuth, commentReactionRateLimiter, reactToComment);
+router.delete("/:commentId/reaction", requireAuth, commentReactionRateLimiter, deleteReaction);
+router.post("/:commentId/report", requireAuth, commentReportRateLimiter, reportComment);
+router.get("/lessons/:lessonId/mentions/suggest", requireAuth, getMentionSuggestions);
 router.get("/lessons/:lessonId", requireAuth, getLessonComments);
 router.post("/lessons/:lessonId", requireAuth, commentRateLimiter, postLessonComment);
 router.delete("/:commentId", requireAuth, removeComment);

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { createYouTubeEmbedUrl, createYouTubePlayerConfig } from "./youtube";
+import { vidoraPlaybackCoordinator } from "./playbackCoordinator";
 
 type PlayerEvent<T = unknown> = { target: YouTubeApiPlayer; data: T };
 type YouTubeApiPlayer = {
   destroy: () => void;
+  pauseVideo: () => void;
   getCurrentTime: () => number;
   getDuration: () => number;
   getPlayerState: () => number;
@@ -72,6 +74,7 @@ export default function YouTubePlayer({
   onDurationChange,
   onEnded,
   onNext,
+  playbackBlockedMessage,
 }: {
   videoId: string;
   title: string;
@@ -80,9 +83,11 @@ export default function YouTubePlayer({
   onDurationChange: (seconds: number) => void;
   onEnded: (durationSeconds: number) => void;
   onNext?: () => void;
+  playbackBlockedMessage?: string;
 }) {
   const iframe = useRef<HTMLIFrameElement>(null);
   const player = useRef<YouTubeApiPlayer | null>(null);
+  const playbackRegistrationRef = useRef<ReturnType<typeof vidoraPlaybackCoordinator.register> | null>(null);
   const pollTimer = useRef<number | null>(null);
   const lastSaved = useRef<number | null>(null);
   const initialStartAt = useRef(startAt);
@@ -93,11 +98,28 @@ export default function YouTubePlayer({
   const onNextRef = useRef(onNext);
   const [error, setError] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
+  const blockedMessageRef = useRef(playbackBlockedMessage);
+  blockedMessageRef.current = playbackBlockedMessage;
 
   onProgressRef.current = onProgress;
   onDurationChangeRef.current = onDurationChange;
   onEndedRef.current = onEnded;
   onNextRef.current = onNext;
+
+  useEffect(() => {
+    const registration = vidoraPlaybackCoordinator.register(() => player.current?.pauseVideo());
+    playbackRegistrationRef.current = registration;
+    return () => {
+      playbackRegistrationRef.current = null;
+      registration.unregister();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!playbackBlockedMessage) return;
+    player.current?.pauseVideo();
+    setCountdown(null);
+  }, [playbackBlockedMessage]);
 
   const saveProgress = (seconds: number, force = false) => {
     if (!Number.isFinite(seconds) || seconds < 0) return;
@@ -127,6 +149,11 @@ export default function YouTubePlayer({
             },
             onStateChange: (event) => {
               if (event.data === api.PlayerState.PLAYING) {
+                if (blockedMessageRef.current) {
+                  event.target.pauseVideo();
+                  return;
+                }
+                playbackRegistrationRef.current?.claimPlayback();
                 hasPlayed.current = true;
                 saveProgress(event.target.getCurrentTime(), true);
                 setCountdown(null);
@@ -207,6 +234,10 @@ export default function YouTubePlayer({
         allowFullScreen
         style={{ width: "100%", height: "100%", border: 0 }}
       />
+      {playbackBlockedMessage && <div className="vidora-player-recovery-overlay" role="alert" aria-live="assertive">
+        <p className="vidora-player-recovery-msg">{playbackBlockedMessage}</p>
+        <small>Your allowance refreshes at midnight IST.</small>
+      </div>}
       {countdown !== null && <div role="status" style={{ position: "absolute", top: 16, right: 16, background: "#111d", color: "white", padding: 12 }}>Next lesson in {countdown}s <button onClick={() => setCountdown(null)}>Cancel</button> <button onClick={() => { setCountdown(null); onNextRef.current?.(); }}>Play next</button></div>}
     </div>
   );

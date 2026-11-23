@@ -1,5 +1,6 @@
 
 import type { Request, Response } from "express";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import prisma from "../config/prisma.js";
 import { sendSubscriptionReceipt } from "../services/email.service.js";
@@ -10,13 +11,13 @@ import {
   createSubscriptionOrder,
   verifySubscriptionPayment,
   cancelSubscription,
-  applySubscriptionPlanChange,
   getSubscriptionOffer,
   recoverSubscriptionPayment,
   addBillingMonths,
 } from "../services/subscription.service.js";
 import { verifyRazorpayWebhookSignature } from "../services/razorpay.service.js";
 import { getPaidSubscriptionForUser, renderPaymentReceiptHtml } from "../services/billing-document.service.js";
+import { isDemoPaymentsEnabled, isDemoSubscriptionRecord } from "../services/subscription-access.js";
 
 
 type AuthenticatedRequest = Request & { userId?: string };
@@ -470,11 +471,8 @@ export async function demoPayment(
   req: AuthenticatedRequest,
   res: Response,
 ): Promise<void> {
-  // This endpoint must never run in production.
-  if (
-    process.env.NODE_ENV === "production" ||
-    process.env.DEMO_PAYMENTS_ENABLED !== "true"
-  ) {
+  // Simulation is available only when a developer explicitly enables it in a development or test environment.
+  if (!isDemoPaymentsEnabled()) {
     res.status(403).json({
       success: false,
       message: "Demo payments are disabled.",
@@ -506,7 +504,7 @@ export async function demoPayment(
   if (outcome !== "success" && outcome !== "failure") {
     res.status(400).json({
       success: false,
-      message: "Choose a demo success or failure outcome.",
+      message: "Choose an explicit demo success or failure outcome.",
     });
     return;
   }
@@ -527,8 +525,26 @@ export async function demoPayment(
 
     const subscription = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${userId}), hashtext('subscription-order'))::text`;
-      await applySubscriptionPlanChange(tx, userId, plan, now);
-      const created = await tx.subscription.create({
+      const pending = await tx.subscription.findFirst({
+        where: { userId, status: "PENDING" },
+        select: { id: true },
+      });
+      if (pending) throw new Error("DEMO_PAYMENT_PENDING");
+
+      const current = await tx.subscription.findMany({
+        where: {
+          userId,
+          plan: { not: "FREE" },
+          status: { in: ["ACTIVE", "CANCELLED"] },
+          expiresAt: { gt: now },
+        },
+        select: { razorpayOrderId: true, razorpayPaymentId: true, invoiceNumber: true },
+      });
+      if (current.some((record) => !isDemoSubscriptionRecord(record))) {
+        throw new Error("DEMO_EXISTING_PAID_SUBSCRIPTION");
+      }
+
+      return tx.subscription.create({
         data: {
           userId,
           plan,
@@ -538,11 +554,8 @@ export async function demoPayment(
           currency: "INR",
           startedAt: now,
           expiresAt,
+          invoiceNumber: `DEMO-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`,
         },
-      });
-      return tx.subscription.update({
-        where: { id: created.id },
-        data: { invoiceNumber: `DEMO-${now.toISOString().slice(0, 10).replace(/-/gu, "")}-${created.id.toUpperCase()}` },
       });
     });
 
@@ -559,6 +572,14 @@ export async function demoPayment(
       },
     });
   } catch (error) {
+    if (error instanceof Error && error.message === "DEMO_PAYMENT_PENDING") {
+      res.status(409).json({ success: false, message: "A payment order is pending. Complete or resolve it before using a demo payment." });
+      return;
+    }
+    if (error instanceof Error && error.message === "DEMO_EXISTING_PAID_SUBSCRIPTION") {
+      res.status(409).json({ success: false, message: "A demo payment cannot replace an active paid subscription." });
+      return;
+    }
     console.error("Demo subscription error:", error);
 
     res.status(500).json({

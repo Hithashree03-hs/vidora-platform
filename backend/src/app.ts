@@ -10,20 +10,44 @@ import commentRoutes from "./routes/comment.routes.js";
 import securityRoutes from "./routes/security.routes.js";
 import callRoutes from "./routes/call.routes.js";
 import notificationRoutes from "./routes/notification.routes.js";
+import videoRoutes from "./routes/video.routes.js";
+import { resolveCorsOrigins } from "./config/cors.js";
 
 const app = express();
 
-app.use(helmet());
+if (process.env.TRUST_PROXY) {
+  const proxySetting = process.env.TRUST_PROXY.trim().toLowerCase();
+  if (proxySetting === "true") {
+    app.set("trust proxy", true);
+  } else if (proxySetting === "false") {
+    app.set("trust proxy", false);
+  } else if (/^\d+$/.test(proxySetting)) {
+    app.set("trust proxy", Number(proxySetting));
+  } else {
+    app.set("trust proxy", process.env.TRUST_PROXY.trim());
+  }
+} else {
+  app.set("trust proxy", false);
+}
+
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: "cross-origin" },
+}));
+app.use((_req, res, next) => {
+  res.setHeader("Accept-CH", "Sec-CH-UA-Model");
+  next();
+});
 
 
-const allowedOrigins = process.env.FRONTEND_URL
-  ? [process.env.FRONTEND_URL, "http://localhost:5173", "http://localhost:5174"]
-  : ["http://localhost:5173", "http://localhost:5174"];
-app.use(cors({ origin: allowedOrigins }));
+const allowedOrigins = resolveCorsOrigins(process.env.FRONTEND_URL, process.env.NODE_ENV);
+app.use(cors({
+  origin: allowedOrigins,
+  exposedHeaders: ["Content-Range", "Content-Length", "Accept-Ranges"],
+}));
 
 
 app.use(express.json({
-  limit: "1mb",
+  limit: "25mb",
   verify: (req, _res, body) => {
     if (req.url?.split("?", 1)[0] === "/api/v1/subscriptions/webhook") {
       (req as typeof req & { rawBody?: Buffer }).rawBody = Buffer.from(body);
@@ -55,6 +79,7 @@ app.use("/api/v1/comments", commentRoutes);
 app.use("/api/v1/security", securityRoutes);
 app.use("/api/v1/calls", callRoutes);
 app.use("/api/v1/notifications", notificationRoutes);
+app.use("/api/v1/videos", videoRoutes);
 
 
 export default app;

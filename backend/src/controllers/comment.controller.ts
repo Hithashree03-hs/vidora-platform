@@ -3,6 +3,8 @@ import type { Response } from "express";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { randomUUID } from "node:crypto";
 import { getSafeCommentServerError } from "../services/safe-comment-error.js";
+import { createCommentCaptchaChallenge } from "../services/comment-captcha.service.js";
+import { listSupportedTranslationLanguages } from "../services/translation.service.js";
 import {
   CommentAccessError,
   createLessonComment,
@@ -16,7 +18,9 @@ import {
   listCommentReports,
   reviewCommentReport,
   reportLessonComment,
+  removeCommentReaction,
   setCommentReaction,
+  suggestMentionUsers,
 } from "../services/comment.service.js";
 
 type CaptchaAwareRequest = AuthenticatedRequest & { commentCaptchaRequired?: boolean };
@@ -35,6 +39,8 @@ const createSchema = z.object({
   language: languageSchema.optional().default("und"),
   parentId: z.string().trim().min(1).max(100).optional(),
   captchaToken: z.string().trim().max(4096).optional(),
+  captchaChallengeToken: z.string().trim().max(4096).optional(),
+  captchaAnswer: z.string().trim().max(8).optional(),
 });
 const moderationSchema = z.object({ status: z.enum(["APPROVED", "REJECTED"]) });
 const editSchema = createSchema;
@@ -45,6 +51,12 @@ const reportSchema = z.object({
 });
 const translationSchema = z.object({ targetLanguage: languageSchema.refine((value) => value !== "und").optional() });
 const reportReviewSchema = z.object({ status: z.enum(["RESOLVED", "DISMISSED"]), removeComment: z.boolean().optional().default(false) });
+const moderationFilterSchema = z.object({
+  lessonId: lessonIdSchema.optional(),
+  courseId: lessonIdSchema.optional(),
+}).refine((filter) => !(filter.lessonId && filter.courseId), {
+  message: "Choose either a lesson or a course moderation scope.",
+});
 
 function sendError(res: Response, error: unknown, fallback: string) {
   if (error instanceof CommentAccessError) {
@@ -64,6 +76,34 @@ function sendError(res: Response, error: unknown, fallback: string) {
   });
 }
 
+export function getCommentCaptchaChallenge(req: AuthenticatedRequest, res: Response) {
+  if (!req.userId) {
+    res.status(401).json({ success: false, message: "Authentication required." });
+    return;
+  }
+  try {
+    res.json({ success: true, data: createCommentCaptchaChallenge(req.userId) });
+  } catch (error) {
+    sendError(res, error, "Unable to create a comment security check.");
+  }
+}
+
+export function getCommentTranslationLanguages(_req: AuthenticatedRequest, res: Response) {
+  res.json({ success: true, data: listSupportedTranslationLanguages() });
+}
+
+const listQuerySchema = z.object({
+  sort: z.enum(["newest", "oldest", "mostLiked", "topLiked", "relevant"]).optional().default("newest"),
+  cursor: z.string().trim().min(1, "Cursor cannot be empty.").max(500, "Cursor is too long.").optional(),
+  limit: z.coerce
+    .number()
+    .int("Limit must be an integer.")
+    .min(1, "Page size must be at least 1.")
+    .max(50, "Page size must be at most 50.")
+    .optional()
+    .default(20),
+});
+
 export async function getLessonComments(req: AuthenticatedRequest, res: Response) {
   if (!req.userId) {
     res.status(401).json({ success: false, message: "Authentication required." });
@@ -74,13 +114,30 @@ export async function getLessonComments(req: AuthenticatedRequest, res: Response
     res.status(400).json({ success: false, message: "A valid lesson ID is required." });
     return;
   }
+  const query = listQuerySchema.safeParse(req.query);
+  if (!query.success) {
+    res.status(400).json({
+      success: false,
+      message: query.error.issues[0]?.message ?? "Invalid query parameters.",
+    });
+    return;
+  }
   try {
-    const parsedSort = z.enum(["newest", "oldest", "mostLiked", "relevant"]).safeParse(req.query.sort ?? "newest");
-    if (!parsedSort.success) {
-      res.status(400).json({ success: false, message: "Choose newest, oldest, mostLiked, or relevant sorting." });
-      return;
-    }
-    res.json({ success: true, data: await listLessonComments(req.userId, lessonId.data, parsedSort.data) });
+    const result = await listLessonComments(req.userId, lessonId.data, {
+      sort: query.data.sort,
+      cursor: query.data.cursor,
+      limit: query.data.limit,
+    });
+    res.json({
+      success: true,
+      data: result.items,
+      pagination: {
+        nextCursor: result.nextCursor,
+        hasMore: result.hasMore,
+        limit: result.limit,
+      },
+      nextCursor: result.nextCursor,
+    });
   } catch (error) {
     sendError(res, error, "Unable to retrieve lesson comments.");
   }
@@ -103,15 +160,19 @@ export async function postLessonComment(req: AuthenticatedRequest, res: Response
     return;
   }
   try {
-    const comment = await createLessonComment(
+    const captchaRequired = (req as CaptchaAwareRequest).commentCaptchaRequired === true ||
+      Boolean(input.data.captchaChallengeToken);
+    const commentArguments = [
       req.userId,
       lessonId.data,
       input.data.content,
       input.data.language,
       input.data.parentId,
       input.data.captchaToken,
-      ...((req as CaptchaAwareRequest).commentCaptchaRequired === true ? [true] as const : []),
-    );
+    ] as const;
+    const comment = captchaRequired
+      ? await createLessonComment(...commentArguments, true, input.data.captchaChallengeToken, input.data.captchaAnswer)
+      : await createLessonComment(...commentArguments);
     res.status(201).json({
       success: true,
       message: "Comment submitted for moderation.",
@@ -144,8 +205,13 @@ export async function getModerationQueue(req: AuthenticatedRequest, res: Respons
     res.status(401).json({ success: false, message: "Authentication required." });
     return;
   }
+  const filter = moderationFilterSchema.safeParse(req.query ?? {});
+  if (!filter.success) {
+    res.status(400).json({ success: false, message: "Choose a valid lesson or course moderation scope." });
+    return;
+  }
   try {
-    res.json({ success: true, data: await listPendingComments(req.userId) });
+    res.json({ success: true, data: await listPendingComments(req.userId, filter.data) });
   } catch (error) {
     sendError(res, error, "Unable to retrieve moderation queue.");
   }
@@ -192,6 +258,16 @@ export async function reactToComment(req: AuthenticatedRequest, res: Response) {
   } catch (error) { sendError(res, error, "Unable to record reaction."); }
 }
 
+export async function deleteReaction(req: AuthenticatedRequest, res: Response) {
+  if (!req.userId) return void res.status(401).json({ success: false, message: "Authentication required." });
+  const id = lessonIdSchema.safeParse(req.params.commentId);
+  if (!id.success) return void res.status(400).json({ success: false, message: "A valid comment ID is required." });
+  try {
+    const result = await removeCommentReaction(req.userId, id.data);
+    res.json({ success: true, message: "Reaction removed.", data: result });
+  } catch (error) { sendError(res, error, "Unable to remove reaction."); }
+}
+
 export async function reportComment(req: AuthenticatedRequest, res: Response) {
   if (!req.userId) return void res.status(401).json({ success: false, message: "Authentication required." });
   const id = lessonIdSchema.safeParse(req.params.commentId);
@@ -215,7 +291,9 @@ export async function translateComment(req: AuthenticatedRequest, res: Response)
 
 export async function getReportQueue(req: AuthenticatedRequest, res: Response) {
   if (!req.userId) return void res.status(401).json({ success: false, message: "Authentication required." });
-  try { res.json({ success: true, data: await listCommentReports(req.userId) }); }
+  const filter = moderationFilterSchema.safeParse(req.query ?? {});
+  if (!filter.success) return void res.status(400).json({ success: false, message: "Choose a valid lesson or course moderation scope." });
+  try { res.json({ success: true, data: await listCommentReports(req.userId, filter.data) }); }
   catch (error) { sendError(res, error, "Unable to retrieve report queue."); }
 }
 
@@ -228,10 +306,59 @@ export async function reviewReport(req: AuthenticatedRequest, res: Response) {
   catch (error) { sendError(res, error, "Unable to review report."); }
 }
 
+const historyPaginationSchema = z.object({
+  cursor: z.string().trim().optional(),
+  limit: z.coerce.number().int().min(1).max(50).optional().default(20),
+});
+
 export async function getCommentRevisionHistory(req: AuthenticatedRequest, res: Response) {
   if (!req.userId) return void res.status(401).json({ success: false, message: "Authentication required." });
   const id = lessonIdSchema.safeParse(req.params.commentId);
   if (!id.success) return void res.status(400).json({ success: false, message: "A valid comment ID is required." });
-  try { res.json({ success: true, data: await getCommentHistory(req.userId, id.data) }); }
-  catch (error) { sendError(res, error, "Unable to retrieve comment history."); }
+  const query = historyPaginationSchema.safeParse(req.query ?? {});
+  if (!query.success) {
+    return void res.status(400).json({ success: false, message: "Invalid pagination options." });
+  }
+  try {
+    res.json({
+      success: true,
+      data: await getCommentHistory(req.userId, id.data, {
+        cursor: query.data.cursor,
+        limit: query.data.limit,
+      }),
+    });
+  } catch (error) {
+    sendError(res, error, "Unable to retrieve comment history.");
+  }
+}
+
+const mentionQuerySchema = z.object({
+  q: z.string().trim().max(50).optional().default(""),
+  limit: z.coerce.number().int().min(1).max(20).optional().default(10),
+});
+
+export async function getMentionSuggestions(req: AuthenticatedRequest, res: Response) {
+  if (!req.userId) {
+    res.status(401).json({ success: false, message: "Authentication required." });
+    return;
+  }
+  const lessonId = lessonIdSchema.safeParse(req.params.lessonId);
+  if (!lessonId.success) {
+    res.status(400).json({ success: false, message: "A valid lesson ID is required." });
+    return;
+  }
+  const query = mentionQuerySchema.safeParse(req.query);
+  if (!query.success) {
+    res.status(400).json({
+      success: false,
+      message: query.error.issues[0]?.message ?? "Invalid query parameters.",
+    });
+    return;
+  }
+  try {
+    const suggestions = await suggestMentionUsers(req.userId, lessonId.data, query.data.q, query.data.limit);
+    res.json({ success: true, data: suggestions });
+  } catch (error) {
+    sendError(res, error, "Unable to retrieve mention suggestions.");
+  }
 }

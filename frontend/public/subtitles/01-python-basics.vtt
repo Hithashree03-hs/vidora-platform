@@ -1,0 +1,108 @@
+WEBVTT
+
+NOTE English captions aligned to the Python Basics narration audio.
+
+1
+00:00:00.323 --> 00:00:03.717
+Welcome to the Python Programming Masterclass on Vidora.
+
+2
+00:00:04.832 --> 00:00:06.001
+In this first lesson,
+
+3
+00:00:06.279 --> 00:00:08.009
+we establish your foundations:
+
+4
+00:00:08.307 --> 00:00:10.901
+understanding Python's design philosophy,
+
+5
+00:00:11.218 --> 00:00:16.528
+mastering variables and primitive data types,
+and writing robust control flow logic.
+
+6
+00:00:18.241 --> 00:00:22.578
+In Python, variables are references to objects stored in memory.
+
+7
+00:00:23.708 --> 00:00:26.653
+We work with fundamental primitives like integers,
+
+8
+00:00:26.908 --> 00:00:29.221
+floats, booleans, and strings.
+
+9
+00:00:30.268 --> 00:00:31.488
+With modern f-strings,
+
+10
+00:00:31.743 --> 00:00:37.101
+injecting expressions directly into text is both
+intuitive and highly performant.
+
+11
+00:00:38.683 --> 00:00:43.253
+Logic branching in Python uses if, elif, and else statements.
+
+12
+00:00:44.300 --> 00:00:50.084
+Because indentation defines code blocks,
+your logic stays visually clear and structured.
+
+13
+00:00:51.180 --> 00:00:53.744
+Python evaluates truthiness naturally,
+
+14
+00:00:54.051 --> 00:00:57.862
+allowing you to write expressive conditions without boilerplate.
+
+15
+00:00:59.440 --> 00:01:02.772
+Iterating through collections is where Python truly shines.
+
+16
+00:01:03.825 --> 00:01:06.711
+The for-in loop traverses lists effortlessly,
+
+17
+00:01:06.962 --> 00:01:11.372
+while the enumerate function provides clean access to item indexes.
+
+18
+00:01:12.416 --> 00:01:14.523
+When combined with list comprehensions,
+
+19
+00:01:14.834 --> 00:01:18.100
+data transformation becomes concise and expressive.
+
+20
+00:01:19.718 --> 00:01:21.083
+To conclude this lesson:
+
+21
+00:01:21.416 --> 00:01:23.367
+you have mastered Python basics,
+
+22
+00:01:23.667 --> 00:01:28.365
+from variable assignment and string formatting to
+logical branching and loops.
+
+23
+00:01:29.413 --> 00:01:30.452
+In our next lesson,
+
+24
+00:01:30.728 --> 00:01:35.722
+we will explore functions and core data structures
+like dictionaries and sets.
+
+25
+00:01:36.785 --> 00:01:38.558
+Thank you for learning with Vidora!

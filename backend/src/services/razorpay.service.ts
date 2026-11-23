@@ -25,14 +25,18 @@ export function isRazorpayTestKeyId(keyId: string | undefined): boolean {
 export async function createRazorpayOrder(
   amountPaise: number,
   receipt: string,
+  checkoutConfigId?: string,
 ) {
   const razorpay = getRazorpayClient();
 
-  return razorpay.orders.create({
+  const orderPayload = {
     amount: amountPaise,
     currency: "INR",
     receipt,
-  });
+    ...(checkoutConfigId ? { checkout_config_id: checkoutConfigId } : {}),
+  };
+
+  return razorpay.orders.create(orderPayload);
 }
 
 export function verifyRazorpayPayment(

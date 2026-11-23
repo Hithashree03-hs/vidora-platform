@@ -6,6 +6,7 @@ const { prismaMock } = vi.hoisted(() => ({
     enrollment: { findUnique: vi.fn() },
     user: { findUnique: vi.fn() },
     comment: { findFirst: vi.fn() },
+    commentTranslation: { findUnique: vi.fn(), upsert: vi.fn() },
   },
 }));
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
@@ -24,6 +25,8 @@ describe("comment translation integration", () => {
     prismaMock.enrollment.findUnique.mockResolvedValue({ id: "enrollment-1" });
     prismaMock.comment.findFirst.mockResolvedValue({ content: "Namaste", language: "hi" });
     prismaMock.user.findUnique.mockResolvedValue({ preferredLanguage: "fr" });
+    prismaMock.commentTranslation.findUnique.mockResolvedValue(null);
+    prismaMock.commentTranslation.upsert.mockResolvedValue({});
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ translatedText: "Bonjour" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
   });
@@ -47,6 +50,32 @@ describe("comment translation integration", () => {
     expect(prismaMock.user.findUnique).not.toHaveBeenCalled();
     const [, request] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(String(request.body)).target).toBe("ja");
+  });
+
+  it("allows a user to translate their own pending comment without exposing other pending comments", async () => {
+    await getCommentTranslation("reader-1", "lesson-1", "comment-1", "fr");
+
+    expect(prismaMock.comment.findFirst).toHaveBeenCalledWith({
+      where: {
+        id: "comment-1",
+        lessonId: "lesson-1",
+        deletedAt: null,
+        OR: [
+          { status: "APPROVED" },
+          { status: "PENDING", userId: "reader-1" },
+        ],
+      },
+      select: { id: true, content: true, language: true, revisionVersion: true },
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not translate another user's pending comment", async () => {
+    prismaMock.comment.findFirst.mockResolvedValueOnce(null);
+
+    await expect(getCommentTranslation("reader-1", "lesson-1", "comment-1", "fr"))
+      .rejects.toMatchObject<CommentAccessError>({ statusCode: 404, message: "Comment not found." });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("reports unavailable provider and malformed translation responses as a safe 503", async () => {

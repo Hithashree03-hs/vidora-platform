@@ -1,0 +1,472 @@
+/**
+ * Reusable Translation Service and Provider Abstraction for Vidora Comments.
+ *
+ * Requirements:
+ * - Separates translation logic from the comment service and controller.
+ * - Reusable TranslationProvider interface.
+ * - Validates source and target language codes.
+ * - Rejects unsupported target languages.
+ * - Prevents redundant translations where source and target are identical.
+ * - Rejects empty text or input exceeding 2000 characters.
+ * - Safe error handling: never exposes API keys or internal stack traces to frontend clients.
+ * - 10-second request timeout to avoid hanging requests.
+ */
+
+import { CommentAccessError } from "./comment.service.js";
+
+export const SUPPORTED_TRANSLATION_LANGUAGES = [
+  "ar", // Arabic
+  "bn", // Bengali
+  "bg", // Bulgarian
+  "ca", // Catalan
+  "cs", // Czech
+  "da", // Danish
+  "nl", // Dutch
+  "en", // English
+  "et", // Estonian
+  "fi", // Finnish
+  "fr", // French
+  "de", // German
+  "el", // Greek
+  "he", // Hebrew
+  "hi", // Hindi
+  "hu", // Hungarian
+  "id", // Indonesian
+  "it", // Italian
+  "ja", // Japanese
+  "kn", // Kannada
+  "ko", // Korean
+  "lt", // Lithuanian
+  "lv", // Latvian
+  "ms", // Malay
+  "mr", // Marathi
+  "ne", // Nepali
+  "no", // Norwegian
+  "pl", // Polish
+  "pt", // Portuguese
+  "ro", // Romanian
+  "ru", // Russian
+  "sk", // Slovak
+  "sl", // Slovenian
+  "es", // Spanish
+  "sv", // Swedish
+  "sw", // Swahili
+  "th", // Thai
+  "tr", // Turkish
+  "uk", // Ukrainian
+  "ur", // Urdu
+  "vi", // Vietnamese
+  "zh-Hans", // Simplified Chinese
+  "zh-Hant", // Traditional Chinese
+] as const;
+
+export function listSupportedTranslationLanguages() {
+  const displayNames = new Intl.DisplayNames(["en"], { type: "language" });
+  return SUPPORTED_TRANSLATION_LANGUAGES.map((code) => ({
+    code,
+    label: displayNames.of(code) ?? code,
+  }));
+}
+
+export type SupportedTranslationLanguage = (typeof SUPPORTED_TRANSLATION_LANGUAGES)[number];
+
+export interface TranslationRequest {
+  text: string;
+  sourceLanguage: string;
+  targetLanguage: SupportedTranslationLanguage;
+}
+
+export interface TranslationResult {
+  translatedText: string;
+  sourceLanguage: string;
+  targetLanguage: string;
+  provider: string;
+}
+
+export interface TranslationProvider {
+  readonly name: string;
+  isConfigured(): boolean;
+  translate(request: TranslationRequest): Promise<TranslationResult>;
+}
+
+// Both instances are listed by LibreTranslate as public mirrors that do not
+// require an API key. Deployments can provide their own endpoint and key.
+const DEFAULT_TRANSLATION_ENDPOINTS = [
+  "https://translate.fedilab.app/translate",
+  "https://translate.cutie.dating/translate",
+] as const;
+const BHASINI_TRANSLATION_ENDPOINT = "https://mcp.bhasini.com/v1/translate";
+
+function getTranslationEndpoints(): string[] {
+  const configured = process.env.TRANSLATION_API_URL?.trim();
+  return configured ? [configured] : [...DEFAULT_TRANSLATION_ENDPOINTS];
+}
+
+function normalizeMyMemoryLanguage(language: string): string {
+  const normalized = language.trim().replace(/_/gu, "-").toLowerCase();
+  if (!normalized || normalized === "und") return "en";
+  if (normalized === "zh-hant" || normalized === "zh-tw") return "zh-TW";
+  if (normalized.startsWith("zh")) return "zh-CN";
+  return normalized.split("-")[0] || "en";
+}
+
+function detectIndicOrCjkSourceLanguage(text: string): string | null {
+  if (/[\u0C80-\u0CFF]/u.test(text)) return "kn";
+  if (/[\u0900-\u097F]/u.test(text)) return "hi";
+  if (/[\u3040-\u30FF]/u.test(text)) return "ja";
+  if (/[\u3400-\u9FFF]/u.test(text)) return "zh-CN";
+  return null;
+}
+
+function splitMyMemoryText(text: string, maxBytes = 450): string[] {
+  const encoder = new TextEncoder();
+  const words = text.trim().split(/\s+/u).filter(Boolean);
+  const safeWords: string[] = [];
+
+  for (const word of words) {
+    if (encoder.encode(word).length <= maxBytes) {
+      safeWords.push(word);
+      continue;
+    }
+    let part = "";
+    for (const character of word) {
+      if (part && encoder.encode(part + character).length > maxBytes) {
+        safeWords.push(part);
+        part = "";
+      }
+      part += character;
+    }
+    if (part) safeWords.push(part);
+  }
+
+  const chunks: string[] = [];
+  let current = "";
+  for (const word of safeWords) {
+    const next = current ? `${current} ${word}` : word;
+    if (current && encoder.encode(next).length > maxBytes) {
+      chunks.push(current);
+      current = word;
+    } else {
+      current = next;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+export class HttpTranslationProvider implements TranslationProvider {
+  readonly name = "http-api";
+
+  isConfigured(): boolean {
+    return getTranslationEndpoints().length > 0;
+  }
+
+  async translate(request: TranslationRequest): Promise<TranslationResult> {
+    const hasConfiguredEndpoint = Boolean(process.env.TRANSLATION_API_URL?.trim());
+    const indianLanguages = new Set(["kn", "hi"]);
+    if (!hasConfiguredEndpoint) {
+      const normalizedSource = request.sourceLanguage === "und"
+        ? detectIndicOrCjkSourceLanguage(request.text) ?? "en"
+        : normalizeMyMemoryLanguage(request.sourceLanguage);
+      const sourceIsIndian = indianLanguages.has(normalizedSource);
+      const targetIsIndian = indianLanguages.has(normalizeMyMemoryLanguage(request.targetLanguage));
+
+      if (targetIsIndian) {
+        let text = request.text;
+        let sourceLanguage = normalizedSource;
+        if (!["en", "kn", "hi"].includes(sourceLanguage)) {
+          const sourceRequest = { ...request, sourceLanguage, targetLanguage: "en" as const };
+          const englishText = await this.translateWithMyMemory(sourceRequest) ?? await this.translateWithLibre(sourceRequest);
+          if (!englishText) throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
+          text = englishText;
+          sourceLanguage = "en";
+        }
+        const translatedText = await this.translateWithBhasini({ ...request, text, sourceLanguage });
+        if (translatedText) {
+          return {
+            translatedText,
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            provider: sourceLanguage === normalizedSource ? "bhasini" : "mymemory+bhasini",
+          };
+        }
+        const fallbackText = await this.translateWithMyMemory(request) ?? await this.translateWithLibre(request);
+        if (fallbackText) {
+          return {
+            translatedText: fallbackText,
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            provider: "mymemory",
+          };
+        }
+        throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
+      }
+
+      if (sourceIsIndian && request.targetLanguage === "en") {
+        const translatedText = await this.translateWithBhasini({ ...request, sourceLanguage: normalizedSource });
+        if (translatedText) {
+          return {
+            translatedText,
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            provider: "bhasini",
+          };
+        }
+        const fallbackText = await this.translateWithMyMemory(request) ?? await this.translateWithLibre(request);
+        if (fallbackText) {
+          return {
+            translatedText: fallbackText,
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            provider: "mymemory",
+          };
+        }
+        throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
+      }
+
+      if (sourceIsIndian) {
+        const englishText = await this.translateWithBhasini({ ...request, sourceLanguage: normalizedSource, targetLanguage: "en" });
+        const englishSourceRequest = { ...request, text: englishText ?? "", sourceLanguage: "en" };
+        const translatedText = englishText
+          ? await this.translateWithMyMemory(englishSourceRequest) ?? await this.translateWithLibre(englishSourceRequest)
+          : null;
+        if (translatedText) {
+          return {
+            translatedText,
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            provider: "bhasini+mymemory",
+          };
+        }
+        const fallbackText = await this.translateWithMyMemory(request) ?? await this.translateWithLibre(request);
+        if (fallbackText) {
+          return {
+            translatedText: fallbackText,
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            provider: "mymemory",
+          };
+        }
+        throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
+      }
+
+      const translatedText = await this.translateWithMyMemory(request);
+      if (translatedText) {
+        return {
+          translatedText,
+          sourceLanguage: request.sourceLanguage,
+          targetLanguage: request.targetLanguage,
+          provider: "mymemory",
+        };
+      }
+    }
+
+    const apiKey = hasConfiguredEndpoint ? process.env.TRANSLATION_API_KEY?.trim() : undefined;
+    const deadline = Date.now() + 10_000;
+    let rateLimited = false;
+
+    for (const endpoint of getTranslationEndpoints()) {
+      try {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) break;
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(apiKey ? { "X-API-Key": apiKey } : {}),
+          },
+          body: JSON.stringify({
+            q: request.text,
+            source: request.sourceLanguage === "und" ? "auto" : request.sourceLanguage,
+            target: request.targetLanguage === "zh-Hans" ? "zh" : request.targetLanguage,
+            format: "text",
+            ...(apiKey ? { api_key: apiKey } : {}),
+          }),
+          signal: AbortSignal.timeout(remainingMs),
+        });
+
+        if (response.status === 429) {
+          rateLimited = true;
+          continue;
+        }
+        if (!response.ok) continue;
+
+        const body = (await response.json()) as { translatedText?: unknown };
+        if (typeof body.translatedText !== "string" || !body.translatedText.trim()) continue;
+
+        return {
+          translatedText: body.translatedText.trim(),
+          sourceLanguage: request.sourceLanguage,
+          targetLanguage: request.targetLanguage,
+          provider: getActiveProviderIdentity(),
+        };
+      }
+      catch {
+        // Move to the next official mirror while the shared timeout remains.
+      }
+    }
+
+    if (rateLimited) {
+      throw new CommentAccessError("Translation rate limit exceeded. Please try again later.", 429);
+    }
+    throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
+  }
+
+  private async translateWithBhasini(request: TranslationRequest): Promise<string | null> {
+    try {
+      const apiKey = process.env.BHASINI_API_KEY?.trim();
+      const response = await fetch(BHASINI_TRANSLATION_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          text: request.text,
+          ...(request.sourceLanguage !== "und" ? { source: request.sourceLanguage } : {}),
+          target: request.targetLanguage,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) return null;
+      const body = (await response.json()) as { translation?: unknown };
+      return typeof body.translation === "string" && body.translation.trim()
+        ? body.translation.trim()
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async translateWithLibre(request: TranslationRequest): Promise<string | null> {
+    const endpoint = getTranslationEndpoints()[0];
+    if (!endpoint) return null;
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          q: request.text,
+          source: request.sourceLanguage === "und" ? "auto" : request.sourceLanguage,
+          target: request.targetLanguage === "zh-Hans" ? "zh" : request.targetLanguage,
+          format: "text",
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) return null;
+      const body = (await response.json()) as { translatedText?: unknown };
+      return typeof body.translatedText === "string" && body.translatedText.trim()
+        ? body.translatedText.trim()
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async translateWithMyMemory(request: TranslationRequest): Promise<string | null> {
+    const source = request.sourceLanguage === "und"
+      ? detectIndicOrCjkSourceLanguage(request.text) ?? "en"
+      : normalizeMyMemoryLanguage(request.sourceLanguage);
+    const target = normalizeMyMemoryLanguage(request.targetLanguage);
+    const chunks = splitMyMemoryText(request.text);
+    if (!chunks.length) return null;
+
+    const deadline = Date.now() + 10_000;
+    const translatedChunks: string[] = [];
+    for (const chunk of chunks) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return null;
+      const query = new URLSearchParams({
+        q: chunk,
+        langpair: `${source}|${target}`,
+        mt: "1",
+      });
+      const contactEmail = process.env.TRANSLATION_MYMEMORY_EMAIL?.trim();
+      if (contactEmail) query.set("de", contactEmail);
+      try {
+        const response = await fetch(`https://api.mymemory.translated.net/get?${query.toString()}`, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(remainingMs),
+        });
+        if (!response.ok) return null;
+        const body = (await response.json()) as {
+          responseStatus?: unknown;
+          responseData?: { translatedText?: unknown };
+        };
+        const value = body.responseData?.translatedText;
+        if (Number(body.responseStatus) !== 200 || typeof value !== "string" ||
+          !value.trim() || /^MYMEMORY WARNING/iu.test(value.trim())) return null;
+        translatedChunks.push(value.trim());
+      } catch {
+        return null;
+      }
+    }
+
+    return translatedChunks.join(" ");
+  }
+}
+
+let activeProvider: TranslationProvider = new HttpTranslationProvider();
+
+export function setTranslationProvider(provider: TranslationProvider): void {
+  activeProvider = provider;
+}
+
+export function getTranslationProvider(): TranslationProvider {
+  return activeProvider;
+}
+
+export function getActiveProviderIdentity(): string {
+  const provider = getTranslationProvider();
+  const configuredProvider = process.env.TRANSLATION_PROVIDER?.trim();
+  const baseName = configuredProvider || provider.name;
+  const model = process.env.TRANSLATION_MODEL?.trim();
+  return model ? `${baseName}:${model}` : baseName;
+}
+
+export function isSupportedTranslationLanguage(lang: string): lang is SupportedTranslationLanguage {
+  return SUPPORTED_TRANSLATION_LANGUAGES.includes(lang as SupportedTranslationLanguage);
+}
+
+/**
+ * Translates comment text with full validation, identical-language prevention,
+ * and production-safe error masking.
+ */
+export async function translateCommentText(
+  text: string,
+  targetLanguage: string,
+  sourceLanguage = "und",
+  provider: TranslationProvider = activeProvider,
+): Promise<TranslationResult> {
+  const trimmed = text?.trim();
+  if (!trimmed) {
+    throw new CommentAccessError("Comment text is empty.", 400);
+  }
+
+  if ([...trimmed].length > 2000) {
+    throw new CommentAccessError("Comment text exceeds maximum translatable length of 2,000 characters.", 400);
+  }
+
+  const normalizedTarget = targetLanguage?.trim();
+  if (!normalizedTarget || normalizedTarget === "und" || !isSupportedTranslationLanguage(normalizedTarget)) {
+    throw new CommentAccessError("Choose a valid target language for translation.", 400);
+  }
+
+  const normalizedSource = sourceLanguage?.trim() || "und";
+
+  // Prevent translation requests where source and target languages are identical
+  if (normalizedSource !== "und" && normalizedSource.toLowerCase() === normalizedTarget.toLowerCase()) {
+    throw new CommentAccessError("Comment is already in the requested target language.", 400);
+  }
+
+  if (!provider.isConfigured()) {
+    throw new CommentAccessError("Comment translation is not configured.", 503);
+  }
+
+  return provider.translate({
+    text: trimmed,
+    sourceLanguage: normalizedSource,
+    targetLanguage: normalizedTarget,
+  });
+}

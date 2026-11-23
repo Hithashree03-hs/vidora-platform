@@ -9,8 +9,28 @@ import {
   getPublishedCourses,
   getUserEnrolledCourses,
   getAuthorizedLessonStream,
+  getAuthorizedLessonThumbnail,
   saveLessonProgress,
+  getEffectiveUserPlan,
 } from "../services/course.service.js";
+import { getWatchUsageForUser } from "../services/watch-usage.service.js";
+
+export async function getWatchUsage(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  if (!req.userId) {
+    res.status(401).json({ success: false, message: "Please log in." });
+    return;
+  }
+  try {
+    const plan = await getEffectiveUserPlan(req.userId);
+    res.status(200).json({ success: true, data: await getWatchUsageForUser(req.userId, plan) });
+  } catch (error) {
+    next(error);
+  }
+}
 
 export async function listCourses(
   _req: Request,
@@ -117,8 +137,9 @@ export async function updateLessonProgress(
   }
 
   const lessonId = req.params.lessonId;
-  const { watchedSeconds, completed } = req.body as {
+  const { watchedSeconds, mediaDurationSeconds, completed } = req.body as {
     watchedSeconds?: unknown;
+    mediaDurationSeconds?: unknown;
     completed?: unknown;
   };
 
@@ -128,6 +149,12 @@ export async function updateLessonProgress(
     typeof watchedSeconds !== "number" ||
     !Number.isFinite(watchedSeconds) ||
     watchedSeconds < 0 ||
+    (mediaDurationSeconds !== undefined && (
+      typeof mediaDurationSeconds !== "number" ||
+      !Number.isFinite(mediaDurationSeconds) ||
+      mediaDurationSeconds <= 0 ||
+      mediaDurationSeconds > 86_400
+    )) ||
     (completed !== undefined && typeof completed !== "boolean")
   ) {
     res.status(400).json({
@@ -138,11 +165,9 @@ export async function updateLessonProgress(
   }
 
   try {
-    const data = await saveLessonProgress(
-      req.userId,
-      lessonId,
-      watchedSeconds,
-    );
+    const data = mediaDurationSeconds === undefined
+      ? await saveLessonProgress(req.userId, lessonId, watchedSeconds)
+      : await saveLessonProgress(req.userId, lessonId, watchedSeconds, mediaDurationSeconds as number);
     res.status(200).json({ success: true, data });
   } catch (error) {
     if (error instanceof CourseAccessError) {
@@ -159,12 +184,16 @@ export async function streamLessonVideo(req: AuthenticatedRequest, res: Response
     res.status(400).json({ success: false, message: "Video access token is required." });
     return;
   }
+  const quality = typeof req.query?.quality === "string" ? req.query.quality : undefined;
   try {
-    const { upstream, title } = await getAuthorizedLessonStream(token, req.get("range"));
+    const { upstream, title } = await getAuthorizedLessonStream(token, req.get("range"), quality);
     res.status(upstream.status === 206 ? 206 : 200);
-    res.setHeader("Content-Type", upstream.headers.get("content-type") ?? "video/mp4");
+    const rawType = upstream.headers.get("content-type") ?? "video/mp4";
+    const contentType = rawType.toLowerCase().includes("video/mp4") ? "video/mp4" : rawType;
+    res.setHeader("Content-Type", contentType);
     res.setHeader("Content-Disposition", `inline; filename="${title.replace(/[\r\n"\\]/gu, "_")}.mp4"`);
     res.setHeader("Accept-Ranges", upstream.headers.get("accept-ranges") ?? "bytes");
+    res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
     res.setHeader("X-Content-Type-Options", "nosniff");
     const length = upstream.headers.get("content-length");
     const range = upstream.headers.get("content-range");
@@ -222,5 +251,26 @@ export async function streamLessonVideo(req: AuthenticatedRequest, res: Response
     }
     console.error("Lesson stream error:", error);
     res.status(500).json({ success: false, message: "Unable to play this lesson." });
+  }
+}
+
+export async function previewLessonThumbnail(req: Request, res: Response): Promise<void> {
+  const token = req.params.token;
+  if (typeof token !== "string" || !token) {
+    res.status(400).json({ success: false, message: "Thumbnail access token is required." });
+    return;
+  }
+  const time = Math.max(0, Math.floor(Number(req.query.time || 0)));
+  try {
+    const { stream, contentType } = await getAuthorizedLessonThumbnail(token, time);
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    stream.pipe(res);
+  } catch (error) {
+    if (error instanceof CourseAccessError) {
+      res.status(error.statusCode).json({ success: false, message: error.message });
+      return;
+    }
+    res.status(404).json({ success: false, message: "Thumbnail unavailable." });
   }
 }

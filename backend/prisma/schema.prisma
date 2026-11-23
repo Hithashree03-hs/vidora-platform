@@ -57,6 +57,7 @@ enum DownloadStatus {
   STREAMING
   COMPLETED
   FAILED
+  EXPIRED
 }
 
 enum ThemePreference {
@@ -65,12 +66,18 @@ enum ThemePreference {
   DARK
 }
 
+enum UserRole {
+  USER
+  ADMIN
+}
+
 model User {
   id           String           @id @default(cuid())
   name         String
   username     String           @unique @db.VarChar(32)
   email        String           @unique
   passwordHash String
+  role         UserRole         @default(USER)
   plan         SubscriptionPlan @default(FREE)
   createdAt    DateTime         @default(now())
   updatedAt    DateTime         @updatedAt
@@ -81,6 +88,7 @@ model User {
 
   enrollments   Enrollment[]
   progress      LessonProgress[]
+  dailyWatchUsage DailyWatchUsage[]
   comments      Comment[]
   reactions     CommentReaction[]
   reports       CommentReport[]
@@ -92,6 +100,15 @@ model User {
   trustedDevices TrustedDevice[]
   subscriptions Subscription[]
   downloads     Download[]
+  sessions      Session[]
+  securityNotifications SecurityNotification[]
+  receivedNotifications Notification[] @relation("ReceivedNotifications")
+  triggeredNotifications Notification[] @relation("TriggeredNotifications")
+  outboxNotifications NotificationOutbox[] @relation("OutboxRecipient")
+  hostedMeetings Meeting[] @relation("MeetingHost")
+  meetingParticipations MeetingParticipant[]
+  meetingChats MeetingChat[]
+  meetingFiles MeetingFile[] @relation("MeetingFileUploader")
 }
 
 model Course {
@@ -124,11 +141,27 @@ model Lesson {
   createdAt   DateTime @default(now())
 
   course    Course           @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  subtitles LessonSubtitle[]
   progress  LessonProgress[]
   downloads Download[]
   comments  Comment[]
+  notifications Notification[]
 
   @@unique([courseId, position])
+}
+
+model LessonSubtitle {
+  id        String   @id @default(cuid())
+  lessonId  String
+  language  String   @db.VarChar(35)
+  label     String   @db.VarChar(100)
+  url       String   @db.Text
+  createdAt DateTime @default(now())
+
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@unique([lessonId, language])
+  @@index([lessonId])
 }
 
 model Enrollment {
@@ -158,6 +191,22 @@ model LessonProgress {
   @@unique([userId, lessonId])
 }
 
+model DailyWatchUsage {
+  id                  String   @id @default(cuid())
+  userId              String
+  dayStart            DateTime
+  watchedSeconds      Int      @default(0)
+  lastHeartbeatAt     DateTime?
+  lastPositionSeconds Int?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dayStart])
+  @@index([userId, dayStart])
+}
+
 model Comment {
   id        String        @id @default(cuid())
   content   String        @db.Text
@@ -181,6 +230,9 @@ model Comment {
   revisions CommentRevision[]
   moderationActions CommentModerationAction[]
   mentions CommentMention[]
+  translations CommentTranslation[]
+  notifications Notification[]
+  outboxEvents NotificationOutbox[]
 
   @@index([lessonId, status, createdAt])
   @@index([userId, createdAt])
@@ -259,6 +311,24 @@ model CommentMention {
   @@unique([commentId, userId])
 }
 
+model CommentTranslation {
+  id              String   @id @default(cuid())
+  commentId       String
+  revisionVersion Int      @default(0)
+  sourceLanguage  String   @db.VarChar(35)
+  targetLanguage  String   @db.VarChar(35)
+  translatedText  String   @db.Text
+  provider        String   @default("http-api") @db.VarChar(50)
+  createdAt       DateTime @default(now())
+  expiresAt       DateTime
+
+  comment Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+
+  @@unique([commentId, revisionVersion, sourceLanguage, targetLanguage, provider])
+  @@index([commentId, revisionVersion])
+  @@index([expiresAt])
+}
+
 model Subscription {
   id                String             @id @default(cuid())
   userId            String
@@ -312,6 +382,7 @@ model LoginRecord {
   browser         String?
   operatingSystem String?
   deviceType      String?
+  deviceModel     String?  @db.VarChar(100)
   city            String?
   state           String?
   country         String?
@@ -334,6 +405,7 @@ model LoginChallenge {
   browser         String?
   operatingSystem String?
   deviceType      String?
+  deviceModel     String?  @db.VarChar(100)
   expiresAt       DateTime
   attempts        Int      @default(0)
   verifiedAt      DateTime?
@@ -352,6 +424,7 @@ model TrustedDevice {
   browser         String?
   operatingSystem String?
   deviceType      String?
+  deviceModel     String?  @db.VarChar(100)
   trustedUntil    DateTime
   lastSeenAt      DateTime @default(now())
   createdAt       DateTime @default(now())
@@ -360,4 +433,231 @@ model TrustedDevice {
 
   @@unique([userId, deviceHash])
   @@index([userId, trustedUntil])
+}
+
+model Session {
+  id              String    @id @default(cuid())
+  userId          String
+  ipAddress       String?
+  userAgent       String?
+  browser         String?
+  operatingSystem String?
+  deviceType      String?
+  deviceModel     String?  @db.VarChar(100)
+  city            String?
+  region          String?
+  country         String?
+  lastSeenAt      DateTime  @default(now())
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  createdAt       DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model SecurityNotification {
+  id              String    @id @default(cuid())
+  userId          String
+  type            String    @db.VarChar(50)
+  title           String    @db.VarChar(150)
+  message         String    @db.Text
+  read            Boolean   @default(false)
+  readAt          DateTime?
+  emailSent       Boolean   @default(false)
+  emailError      String?   @db.Text
+  ipAddress       String?   @db.VarChar(45)
+  browser         String?   @db.VarChar(100)
+  operatingSystem String?   @db.VarChar(100)
+  deviceType      String?   @db.VarChar(50)
+  deviceModel     String?   @db.VarChar(100)
+  city            String?   @db.VarChar(100)
+  state           String?   @db.VarChar(100)
+  country         String?   @db.VarChar(100)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([userId, read])
+}
+
+enum NotificationType {
+  MENTION
+  REPLY
+}
+
+model Notification {
+  id              String           @id @default(cuid())
+  recipientUserId String
+  actorUserId     String?
+  type            NotificationType
+  commentId       String?
+  lessonId        String?
+  isRead          Boolean          @default(false)
+  readAt          DateTime?
+  idempotencyKey  String           @unique @db.VarChar(120)
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  recipient User     @relation("ReceivedNotifications", fields: [recipientUserId], references: [id], onDelete: Cascade)
+  actor     User?    @relation("TriggeredNotifications", fields: [actorUserId], references: [id], onDelete: SetNull)
+  comment   Comment? @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  lesson    Lesson?  @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@index([recipientUserId, createdAt])
+  @@index([recipientUserId, isRead])
+}
+
+enum NotificationJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model NotificationOutbox {
+  id              String                @id @default(cuid())
+  commentId       String
+  idempotencyKey  String                @unique @db.VarChar(120)
+  recipientUserId String
+  actorUserId     String?
+  type            NotificationType
+  lessonId        String?
+  status          NotificationJobStatus @default(PENDING)
+  attempts        Int                   @default(0)
+  maxAttempts     Int                   @default(5)
+  lastError       String?               @db.Text
+  nextRunAt       DateTime              @default(now())
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  comment   Comment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  recipient User    @relation("OutboxRecipient", fields: [recipientUserId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextRunAt])
+  @@index([commentId])
+}
+
+enum MeetingType {
+  ONE_TO_ONE
+  GROUP
+}
+
+enum MeetingStatus {
+  SCHEDULED
+  ACTIVE
+  ENDED
+  CANCELLED
+}
+
+enum MeetingParticipantRole {
+  HOST
+  CO_HOST
+  PARTICIPANT
+}
+
+enum MeetingRecordingStatus {
+  STARTING
+  RECORDING
+  COMPLETED
+  FAILED
+}
+
+model Meeting {
+  id                    String                 @id @default(cuid())
+  code                  String                 @unique @db.VarChar(16)
+  title                 String                 @db.VarChar(120)
+  description           String?                @db.Text
+  hostId                String
+  type                  MeetingType            @default(GROUP)
+  status                MeetingStatus          @default(ACTIVE)
+  isLocked              Boolean                @default(false)
+  chatRestricted        Boolean                @default(false)
+  screenShareRestricted Boolean                @default(false)
+  maxParticipants       Int                    @default(50)
+  startedAt             DateTime               @default(now())
+  endedAt               DateTime?
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+
+  host                  User                   @relation("MeetingHost", fields: [hostId], references: [id], onDelete: Cascade)
+  participants          MeetingParticipant[]
+  chats                 MeetingChat[]
+  recordings            MeetingRecording[]
+  files                 MeetingFile[]
+
+  @@index([hostId, status])
+  @@index([status, createdAt])
+}
+
+model MeetingParticipant {
+  id               String                 @id @default(cuid())
+  meetingId        String
+  userId           String
+  role             MeetingParticipantRole @default(PARTICIPANT)
+  isRemoved        Boolean                @default(false)
+  isMuted          Boolean                @default(false)
+  isCameraOff      Boolean                @default(false)
+  isHandRaised     Boolean                @default(false)
+  isScreenSharing  Boolean                @default(false)
+  joinedAt         DateTime               @default(now())
+  leftAt           DateTime?
+  lastSeenAt       DateTime               @default(now())
+
+  meeting          Meeting                @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  user             User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([meetingId, userId])
+  @@index([meetingId, role])
+  @@index([meetingId, isRemoved])
+}
+
+model MeetingChat {
+  id         String   @id @default(cuid())
+  meetingId  String
+  userId     String
+  text       String   @db.VarChar(1000)
+  createdAt  DateTime @default(now())
+
+  meeting    Meeting  @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId, createdAt])
+}
+
+model MeetingFile {
+  id          String   @id @default(cuid())
+  meetingId   String
+  uploaderId  String
+  fileName    String   @db.VarChar(255)
+  fileSize    Int
+  mimeType    String   @db.VarChar(100)
+  storageUrl  String   @db.Text
+  createdAt   DateTime @default(now())
+
+  meeting     Meeting  @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  uploader    User     @relation("MeetingFileUploader", fields: [uploaderId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId, createdAt])
+}
+
+model MeetingRecording {
+  id            String                 @id @default(cuid())
+  meetingId     String
+  status        MeetingRecordingStatus @default(STARTING)
+  egressId      String?                @db.VarChar(128)
+  storageUrl    String?                @db.Text
+  durationSec   Int?
+  fileSizeBytes BigInt?
+  startedAt     DateTime               @default(now())
+  endedAt       DateTime?
+
+  meeting       Meeting                @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId, status])
 }

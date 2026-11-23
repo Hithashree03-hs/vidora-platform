@@ -33,3 +33,22 @@ export async function attachVideoStream(
 export function stopMediaStream(stream: MediaStream | null): void {
   stream?.getTracks().forEach((track) => track.stop());
 }
+
+export function getLocalTrackEnabled(
+  stream: MediaStream | null,
+  kind: "audio" | "video",
+): boolean | null {
+  const track = stream?.getTracks().find((candidate) => candidate.kind === kind && candidate.readyState === "live");
+  return track ? track.enabled : null;
+}
+
+export function setLocalTrackEnabled(
+  stream: MediaStream | null,
+  kind: "audio" | "video",
+  enabled: boolean,
+): boolean {
+  const track = stream?.getTracks().find((candidate) => candidate.kind === kind && candidate.readyState === "live");
+  if (!track) return false;
+  track.enabled = enabled;
+  return true;
+}

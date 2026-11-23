@@ -211,7 +211,7 @@ const TASKS: ProjectTask[] = [
       "Fully custom HTML5 player with professional controls, keyboard shortcuts, Picture-in-Picture, theater mode, subtitles, and smart resume.",
     features: [
       { label: "Play / pause, volume slider, mute / unmute", done: true },
-      { label: "Playback speed: 0.5×, 1×, 1.25×, 1.5×, 2×", done: true },
+      { label: "Playback speed: 0.5×, 0.75×, 1×, 1.25×, 1.5×, 1.75×, 2×", done: true },
       { label: "Seek ±10 seconds, larger interval with Shift+Arrow", done: true },
       { label: "Theater mode & full-screen mode", done: true },
       { label: "Picture-in-Picture (PiP) support", done: true },
@@ -670,15 +670,15 @@ export default function ProjectDashboard() {
   ];
 
   return (
-    <div style={{
-      minHeight: "100vh",
+    <div className="project-tracker" style={{
+      minHeight: "auto",
       background: "linear-gradient(135deg,#030712 0%,#0a0f1e 50%,#050a14 100%)",
       color: "#fff",
-      fontFamily: "'Inter','Segoe UI',system-ui,sans-serif",
-      padding: "40px 24px",
+      fontFamily: "inherit",
+      padding: "0",
     }}>
       {/* ── Animated background particles ── */}
-      <div style={{ position: "fixed", inset: 0, pointerEvents: "none", overflow: "hidden", zIndex: 0 }}>
+      <div className="project-tracker-ambience" style={{ position: "fixed", inset: 0, pointerEvents: "none", overflow: "hidden", zIndex: 0 }}>
         {([
           { top: "10%", left: "5%",   right: undefined, color: "#6366f1", size: 300 },
           { top: "60%", right: "5%",  left: undefined,  color: "#10b981", size: 250 },

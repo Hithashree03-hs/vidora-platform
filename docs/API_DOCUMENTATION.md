@@ -14,6 +14,8 @@ Planned modules:
 
 Endpoint specifications will be documented as the APIs are implemented.
 
+- `GET /auth/me` — return the authenticated user's current profile, including the database role.
+
 ## Lesson comments and moderation
 
 All endpoints require a bearer token. Reading and posting requires enrollment
@@ -42,13 +44,20 @@ Additional comment operations:
 - `POST /comments/:commentId/report` — report using `SPAM`, `HARASSMENT`, `OFFENSIVE`, or `OTHER`.
 - `GET /comments/:commentId/history` — view the author's revisions and moderation history.
 - `POST /comments/lessons/:lessonId/:commentId/translate` — translate an approved comment to a BCP 47 `targetLanguage`; when omitted, the saved preferred language is used.
+- `GET /comments/captcha/challenge` — issue a short-lived, single-use built-in check when repeated posting triggers the CAPTCHA gate.
 - `GET /comments/moderation/reports` and `PATCH /comments/moderation/reports/:reportId` — review reports.
 
-Translation uses a configured LibreTranslate compatible endpoint
-(`TRANSLATION_API_URL`, optional `TRANSLATION_API_KEY`). Turnstile is required
-after three posting attempts in one minute when `TURNSTILE_SECRET_KEY` and
-`VITE_TURNSTILE_SITE_KEY` are configured; the comment endpoint also limits
-posting attempts. New comments enter moderation. URLs, common profanity,
+Translation works without extra setup. Kannada and Hindi use Bhasini; other
+languages use MyMemory, with LibreTranslate as a fallback. Set
+`TRANSLATION_API_URL` and, if required, `TRANSLATION_API_KEY` to use a private
+LibreTranslate-compatible endpoint instead. `BHASINI_API_KEY` is optional.
+Comment text is sent to the selected translation service, and public providers
+apply their own usage limits. MyMemory documents 5,000 anonymous characters per
+day; setting `TRANSLATION_MYMEMORY_EMAIL` opts into its higher 50,000-character
+limit and sends that contact email with each request. After repeated posting attempts, users
+can complete Cloudflare Turnstile when both Turnstile keys are configured, or a
+signed, expiring, one-use arithmetic check when they are not. The comment
+endpoint also limits posting attempts. New comments enter moderation. URLs, common profanity,
 configured blocked/spam terms, duplicate text, and repeated symbols or emoji
 are rejected automatically. Configure `COMMENT_BLOCKED_TERMS`,
 `COMMENT_SPAM_TERMS`, `COMMENT_EDIT_WINDOW_MINUTES`, and
@@ -115,21 +124,9 @@ deployed backend. The local default remains `http://localhost:5000/api/v1`.
 
 ### Local download-flow fixture
 
-Use the dedicated Cloudinary sample fixture without changing the three seeded
-courses or their lessons. First ensure the exact hostname `res.cloudinary.com`
-is in the local backend `DOWNLOAD_ALLOWED_HOSTS` value, preserving any existing
-entries. Then run `npm run download:test-fixture --workspace=backend -- --create`.
-The command refuses non-local database hosts, validates the sample URL against
-the existing allowlist, creates one published Free course and one lesson only
-when the dedicated title is unused, and never updates a pre-existing course.
-
-Sign in to Vidora, enroll in “Vidora Download Test - Cloudinary Sample MP4”
-through the normal course flow, then use its lesson download button. This uses
-the ordinary authentication, enrollment, subscription, quota, and signed-link
-checks. When finished, `npm run download:test-fixture --workspace=backend --
---cleanup` removes only the exact matching fixture course and its related test
-activity. Cleanup refuses the operation if the course or lesson no longer
-matches the fixture.
+The Cloudinary sample download fixture is now hidden from student-facing course,
+playback, and download endpoints. Its local database fixture script remains
+available for development cleanup; it does not publish a course in the Vidora UI.
 
 ## Billing
 
@@ -182,8 +179,14 @@ geo-IP enrichment is configured with `GEOLOCATION_API_URL`.
 
 ## Calls
 
-Authenticated endpoints under `/calls` create/join rooms, exchange WebRTC
-offer/answer/ICE messages, return room state, and support host controls. The
+Authenticated endpoints under `/calls` create/join rooms, return LiveKit grants
+when LiveKit credentials are configured, or exchange WebRTC offer/answer/ICE
+messages in the P2P fallback, and support host controls. The call lobby lets the
+host create either a one-to-one room (two participants maximum) or a group room.
+LiveKit mode provides adaptive stream selection and dynamic track publishing
+for group calls. Without LiveKit configuration the app uses its WebRTC mesh
+fallback; keep that fallback to small rooms (four participants or fewer), and
+configure TURN for networks that block direct peer connections. The
 current signaling store is process memory; rooms expire after six hours and an
 ended room is retained for up to one minute so participants can receive the end
 signal. Authenticated signal polling renews each participant's in-memory lease.
@@ -223,16 +226,20 @@ authenticated room members. Both this action and the legacy `SCREEN_STATE`
 signal check the room restriction. `CHAT` signals are also rejected server-side
 while participant chat is restricted. Restricting screen sharing stops tracked
 participant shares and sends a stop signal so clients restore camera video.
-Because media is peer-to-peer, a modified client can bypass application-level
-screen-share signaling by sending media directly; strict enforcement against a
-modified client requires a media relay. A configured TURN relay improves
-connectivity across restrictive networks, but no live relay is bundled with
-Vidora. File sharing remains peer-to-peer and is unaffected by the chat restriction; it
-accepts an allowlist of extensions with a 10 MB
-per-file limit; incoming filenames and declared MIME types are checked,
-unfinished transfers expire, and only the five latest files are retained in
-page memory. WebRTC transport security is provided by the browser; the app does
-not implement application-level end-to-end encryption or call recording.
+In P2P mode, a modified client can bypass application-level screen-share
+signaling by sending media directly; strict enforcement against a modified
+client requires a media relay. A configured TURN relay improves connectivity
+across restrictive networks, but no live relay is bundled with Vidora. The
+in-call file panel uploads files encrypted in the browser, with a 10 MB limit;
+the server stores only the encrypted payload. When a full invitation link
+includes the random 256-bit room key,
+the LiveKit client configures its external key provider and explicitly enables
+SDK frame encryption before publishing media. Browsers do not send the URL
+fragment to the server. Guests must use the complete link; keep it private.
+Without the key, LiveKit media is encrypted in transit only. P2P media uses
+browser WebRTC transport encryption. Meeting chat and persistent shared files
+are encrypted in the browser with AES-GCM using the invitation key before they
+are sent to the server. Call recording is not implemented.
 
 ## Video playback
 

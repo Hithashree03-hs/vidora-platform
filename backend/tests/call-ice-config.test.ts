@@ -3,8 +3,13 @@ import express from "express";
 import jwt from "jsonwebtoken";
 import request from "supertest";
 
-const { prismaMock } = vi.hoisted(() => ({ prismaMock: { user: { findUnique: vi.fn() } } }));
-vi.mock("../src/config/prisma.js", () => ({ default: { user: prismaMock.user } }));
+const { prismaMock } = vi.hoisted(() => ({
+  prismaMock: {
+    user: { findUnique: vi.fn() },
+    session: { findUnique: vi.fn(), update: vi.fn() },
+  },
+}));
+vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
 
 import callRoutes from "../src/routes/call.routes.js";
 import { createMeeting } from "../src/services/call.service.js";
@@ -23,6 +28,13 @@ beforeEach(() => {
   delete process.env.TURN_URLS;
   delete process.env.TURN_SHARED_SECRET;
   prismaMock.user.findUnique.mockResolvedValue({ name: "Call participant" });
+  prismaMock.session.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => ({
+    id: where.id,
+    userId: where.id.replace(/^session-for-/, ""),
+    expiresAt: new Date(Date.now() + 3600_000),
+    revokedAt: null,
+    lastSeenAt: new Date(),
+  }));
 });
 
 afterEach(() => {
@@ -37,7 +49,7 @@ afterEach(() => {
 });
 
 function tokenFor(userId: string) {
-  return jwt.sign({}, testJwtSecret, { subject: userId, expiresIn: "5m" });
+  return jwt.sign({ sid: `session-for-${userId}` }, testJwtSecret, { subject: userId, expiresIn: "5m" });
 }
 
 describe("call ICE configuration endpoint", () => {

@@ -1,5 +1,14 @@
 import { CommentReportReason, CommentStatus } from "@prisma/client";
 import prisma from "../config/prisma.js";
+import { detectLanguage, isScriptMismatch } from "./language-detector.service.js";
+import { verifyCommentCaptchaChallenge } from "./comment-captcha.service.js";
+import { inspectCommentContent } from "./commentSafety.js";
+import { getActiveProviderIdentity, translateCommentText } from "./translation.service.js";
+import {
+  createNotificationsForApprovedComment,
+  processNotificationOutbox,
+  recordNotificationOutboxEvents,
+} from "./notification.service.js";
 
 export class CommentAccessError extends Error {
   constructor(message: string, public readonly statusCode: number) {
@@ -9,33 +18,39 @@ export class CommentAccessError extends Error {
 }
 
 export async function isCommentModerator(userId: string): Promise<boolean> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { email: true, role: true },
+  });
+  if (!user) return false;
+
+  if (user.role === "ADMIN") {
+    return true;
+  }
+
   const configured = (process.env.COMMENT_MODERATOR_EMAILS ?? "")
     .split(",")
     .map((email) => email.trim().toLowerCase())
     .filter(Boolean);
-  if (!configured.length) return false;
 
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { email: true },
-  });
-  return Boolean(user && configured.includes(user.email.toLowerCase()));
+  return Boolean(user.email && configured.includes(user.email.toLowerCase()));
 }
 
-async function assertLessonAccess(userId: string, lessonId: string) {
+async function assertLessonAccess(userId: string, lessonId: string, checkModerator = false) {
   const lesson = await prisma.lesson.findFirst({
     where: { id: lessonId, course: { published: true } },
     select: { id: true, courseId: true },
   });
   if (!lesson) throw new CommentAccessError("Lesson not found.", 404);
 
-  const [enrollment, moderator] = await Promise.all([
-    prisma.enrollment.findUnique({
-      where: { userId_courseId: { userId, courseId: lesson.courseId } },
-      select: { id: true },
-    }),
-    isCommentModerator(userId),
-  ]);
+  const enrollment = await prisma.enrollment.findUnique({
+    where: { userId_courseId: { userId, courseId: lesson.courseId } },
+    select: { id: true },
+  });
+  if (enrollment && !checkModerator) {
+    return { lesson, moderator: false };
+  }
+  const moderator = await isCommentModerator(userId);
   if (!enrollment && !moderator) {
     throw new CommentAccessError("Enroll in this course to view or comment.", 403);
   }
@@ -92,6 +107,10 @@ function validateCommentContent(content: string): string {
     (visibleChars.length > 8 && unusualChars.length / visibleChars.length > 0.7)) {
     throw new CommentAccessError("Comment blocked by the safety filter. Remove abusive terms, links, or repeated symbols.", 400);
   }
+  const obfuscatedContent = inspectCommentContent(normalized, { blockedTerms, spamTerms });
+  if (obfuscatedContent.violations.includes("PROFANITY") || obfuscatedContent.violations.includes("SPAM")) {
+    throw new CommentAccessError("Comment blocked by the safety filter. Remove abusive terms, links, or repeated symbols.", 400);
+  }
   return normalized;
 }
 
@@ -106,44 +125,313 @@ async function findMentionedUsers(content: string) {
     : [];
 }
 
-export async function listLessonComments(userId: string, lessonId: string, sort: "newest" | "oldest" | "mostLiked" | "relevant" = "newest") {
-  const { moderator } = await assertLessonAccess(userId, lessonId);
-  const comments = await prisma.comment.findMany({
-    where: {
-      lessonId,
-      AND: [
-        { OR: [
+export async function suggestMentionUsers(
+  userId: string,
+  lessonId: string,
+  query = "",
+  limit = 10,
+) {
+  await assertLessonAccess(userId, lessonId);
+  const lesson = await prisma.lesson.findUnique({
+    where: { id: lessonId },
+    select: { courseId: true },
+  });
+  if (!lesson) {
+    throw new CommentAccessError("Lesson not found.", 404);
+  }
+
+  const configuredModerators = (process.env.COMMENT_MODERATOR_EMAILS ?? "")
+    .split(",")
+    .map((email) => email.trim().toLowerCase())
+    .filter(Boolean);
+
+  const cleanQuery = query.trim().replace(/^@/u, "");
+
+  const accessOr: Array<Record<string, unknown>> = [
+    { enrollments: { some: { courseId: lesson.courseId } } },
+    { role: "ADMIN" },
+  ];
+  if (configuredModerators.length) {
+    accessOr.push({ email: { in: configuredModerators } });
+  }
+
+  const whereConditions: Array<Record<string, unknown>> = [
+    { id: { not: userId } },
+    { OR: accessOr },
+  ];
+
+  if (cleanQuery) {
+    whereConditions.push({
+      OR: [
+        { username: { contains: cleanQuery, mode: "insensitive" } },
+        { name: { contains: cleanQuery, mode: "insensitive" } },
+      ],
+    });
+  }
+
+  const users = await prisma.user.findMany({
+    where: { AND: whereConditions },
+    select: {
+      id: true,
+      name: true,
+      username: true,
+      avatarUrl: true,
+      role: true,
+    },
+    take: limit,
+    orderBy: { username: "asc" },
+  });
+
+  return users.map((u) => ({
+    id: u.id,
+    name: u.name,
+    username: u.username,
+    avatarUrl: u.avatarUrl,
+    isModerator: u.role === "ADMIN" || configuredModerators.includes(u.id),
+  }));
+}
+
+export type CommentSortOrder = "newest" | "oldest" | "mostLiked" | "topLiked" | "relevant";
+
+export interface ListLessonCommentsOptions {
+  sort?: CommentSortOrder;
+  cursor?: string;
+  limit?: number;
+}
+
+export interface EnrichedComment {
+  id: string;
+  content: string;
+  language: string;
+  status: CommentStatus;
+  userId: string;
+  lessonId: string | null;
+  parentId: string | null;
+  editedAt: Date | null;
+  deletedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+  user: {
+    id: string;
+    name: string;
+    username: string;
+    avatarUrl: string | null;
+    location: string | null;
+  };
+  likes: number;
+  dislikes: number;
+  myReaction: "LIKE" | "DISLIKE" | null;
+  hasReported: boolean;
+}
+
+export interface PaginatedCommentsList extends Array<EnrichedComment> {
+  items: EnrichedComment[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  limit: number;
+}
+
+interface DecodedCursor {
+  id: string;
+  sort?: string;
+  createdAt?: string;
+  likes?: number;
+}
+
+function encodeCursor(payload: { id: string; sort: string; createdAt?: Date | string; likes?: number }): string {
+  const data = {
+    id: payload.id,
+    sort: payload.sort,
+    ...(payload.createdAt ? { createdAt: new Date(payload.createdAt).toISOString() } : {}),
+    ...(typeof payload.likes === "number" ? { likes: payload.likes } : {}),
+  };
+  return Buffer.from(JSON.stringify(data), "utf-8").toString("base64url");
+}
+
+function decodeCursor(cursor: string): DecodedCursor {
+  try {
+    const raw = Buffer.from(cursor, "base64url").toString("utf-8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string" || !parsed.id.trim()) {
+      throw new Error("Malformed cursor");
+    }
+    return {
+      id: parsed.id.trim(),
+      sort: typeof parsed.sort === "string" ? parsed.sort : undefined,
+      createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : undefined,
+      likes: typeof parsed.likes === "number" ? parsed.likes : undefined,
+    };
+  } catch {
+    throw new CommentAccessError("Invalid pagination cursor.", 400);
+  }
+}
+
+export async function listLessonComments(
+  userId: string,
+  lessonId: string,
+  optionsOrSort: CommentSortOrder | ListLessonCommentsOptions = "newest",
+): Promise<PaginatedCommentsList> {
+  const options: ListLessonCommentsOptions =
+    typeof optionsOrSort === "string" ? { sort: optionsOrSort } : (optionsOrSort ?? {});
+
+  const rawSort = options.sort ?? "newest";
+  const normalizedSort: CommentSortOrder = rawSort === "topLiked" ? "mostLiked" : rawSort;
+  const limit = Math.min(Math.max(Number(options.limit) || 20, 1), 50);
+  const cursorString = options.cursor?.trim();
+
+  const { moderator } = await assertLessonAccess(userId, lessonId, true);
+
+  let cursorInfo: DecodedCursor | null = null;
+  if (cursorString) {
+    cursorInfo = decodeCursor(cursorString);
+    if (cursorInfo.sort) {
+      const cursorTargetSort = cursorInfo.sort === "topLiked" ? "mostLiked" : cursorInfo.sort;
+      if (cursorTargetSort !== normalizedSort) {
+        throw new CommentAccessError("Pagination cursor does not match the requested sort order.", 400);
+      }
+    }
+    const cursorComment = await prisma.comment.findFirst({
+      where: { id: cursorInfo.id, lessonId },
+      select: { id: true },
+    });
+    if (!cursorComment) {
+      throw new CommentAccessError("Invalid pagination cursor.", 400);
+    }
+  }
+
+  const commentWhere = {
+    lessonId,
+    AND: [
+      {
+        OR: [
           { deletedAt: null },
           { deletedAt: { not: null }, replies: { some: { deletedAt: null } } },
-        ] },
-        ...(moderator ? [] : [{ OR: [{ status: CommentStatus.APPROVED }, { userId }] }]),
-      ],
-    },
-    select: commentSelection,
-    orderBy: { createdAt: sort === "oldest" ? "asc" : "desc" },
-    take: 200,
-  });
-  const ids = comments.map(({ id }) => id);
-  const [reactions, myReactions] = await Promise.all([
-    prisma.commentReaction.groupBy({ by: ["commentId", "type"], where: { commentId: { in: ids } }, _count: { _all: true } }),
-    prisma.commentReaction.findMany({ where: { commentId: { in: ids }, userId }, select: { commentId: true, type: true } }),
-  ]);
-  const counts = new Map<string, { likes: number; dislikes: number }>();
-  for (const row of reactions) {
-    const value = counts.get(row.commentId) ?? { likes: 0, dislikes: 0 };
-    value[row.type === "LIKE" ? "likes" : "dislikes"] = row._count._all;
-    counts.set(row.commentId, value);
+        ],
+      },
+      ...(moderator ? [] : [{ OR: [{ status: CommentStatus.APPROVED }, { userId }] }]),
+    ],
+  };
+
+  let items: EnrichedComment[] = [];
+  let hasMore = false;
+
+  if (normalizedSort === "mostLiked" || normalizedSort === "relevant") {
+    const allComments = await prisma.comment.findMany({
+      where: commentWhere,
+      select: commentSelection,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    });
+
+    const ids = allComments.map(({ id }) => id);
+    const [reactions, myReactions, myReports] = await Promise.all([
+      ids.length
+        ? prisma.commentReaction.groupBy({ by: ["commentId", "type"], where: { commentId: { in: ids } }, _count: { _all: true } })
+        : [],
+      ids.length
+        ? prisma.commentReaction.findMany({ where: { commentId: { in: ids }, userId }, select: { commentId: true, type: true } })
+        : [],
+      ids.length && userId && prisma.commentReport
+        ? prisma.commentReport.findMany({ where: { commentId: { in: ids }, reporterId: userId }, select: { commentId: true } })
+        : [],
+    ]);
+
+    const counts = new Map<string, { likes: number; dislikes: number }>();
+    for (const row of reactions) {
+      const value = counts.get(row.commentId) ?? { likes: 0, dislikes: 0 };
+      value[row.type === "LIKE" ? "likes" : "dislikes"] = row._count._all;
+      counts.set(row.commentId, value);
+    }
+    const mine = new Map(myReactions.map(({ commentId, type }) => [commentId, type]));
+    const reportedIds = new Set(myReports.map(({ commentId }) => commentId));
+
+    const enriched: EnrichedComment[] = allComments.map((comment) => ({
+      ...comment,
+      likes: counts.get(comment.id)?.likes ?? 0,
+      dislikes: counts.get(comment.id)?.dislikes ?? 0,
+      myReaction: (mine.get(comment.id) as "LIKE" | "DISLIKE" | null) ?? null,
+      hasReported: reportedIds.has(comment.id),
+    }));
+
+    if (normalizedSort === "mostLiked") {
+      enriched.sort((a, b) => b.likes - a.likes || b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+    } else {
+      enriched.sort((a, b) => (b.likes * 2 - b.dislikes) - (a.likes * 2 - a.dislikes) || b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+    }
+
+    let startIndex = 0;
+    if (cursorInfo) {
+      const foundIdx = enriched.findIndex((c) => c.id === cursorInfo!.id);
+      if (foundIdx === -1) {
+        throw new CommentAccessError("Invalid pagination cursor.", 400);
+      }
+      startIndex = foundIdx + 1;
+    }
+
+    const pageSlice = enriched.slice(startIndex, startIndex + limit + 1);
+    hasMore = pageSlice.length > limit;
+    items = pageSlice.slice(0, limit);
+  } else {
+    const orderDirection = normalizedSort === "oldest" ? "asc" : "desc";
+    const rawComments = await prisma.comment.findMany({
+      where: commentWhere,
+      select: commentSelection,
+      orderBy: [{ createdAt: orderDirection }, { id: orderDirection }],
+      take: limit + 1,
+      ...(cursorInfo ? { cursor: { id: cursorInfo.id }, skip: 1 } : {}),
+    });
+
+    hasMore = rawComments.length > limit;
+    const pageComments = rawComments.slice(0, limit);
+    const ids = pageComments.map(({ id }) => id);
+
+    const [reactions, myReactions, myReports] = await Promise.all([
+      ids.length
+        ? prisma.commentReaction.groupBy({ by: ["commentId", "type"], where: { commentId: { in: ids } }, _count: { _all: true } })
+        : [],
+      ids.length
+        ? prisma.commentReaction.findMany({ where: { commentId: { in: ids }, userId }, select: { commentId: true, type: true } })
+        : [],
+      ids.length && userId && prisma.commentReport
+        ? prisma.commentReport.findMany({ where: { commentId: { in: ids }, reporterId: userId }, select: { commentId: true } })
+        : [],
+    ]);
+
+    const counts = new Map<string, { likes: number; dislikes: number }>();
+    for (const row of reactions) {
+      const value = counts.get(row.commentId) ?? { likes: 0, dislikes: 0 };
+      value[row.type === "LIKE" ? "likes" : "dislikes"] = row._count._all;
+      counts.set(row.commentId, value);
+    }
+    const mine = new Map(myReactions.map(({ commentId, type }) => [commentId, type]));
+    const reportedIds = new Set(myReports.map(({ commentId }) => commentId));
+
+    items = pageComments.map((comment) => ({
+      ...comment,
+      likes: counts.get(comment.id)?.likes ?? 0,
+      dislikes: counts.get(comment.id)?.dislikes ?? 0,
+      myReaction: (mine.get(comment.id) as "LIKE" | "DISLIKE" | null) ?? null,
+      hasReported: reportedIds.has(comment.id),
+    }));
   }
-  const mine = new Map(myReactions.map(({ commentId, type }) => [commentId, type]));
-  const enriched = comments.map((comment) => ({
-    ...comment,
-    likes: counts.get(comment.id)?.likes ?? 0,
-    dislikes: counts.get(comment.id)?.dislikes ?? 0,
-    myReaction: mine.get(comment.id) ?? null,
-  }));
-  if (sort === "mostLiked") enriched.sort((a, b) => b.likes - a.likes || b.createdAt.getTime() - a.createdAt.getTime());
-  if (sort === "relevant") enriched.sort((a, b) => (b.likes * 2 - b.dislikes) - (a.likes * 2 - a.dislikes) || b.createdAt.getTime() - a.createdAt.getTime());
-  return enriched;
+
+  const nextCursor =
+    hasMore && items.length > 0
+      ? encodeCursor({
+          id: items[items.length - 1].id,
+          sort: rawSort,
+          createdAt: items[items.length - 1].createdAt,
+          likes: items[items.length - 1].likes,
+        })
+      : null;
+
+  const result = Object.assign(items, {
+    items,
+    nextCursor,
+    hasMore,
+    limit,
+  });
+
+  return result as PaginatedCommentsList;
 }
 
 export async function createLessonComment(
@@ -154,28 +442,50 @@ export async function createLessonComment(
   parentId?: string,
   captchaToken?: string,
   captchaRequired = false,
+  captchaChallengeToken?: string,
+  captchaAnswer?: string,
 ) {
   await assertLessonAccess(userId, lessonId);
   const normalized = validateCommentContent(content);
+  const detected = detectLanguage(normalized);
+  let finalLanguage: string = detected;
+  if (language && language !== "und" && language !== "auto") {
+    const trimmedLang = language.trim();
+    if (!/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/u.test(trimmedLang)) {
+      throw new CommentAccessError("Use a valid BCP 47 language tag.", 400);
+    }
+    if (isScriptMismatch(normalized, trimmedLang)) {
+      finalLanguage = detected;
+    } else {
+      finalLanguage = trimmedLang;
+    }
+  }
   const recent = await prisma.comment.findMany({
     where: { userId, createdAt: { gte: new Date(Date.now() - 60_000) } },
     select: { content: true },
     take: 100,
   });
   if (captchaRequired || recent.length >= 3) {
-    const secret = process.env.TURNSTILE_SECRET_KEY;
-    if (!captchaToken) throw new CommentAccessError("CAPTCHA_REQUIRED", 429);
-    if (!secret) throw new CommentAccessError("CAPTCHA_UNAVAILABLE", 503);
-    const form = new URLSearchParams({ secret, response: captchaToken });
-    try {
-      const verification = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
-        method: "POST", body: form, signal: AbortSignal.timeout(8_000),
-      });
-      const result = await verification.json() as { success?: boolean };
-      if (!verification.ok || !result.success) throw new CommentAccessError("CAPTCHA_INVALID", 400);
-    } catch (error) {
-      if (error instanceof CommentAccessError) throw error;
-      throw new CommentAccessError("CAPTCHA verification is temporarily unavailable. Please try again later.", 503);
+    if (captchaChallengeToken) {
+      if (!verifyCommentCaptchaChallenge(userId, captchaChallengeToken, captchaAnswer ?? "")) {
+        throw new CommentAccessError("CAPTCHA_INVALID", 400);
+      }
+    } else if (captchaToken) {
+      const secret = process.env.TURNSTILE_SECRET_KEY;
+      if (!secret) throw new CommentAccessError("CAPTCHA_UNAVAILABLE", 503);
+      const form = new URLSearchParams({ secret, response: captchaToken });
+      try {
+        const verification = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+          method: "POST", body: form, signal: AbortSignal.timeout(8_000),
+        });
+        const result = await verification.json() as { success?: boolean };
+        if (!verification.ok || !result.success) throw new CommentAccessError("CAPTCHA_INVALID", 400);
+      } catch (error) {
+        if (error instanceof CommentAccessError) throw error;
+        throw new CommentAccessError("CAPTCHA verification is temporarily unavailable. Please try again later.", 503);
+      }
+    } else {
+      throw new CommentAccessError("CAPTCHA_REQUIRED", 429);
     }
   }
   const duplicate = await prisma.comment.findMany({
@@ -191,12 +501,15 @@ export async function createLessonComment(
   if (duplicate.some((item) => normalizeForDuplicateCheck(item.content) === normalizeForDuplicateCheck(normalized))) {
     throw new CommentAccessError("This comment was already posted recently.", 409);
   }
+  let resolvedParentId: string | undefined = undefined;
   if (parentId) {
     const parent = await prisma.comment.findFirst({
       where: { id: parentId, lessonId, deletedAt: null },
-      select: { id: true },
+      select: { id: true, parentId: true },
     });
     if (!parent) throw new CommentAccessError("Reply target not found for this lesson.", 404);
+    // Enforce 2-level discussion thread limit: replies to replies flatten to root
+    resolvedParentId = parent.parentId ?? parent.id;
   }
 
   const mentionedUsers = await findMentionedUsers(normalized);
@@ -218,7 +531,12 @@ export async function createLessonComment(
     }
     const comment = await tx.comment.create({
       data: {
-        userId, lessonId, parentId, content: normalized, language, status: CommentStatus.PENDING,
+        userId,
+        lessonId,
+        parentId: resolvedParentId,
+        content: normalized,
+        language: finalLanguage,
+        status: CommentStatus.PENDING,
         ...(mentionedUsers.length ? { mentions: { create: mentionedUsers.map(({ id }) => ({ userId: id })) } } : {}),
       },
       select: commentSelection,
@@ -241,11 +559,24 @@ export async function editLessonComment(userId: string, commentId: string, conte
     throw new CommentAccessError(`Comments can only be edited within ${editWindowMinutes} minutes of posting.`, 403);
   }
   const normalized = validateCommentContent(content);
+  const detected = detectLanguage(normalized);
+  let finalLanguage: string = detected;
+  if (language && language !== "und" && language !== "auto") {
+    const trimmedLang = language.trim();
+    if (!/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/u.test(trimmedLang)) {
+      throw new CommentAccessError("Use a valid BCP 47 language tag.", 400);
+    }
+    if (isScriptMismatch(normalized, trimmedLang)) {
+      finalLanguage = detected;
+    } else {
+      finalLanguage = trimmedLang;
+    }
+  }
   const mentionedUsers = await findMentionedUsers(normalized);
   await prisma.$transaction(async (tx) => {
     const result = await tx.comment.updateMany({
       where: { id: commentId, userId, revisionVersion: comment.revisionVersion },
-      data: { content: normalized, language, editedAt: new Date(), status: CommentStatus.PENDING, revisionVersion: { increment: 1 } },
+      data: { content: normalized, language: finalLanguage, editedAt: new Date(), status: CommentStatus.PENDING, revisionVersion: { increment: 1 } },
     });
     if (result.count !== 1) throw new CommentAccessError("Comment changed while you were editing. Reload and try again.", 409);
     await tx.commentRevision.create({
@@ -272,6 +603,25 @@ export async function setCommentReaction(userId: string, commentId: string, type
   });
 }
 
+export async function removeCommentReaction(userId: string, commentId: string) {
+  const comment = await prisma.comment.findFirst({
+    where: { id: commentId, status: CommentStatus.APPROVED, deletedAt: null },
+    select: { id: true, lessonId: true },
+  });
+  if (!comment) throw new CommentAccessError("Comment not found.", 404);
+  if (!comment.lessonId) throw new CommentAccessError("Comment not found.", 404);
+  await assertLessonAccess(userId, comment.lessonId);
+
+  const deleted = await prisma.commentReaction.deleteMany({
+    where: { commentId, userId },
+  });
+
+  return {
+    commentId,
+    removed: deleted.count > 0,
+  };
+}
+
 export async function reportLessonComment(userId: string, commentId: string, reason: CommentReportReason, details?: string) {
   const comment = await prisma.comment.findFirst({ where: { id: commentId, status: CommentStatus.APPROVED, deletedAt: null }, select: { id: true, userId: true, lessonId: true } });
   if (!comment) throw new CommentAccessError("Comment not found.", 404);
@@ -292,13 +642,17 @@ export async function reportLessonComment(userId: string, commentId: string, rea
   }
 }
 
-export async function listCommentReports(userId: string) {
+export async function listCommentReports(userId: string, filter: CommentModerationFilter = {}) {
   if (!(await isCommentModerator(userId))) throw new CommentAccessError("Moderator access is required.", 403);
   return prisma.commentReport.findMany({
-    where: { status: "OPEN" },
+    where: {
+      status: "OPEN",
+      ...(filter.lessonId ? { comment: { lessonId: filter.lessonId } } : {}),
+      ...(filter.courseId ? { comment: { lesson: { is: { courseId: filter.courseId } } } } : {}),
+    },
     include: {
       reporter: { select: { id: true, name: true, username: true, email: true } },
-      comment: { select: { id: true, content: true, status: true, lesson: { select: { title: true } } } },
+      comment: { select: { id: true, content: true, status: true, lesson: { select: { id: true, title: true, course: { select: { id: true, title: true } } } } } },
     },
     orderBy: { createdAt: "asc" },
     take: 200,
@@ -325,48 +679,158 @@ export async function reviewCommentReport(userId: string, reportId: string, stat
     });
     if (!result.count) throw new CommentAccessError("Open report not found.", 404);
 
-    if (removeComment && !report.comment.deletedAt) {
-      const content = report.comment._count.replies > 0 ? "[hidden by moderation]" : undefined;
-      const moderated = await tx.comment.updateMany({
-        where: { id: report.comment.id, deletedAt: null, revisionVersion: report.comment.revisionVersion },
-        data: {
-          status: CommentStatus.REJECTED,
-          revisionVersion: { increment: 1 },
-          ...(content ? { content, deletedAt: reviewedAt } : {}),
-        },
-      });
-      if (!moderated.count) throw new CommentAccessError("Comment changed while the report was being reviewed. Reload and try again.", 409);
-      if (content) {
+    if (removeComment) {
+      if (!report.comment.deletedAt) {
+        const moderated = await tx.comment.updateMany({
+          where: { id: report.comment.id, deletedAt: null, revisionVersion: report.comment.revisionVersion },
+          data: {
+            status: CommentStatus.REJECTED,
+            deletedAt: reviewedAt,
+            content: "[hidden by moderation]",
+            revisionVersion: { increment: 1 },
+          },
+        });
+        if (!moderated.count) throw new CommentAccessError("Comment changed while the report was being reviewed. Reload and try again.", 409);
         await tx.commentRevision.create({
           data: { commentId: report.comment.id, editorId: userId, content: report.comment.content, language: report.comment.language },
         });
+        await tx.commentModerationAction.create({
+          data: { commentId: report.comment.id, actorId: userId, action: CommentStatus.REJECTED, reason: `Removed after report ${reportId} was reviewed` },
+        });
       }
-      await tx.commentModerationAction.create({
-        data: { commentId: report.comment.id, actorId: userId, action: CommentStatus.REJECTED, reason: `Removed after report ${reportId} was reviewed` },
+
+      // Cascade resolve all other OPEN reports for this comment
+      await tx.commentReport.updateMany({
+        where: {
+          commentId: report.comment.id,
+          id: { not: reportId },
+          status: "OPEN",
+        },
+        data: {
+          status: "RESOLVED",
+          reviewedBy: userId,
+          reviewedAt,
+        },
       });
     }
     return tx.commentReport.findUniqueOrThrow({ where: { id: reportId } });
   });
 }
 
-export async function getCommentHistory(userId: string, commentId: string) {
+export interface CommentHistoryOptions {
+  cursor?: string;
+  limit?: number;
+}
+
+function encodeHistoryCursor(payload: { id: string; createdAt: Date | string }): string {
+  const data = {
+    id: payload.id,
+    createdAt: new Date(payload.createdAt).toISOString(),
+  };
+  return Buffer.from(JSON.stringify(data), "utf-8").toString("base64url");
+}
+
+function decodeHistoryCursor(cursor: string): { id: string; createdAt: string } {
+  try {
+    const raw = Buffer.from(cursor, "base64url").toString("utf-8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string" || !parsed.id.trim() || typeof parsed.createdAt !== "string") {
+      throw new Error("Malformed cursor");
+    }
+    return {
+      id: parsed.id.trim(),
+      createdAt: parsed.createdAt,
+    };
+  } catch {
+    throw new CommentAccessError("Invalid pagination cursor.", 400);
+  }
+}
+
+export async function getCommentHistory(
+  userId: string,
+  commentId: string,
+  options?: CommentHistoryOptions,
+) {
   const comment = await prisma.comment.findUnique({ where: { id: commentId }, select: { id: true, userId: true } });
   if (!comment) throw new CommentAccessError("Comment not found.", 404);
   if (comment.userId !== userId && !(await isCommentModerator(userId))) {
     throw new CommentAccessError("You cannot view this comment's history.", 403);
   }
   const moderator = await isCommentModerator(userId);
-  const [revisions, moderationActions, reports] = await Promise.all([
+
+  if (!options) {
+    const [revisions, moderationActions, reports] = await Promise.all([
+      prisma.commentRevision.findMany({
+        where: { commentId },
+        orderBy: { createdAt: "asc" },
+        include: { editor: { select: { id: true, name: true, username: true } } },
+      }),
+      prisma.commentModerationAction.findMany({
+        where: { commentId },
+        orderBy: { createdAt: "asc" },
+        include: { actor: { select: { name: true } } },
+      }),
+      moderator && prisma.commentReport
+        ? prisma.commentReport.findMany({ where: { commentId }, orderBy: { createdAt: "asc" } })
+        : Promise.resolve([]),
+    ]);
+    return { revisions, moderationActions, reports };
+  }
+
+  const limit = Math.min(Math.max(Number(options.limit) || 20, 1), 50);
+  let cursorInfo: { id: string; createdAt: string } | null = null;
+  if (options.cursor?.trim()) {
+    cursorInfo = decodeHistoryCursor(options.cursor.trim());
+    const cursorRevision = await prisma.commentRevision.findFirst({
+      where: { id: cursorInfo.id, commentId },
+      select: { id: true },
+    });
+    if (!cursorRevision) {
+      throw new CommentAccessError("Invalid pagination cursor.", 400);
+    }
+  }
+
+  const [rawRevisions, moderationActions, reports] = await Promise.all([
     prisma.commentRevision.findMany({
-      where: { commentId }, orderBy: { createdAt: "asc" },
+      where: { commentId },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: limit + 1,
+      ...(cursorInfo ? { cursor: { id: cursorInfo.id }, skip: 1 } : {}),
       include: { editor: { select: { id: true, name: true, username: true } } },
     }),
-    prisma.commentModerationAction.findMany({ where: { commentId }, orderBy: { createdAt: "asc" }, include: { actor: { select: { name: true } } } }),
-    moderator
-      ? prisma.commentReport.findMany({ where: { commentId }, orderBy: { createdAt: "asc" } })
+    prisma.commentModerationAction.findMany({
+      where: { commentId },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: 50,
+      include: { actor: { select: { name: true } } },
+    }),
+    moderator && prisma.commentReport
+      ? prisma.commentReport.findMany({
+          where: { commentId },
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+          take: 50,
+        })
       : Promise.resolve([]),
   ]);
-  return { revisions, moderationActions, reports };
+
+  const hasMore = rawRevisions.length > limit;
+  const revisions = rawRevisions.slice(0, limit);
+  const nextCursor =
+    hasMore && revisions.length > 0
+      ? encodeHistoryCursor({
+          id: revisions[revisions.length - 1].id,
+          createdAt: revisions[revisions.length - 1].createdAt,
+        })
+      : null;
+
+  return {
+    revisions,
+    moderationActions,
+    reports,
+    nextCursor,
+    hasMore,
+    limit,
+  };
 }
 
 export async function deleteLessonComment(userId: string, commentId: string) {
@@ -409,12 +873,27 @@ export async function deleteLessonComment(userId: string, commentId: string) {
   return { id: commentId };
 }
 
-export async function listPendingComments(userId: string) {
+export type CommentModerationFilter = {
+  lessonId?: string;
+  courseId?: string;
+};
+
+function moderationCommentFilter(filter: CommentModerationFilter) {
+  if (filter.lessonId) return { lessonId: filter.lessonId };
+  if (filter.courseId) return { lesson: { is: { courseId: filter.courseId } } };
+  return {};
+}
+
+export async function listPendingComments(userId: string, filter: CommentModerationFilter = {}) {
   if (!(await isCommentModerator(userId))) {
     throw new CommentAccessError("Moderator access is required.", 403);
   }
   return prisma.comment.findMany({
-    where: { status: CommentStatus.PENDING, lessonId: { not: null } },
+    where: {
+      status: CommentStatus.PENDING,
+      lessonId: { not: null },
+      ...moderationCommentFilter(filter),
+    },
     select: {
       ...commentSelection,
       lesson: { select: { id: true, title: true, course: { select: { title: true } } } },
@@ -432,8 +911,22 @@ export async function moderateComment(
   if (!(await isCommentModerator(userId))) {
     throw new CommentAccessError("Moderator access is required.", 403);
   }
-  return prisma.$transaction(async (tx) => {
-    const existing = await tx.comment.findUnique({ where: { id: commentId }, select: { id: true, content: true, language: true, revisionVersion: true, _count: { select: { replies: true } } } });
+  const moderated = await prisma.$transaction(async (tx) => {
+    const existing = await tx.comment.findUnique({
+      where: { id: commentId },
+      select: {
+        id: true,
+        content: true,
+        language: true,
+        revisionVersion: true,
+        userId: true,
+        lessonId: true,
+        parentId: true,
+        _count: { select: { replies: true } },
+        mentions: { select: { userId: true } },
+        parent: { select: { id: true, userId: true } },
+      },
+    });
     if (!existing) throw new CommentAccessError("Comment not found.", 404);
     const content = status === "REJECTED" && existing._count.replies > 0 ? "[hidden by moderation]" : undefined;
     const updated = await tx.comment.updateMany({
@@ -455,8 +948,23 @@ export async function moderateComment(
       });
     }
     await tx.commentModerationAction.create({ data: { commentId, actorId: userId, action: status } });
+
+    // Durable Transactional Outbox: Record notification events within the same atomic transaction
+    if (status === "APPROVED") {
+      await recordNotificationOutboxEvents(tx, existing);
+    }
+
     return tx.comment.findUniqueOrThrow({ where: { id: commentId }, select: commentSelection });
   });
+
+  if (status === "APPROVED") {
+    // Immediate outbox processing attempt; failure is non-fatal and will be retried
+    await processNotificationOutbox().catch((err) => {
+      console.error("Immediate notification outbox processing error:", err);
+    });
+  }
+
+  return moderated;
 }
 
 export async function getCommentTranslation(
@@ -467,8 +975,16 @@ export async function getCommentTranslation(
 ) {
   await assertLessonAccess(userId, lessonId);
   const comment = await prisma.comment.findFirst({
-    where: { id: commentId, lessonId, status: CommentStatus.APPROVED, deletedAt: null },
-    select: { content: true, language: true },
+    where: {
+      id: commentId,
+      lessonId,
+      deletedAt: null,
+      OR: [
+        { status: CommentStatus.APPROVED },
+        { status: CommentStatus.PENDING, userId },
+      ],
+    },
+    select: { id: true, content: true, language: true, revisionVersion: true },
   });
   if (!comment) throw new CommentAccessError("Comment not found.", 404);
 
@@ -476,32 +992,71 @@ export async function getCommentTranslation(
     ? null
     : await prisma.user.findUnique({ where: { id: userId }, select: { preferredLanguage: true } });
   const targetLanguage = requestedTargetLanguage ?? preference?.preferredLanguage ?? "en";
-  if (targetLanguage === "und" || !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/u.test(targetLanguage)) {
-    throw new CommentAccessError("Choose a valid target language for translation.", 400);
-  }
-  const endpoint = process.env.TRANSLATION_API_URL;
-  if (!endpoint) throw new CommentAccessError("Translation service is not configured.", 503);
-  try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(process.env.TRANSLATION_API_KEY ? { "X-API-Key": process.env.TRANSLATION_API_KEY } : {}),
+
+  const providerIdentity = getActiveProviderIdentity();
+
+  // Check persistent database translation cache first with source language, revision and provider isolation
+  const cached = await prisma.commentTranslation.findUnique({
+    where: {
+      commentId_revisionVersion_sourceLanguage_targetLanguage_provider: {
+        commentId: comment.id,
+        revisionVersion: comment.revisionVersion,
+        sourceLanguage: comment.language,
+        targetLanguage,
+        provider: providerIdentity,
       },
-      body: JSON.stringify({
-        q: comment.content,
-        source: comment.language === "und" ? "auto" : comment.language,
-        target: targetLanguage,
-        format: "text",
-        ...(process.env.TRANSLATION_API_KEY ? { api_key: process.env.TRANSLATION_API_KEY } : {}),
-      }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!response.ok) throw new Error(`Translation provider returned ${response.status}`);
-    const result = await response.json() as { translatedText?: unknown };
-    if (typeof result.translatedText !== "string" || !result.translatedText.trim()) throw new Error("Translation response is empty");
-    return { translatedText: result.translatedText, sourceLanguage: comment.language, targetLanguage };
-  } catch {
-    throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
+    },
+  });
+
+  if (cached && cached.expiresAt > new Date()) {
+    return {
+      translatedText: cached.translatedText,
+      sourceLanguage: cached.sourceLanguage,
+      targetLanguage: cached.targetLanguage,
+      fromCache: true,
+    };
   }
+
+  const result = await translateCommentText(comment.content, targetLanguage, comment.language);
+
+  // Persist successful translation in database cache with configurable TTL (default 30 days)
+  const ttlDays = Math.max(1, Number(process.env.TRANSLATION_CACHE_TTL_DAYS) || 30);
+  const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60_000);
+
+  try {
+    await prisma.commentTranslation.upsert({
+      where: {
+        commentId_revisionVersion_sourceLanguage_targetLanguage_provider: {
+          commentId: comment.id,
+          revisionVersion: comment.revisionVersion,
+          sourceLanguage: comment.language,
+          targetLanguage: result.targetLanguage,
+          provider: providerIdentity,
+        },
+      },
+      create: {
+        commentId: comment.id,
+        revisionVersion: comment.revisionVersion,
+        sourceLanguage: comment.language,
+        targetLanguage: result.targetLanguage,
+        translatedText: result.translatedText,
+        provider: providerIdentity,
+        expiresAt,
+      },
+      update: {
+        translatedText: result.translatedText,
+        sourceLanguage: comment.language,
+        provider: providerIdentity,
+        expiresAt,
+      },
+    });
+  } catch (error) {
+    console.error("Failed to persist translation cache:", error);
+  }
+
+  return {
+    translatedText: result.translatedText,
+    sourceLanguage: comment.language,
+    targetLanguage: result.targetLanguage,
+  };
 }

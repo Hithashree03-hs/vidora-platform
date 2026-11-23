@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { createYouTubeEmbedUrl, createYouTubePlayerConfig, getYouTubeVideoId } from "./youtube";
+import {
+  createYouTubeEmbedUrl,
+  createYouTubePlayerConfig,
+  getYouTubeVideoId,
+  isVerifiedMatchingYouTubeVideo,
+} from "./youtube";
 
 describe("YouTube lesson URLs", () => {
   it.each([
@@ -48,5 +53,20 @@ describe("YouTube lesson URLs", () => {
 
   it("does not classify YouTube videos as downloadable MP4 media", () => {
     expect(getYouTubeVideoId("https://youtu.be/2QQQtiFwXjU")).toBe("2QQQtiFwXjU");
+  });
+
+  it("verifies and rejects unverified third-party YouTube videos", () => {
+    // Unverified seeded third-party IDs must return false
+    expect(isVerifiedMatchingYouTubeVideo("cmv58nsd50006zjykomn4mltm", "PkZNo7MFNFg")).toBe(false);
+    expect(isVerifiedMatchingYouTubeVideo("cmv58nsd50004zjyk0woo53aw", "3n_V2ckQSUA")).toBe(false);
+    expect(isVerifiedMatchingYouTubeVideo("cmv58nsd50005zjykeil77y0w", "a_iQb1lnAEQ")).toBe(false);
+
+    // Respects backend verification flag when provided
+    expect(isVerifiedMatchingYouTubeVideo("any-id", "any-yt-id", true)).toBe(true);
+    expect(isVerifiedMatchingYouTubeVideo("any-id", "any-yt-id", false)).toBe(false);
+
+    // Null/empty checks
+    expect(isVerifiedMatchingYouTubeVideo(null, "PkZNo7MFNFg")).toBe(false);
+    expect(isVerifiedMatchingYouTubeVideo("lesson-1", null)).toBe(false);
   });
 });

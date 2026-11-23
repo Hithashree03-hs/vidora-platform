@@ -1,0 +1,91 @@
+WEBVTT
+
+NOTE Narration captions aligned to the audio for Python Programming Masterclass — Working with Files
+
+1
+00:00:00.323 --> 00:00:02.686
+Welcome to Working with Files in Python!
+
+2
+00:00:03.733 --> 00:00:07.402
+In this lesson, we will master persistent file operations.
+
+3
+00:00:08.454 --> 00:00:14.454
+You will learn how to safely read and write text files using context
+
+4
+00:00:14.454 --> 00:00:18.145
+managers, process structured JSON configurations, and handle I/O
+
+5
+00:00:18.145 --> 00:00:19.068
+exceptions reliably.
+
+6
+00:00:20.685 --> 00:00:24.389
+When working with files on disk, safety is paramount.
+
+7
+00:00:25.462 --> 00:00:30.006
+The with statement acts as a context manager, automatically closing the
+
+8
+00:00:30.006 --> 00:00:34.963
+file handle the moment execution exits the block, even if an unexpected
+
+9
+00:00:34.963 --> 00:00:35.789
+error occurs.
+
+10
+00:00:37.363 --> 00:00:42.162
+Most web APIs and applications store structured data using JSON.
+
+11
+00:00:43.224 --> 00:00:47.650
+Python's built-in json module makes serializing Python dictionaries to
+
+12
+00:00:47.650 --> 00:00:53.059
+disk and deserializing JSON files back into native data structures simple,
+
+13
+00:00:53.059 --> 00:00:54.535
+safe, and fast.
+
+14
+00:00:56.122 --> 00:00:58.800
+Real-world file systems are unpredictable.
+
+15
+00:00:59.857 --> 00:01:04.563
+By combining the modern pathlib library with targeted exception handling
+
+16
+00:01:04.563 --> 00:01:08.798
+for FileNotFoundError and JSON decoding errors, your applications remain
+
+17
+00:01:08.798 --> 00:01:11.621
+resilient and never crash in production.
+
+18
+00:01:13.205 --> 00:01:17.340
+Congratulations on completing the Python Programming Masterclass!
+
+19
+00:01:18.397 --> 00:01:24.074
+You now possess a solid grasp of Python syntax, data structures, and
+
+20
+00:01:24.074 --> 00:01:25.966
+persistent file I/O operations.
+
+21
+00:01:26.989 --> 00:01:32.365
+Keep writing code, and enjoy your journey building powerful applications
+
+22
+00:01:32.365 --> 00:01:33.440
+with Vidora!

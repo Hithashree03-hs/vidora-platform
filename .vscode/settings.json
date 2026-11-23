@@ -1,0 +1,5 @@
+{
+  "terminal.integrated.env.windows": {
+    "PATH": "${env:LOCALAPPDATA}\\Programs\\node-v22.23.5-win-x64;${env:PATH}"
+  }
+}

@@ -1,6 +1,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { API_BASE_URL } from "./services/api";
+import ForgotPasswordPage from "./pages/ForgotPasswordPage";
 
 type AuthUser = {
   id: string;
@@ -34,8 +35,16 @@ type Props = {
   }) => void;
 };
 
+type AuthMode = "login" | "register" | "forgot-password";
+
+function getAuthModeFromLocation(): AuthMode {
+  return typeof window !== "undefined" && window.location.pathname.replace(/\/+$/u, "") === "/forgot-password"
+    ? "forgot-password"
+    : "login";
+}
+
 export default function AuthScreen({ onAuthenticated }: Props) {
-  const [mode, setMode] = useState<"login" | "register">("login");
+  const [mode, setMode] = useState<AuthMode>(getAuthModeFromLocation);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -46,6 +55,27 @@ export default function AuthScreen({ onAuthenticated }: Props) {
   const [resendSeconds, setResendSeconds] = useState(0);
   const [otp, setOtp] = useState("");
   const [trustDevice, setTrustDevice] = useState(true);
+
+  function navigateToAuthMode(nextMode: AuthMode) {
+    const path = nextMode === "forgot-password" ? "/forgot-password" : "/login";
+    if (typeof window !== "undefined") {
+      const nextUrl = `${path}${window.location.search}${window.location.hash}`;
+      if (window.location.pathname !== path) {
+        window.history.pushState({ vidoraAuthPage: true }, "", nextUrl);
+      }
+    }
+    setMode(nextMode);
+  }
+
+  useEffect(() => {
+    const syncAuthPage = () => {
+      setMode(getAuthModeFromLocation());
+      setError("");
+      setNotice("");
+    };
+    window.addEventListener("popstate", syncAuthPage);
+    return () => window.removeEventListener("popstate", syncAuthPage);
+  }, []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -128,6 +158,25 @@ export default function AuthScreen({ onAuthenticated }: Props) {
     return () => window.clearInterval(timer);
   }, [challenge]);
 
+  if (mode === "forgot-password") {
+    return (
+      <ForgotPasswordPage
+        onBackToLogin={() => {
+          navigateToAuthMode("login");
+          setError("");
+          setNotice("");
+        }}
+        onPasswordResetSuccess={(resetEmail) => {
+          navigateToAuthMode("login");
+          setEmail(resetEmail);
+          setPassword("");
+          setError("");
+          setNotice("Password has been reset successfully. Please sign in with your new password.");
+        }}
+      />
+    );
+  }
+
   return (
     <main className="auth-page">
       <section className="auth-card">
@@ -192,6 +241,22 @@ export default function AuthScreen({ onAuthenticated }: Props) {
               required
             />
           </label>}
+
+          {mode === "login" && !challenge && (
+            <div className="auth-forgot-row">
+              <button
+                type="button"
+                className="auth-forgot-link"
+                onClick={() => {
+                  navigateToAuthMode("forgot-password");
+                  setError("");
+                  setNotice("");
+                }}
+              >
+                Forgot Password?
+              </button>
+            </div>
+          )}
 
           {challenge && <>
             <p>Enter the 6 digit code sent to {challenge.emailHint}.</p>

@@ -1,10 +1,59 @@
 import { createHmac, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import jwt from "jsonwebtoken";
 import prisma from "../config/prisma.js";
 
-type Participant = { userId: string; name: string; joinedAt: string; handRaised: boolean; muted: boolean; cameraOff: boolean };
-type Signal = { seq: number; fromUserId: string; toUserId: string; kind: string; payload: unknown; createdAt: string };
-type ChatMessage = { id: string; userId: string; name: string; text: string; createdAt: string };
-type Room = { id: string; title: string; hostId: string; createdAt: number; locked: boolean; ended: boolean; endedAt: number | null; removedUsers: Set<string>; coHostUserIds: Set<string>; chatRestricted: boolean; screenSharingRestricted: boolean; screenSharingUsers: Set<string>; participants: Map<string, Participant>; lastSeenAt: Map<string, number>; signals: Signal[]; chat: ChatMessage[]; seq: number };
+export type Participant = {
+  userId: string;
+  name: string;
+  joinedAt: string;
+  handRaised: boolean;
+  muted: boolean;
+  cameraOff: boolean;
+  role?: "HOST" | "CO_HOST" | "PARTICIPANT";
+};
+
+export type Signal = {
+  seq: number;
+  fromUserId: string;
+  toUserId: string;
+  kind: string;
+  payload: unknown;
+  createdAt: string;
+};
+
+export type ChatMessage = {
+  id: string;
+  userId: string;
+  name: string;
+  text: string;
+  createdAt: string;
+};
+
+export type Room = {
+  id: string; // meeting code
+  dbId?: string; // database CUID
+  title: string;
+  description?: string | null;
+  hostId: string;
+  createdAt: number;
+  locked: boolean;
+  ended: boolean;
+  endedAt: number | null;
+  maxParticipants: number;
+  removedUsers: Set<string>;
+  coHostUserIds: Set<string>;
+  chatRestricted: boolean;
+  screenSharingRestricted: boolean;
+  screenSharingUsers: Set<string>;
+  participants: Map<string, Participant>;
+  lastSeenAt: Map<string, number>;
+  signals: Signal[];
+  chat: ChatMessage[];
+  seq: number;
+};
+
 const rooms = new Map<string, Room>();
 const ROOM_LIFETIME_MS = 6 * 60 * 60_000;
 const ENDED_ROOM_GRACE_MS = 60_000;
@@ -12,7 +61,44 @@ const DEFAULT_PARTICIPANT_TIMEOUT_MS = 60_000;
 const MIN_PARTICIPANT_TIMEOUT_MS = 30_000;
 const TURN_CREDENTIAL_TTL_SECONDS = 60 * 60;
 
-function participantTimeoutMs() {
+const participantLastReaction = new Map<string, number>();
+export const ALLOWED_REACTION_EMOJIS = new Set(["❤️", "👍", "👏", "🎉", "🔥", "😂"]);
+export const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const ENCRYPTED_CHAT_PREFIX = "enc:v1:";
+const ENCRYPTED_FILE_MAGIC = Buffer.from([0x56, 0x44, 0x46, 0x31]); // VDF1
+
+function isEncryptedMeetingChat(text: string): boolean {
+  if (!text.startsWith(ENCRYPTED_CHAT_PREFIX)) return false;
+  const ciphertext = text.slice(ENCRYPTED_CHAT_PREFIX.length);
+  return ciphertext.length >= 39 && /^[A-Za-z0-9_-]+$/u.test(ciphertext);
+}
+
+export const DANGEROUS_EXTENSIONS = new Set([
+  ".exe", ".bat", ".cmd", ".sh", ".scr", ".msi", ".vbs", ".ps1", ".com",
+  ".jar", ".pif", ".reg", ".hta", ".vbe", ".cpl", ".wsf", ".action", ".apk",
+  ".app", ".bin", ".command", ".csh", ".gadget", ".inf1", ".ins", ".inx",
+  ".ipa", ".isu", ".job", ".jse", ".ksh", ".lnk", ".msc", ".msp", ".mst",
+  ".osx", ".out", ".paf", ".prg", ".rgs", ".sct", ".u3p", ".vb", ".vbscript",
+  ".workflow", ".ws", ".wsc", ".wsh",
+]);
+
+export const DANGEROUS_MIMES = new Set([
+  "application/x-msdownload",
+  "application/x-sh",
+  "application/x-bat",
+  "application/x-dosexec",
+  "application/x-executable",
+  "application/x-msdos-program",
+  "application/x-pie-executable",
+]);
+
+export function sanitizeFileName(rawName: string): string {
+  const base = path.basename(rawName).trim();
+  const cleaned = base.replace(/[\p{Cc}<>:"/\\|?*]/gu, "_").trim();
+  return cleaned.slice(0, 200) || "shared-file";
+}
+
+function participantTimeoutMs(): number {
   const configured = Number(process.env.CALL_PARTICIPANT_TIMEOUT_MS);
   return Number.isSafeInteger(configured) && configured >= MIN_PARTICIPANT_TIMEOUT_MS && configured <= ROOM_LIFETIME_MS
     ? configured
@@ -20,7 +106,28 @@ function participantTimeoutMs() {
 }
 
 export class CallError extends Error {
-  constructor(message: string, public readonly statusCode: number) { super(message); this.name = "CallError"; }
+  constructor(message: string, public readonly statusCode: number) {
+    super(message);
+    this.name = "CallError";
+  }
+}
+
+export type CallSignalListener = (roomId: string, signal: Signal) => void;
+let callSignalListener: CallSignalListener | null = null;
+
+export function onCallSignal(listener: CallSignalListener | null) {
+  callSignalListener = listener;
+}
+
+function emitSignal(room: Room, signal: Signal) {
+  room.signals.push(signal);
+  if (callSignalListener) {
+    try {
+      callSignalListener(room.id, signal);
+    } catch {
+      // Best-effort push to WebSocket clients
+    }
+  }
 }
 
 function cleanupRooms(now = Date.now()) {
@@ -37,40 +144,177 @@ function cleanupRooms(now = Date.now()) {
       room.coHostUserIds.delete(userId);
       room.screenSharingUsers.delete(userId);
       broadcast(room, userId, "PARTICIPANT_LEFT", { userId, reason: "STALE" });
-      transferHost(room, userId);
+      void transferHost(room, userId);
     }
   }
 }
 
-function roomOrThrow(id: string) {
+async function resolveRoom(id: string): Promise<Room> {
   cleanupRooms();
-  const room = rooms.get(id);
+  const normalizedCode = id.trim().toUpperCase();
+  let room = rooms.get(normalizedCode);
+  if (room) return room;
+
+  // Attempt to restore active room from database
+  if (prisma?.meeting?.findFirst) {
+    try {
+      const dbMeeting = await prisma.meeting.findFirst({
+        where: {
+          OR: [{ code: normalizedCode }, { id: normalizedCode }],
+        },
+        include: {
+          participants: {
+            include: { user: { select: { id: true, name: true } } },
+          },
+          chats: {
+            include: { user: { select: { id: true, name: true } } },
+            orderBy: { createdAt: "asc" },
+            take: 200,
+          },
+        },
+      });
+
+      if (dbMeeting) {
+        const isEnded = dbMeeting.status === "ENDED" || dbMeeting.status === "CANCELLED";
+        const coHosts = new Set<string>();
+        const removed = new Set<string>();
+        const participants = new Map<string, Participant>();
+        const lastSeen = new Map<string, number>();
+        const now = Date.now();
+
+        for (const p of dbMeeting.participants) {
+          if (p.isRemoved) {
+            removed.add(p.userId);
+            continue;
+          }
+          if (p.role === "CO_HOST") coHosts.add(p.userId);
+          if (!p.leftAt && !isEnded) {
+            participants.set(p.userId, {
+              userId: p.userId,
+              name: p.user.name,
+              joinedAt: p.joinedAt.toISOString(),
+              handRaised: p.isHandRaised,
+              muted: p.isMuted,
+              cameraOff: p.isCameraOff,
+              role: p.role,
+            });
+            lastSeen.set(p.userId, now);
+          }
+        }
+
+        const restoredChats: ChatMessage[] = (dbMeeting.chats || []).map((c) => ({
+          id: c.id,
+          userId: c.userId,
+          name: c.user?.name || "Participant",
+          text: c.text,
+          createdAt: c.createdAt.toISOString(),
+        }));
+
+        room = {
+          id: dbMeeting.code,
+          dbId: dbMeeting.id,
+          title: dbMeeting.title,
+          description: dbMeeting.description,
+          hostId: dbMeeting.hostId,
+          createdAt: dbMeeting.createdAt.getTime(),
+          locked: dbMeeting.isLocked,
+          ended: isEnded,
+          endedAt: dbMeeting.endedAt ? dbMeeting.endedAt.getTime() : null,
+          maxParticipants: dbMeeting.maxParticipants,
+          removedUsers: removed,
+          coHostUserIds: coHosts,
+          chatRestricted: dbMeeting.chatRestricted,
+          screenSharingRestricted: dbMeeting.screenShareRestricted,
+          screenSharingUsers: new Set(),
+          participants,
+          lastSeenAt: lastSeen,
+          signals: [],
+          chat: restoredChats,
+          seq: 0,
+        };
+        rooms.set(dbMeeting.code, room);
+        return room;
+      }
+    } catch {
+      // Ignore database restoration error and fallback to throwing
+    }
+  }
+
+  throw new CallError("Meeting not found or expired.", 404);
+}
+
+function roomOrThrow(id: string): Room {
+  cleanupRooms();
+  const normalizedCode = id.trim().toUpperCase();
+  const room = rooms.get(normalizedCode);
   if (!room) {
-    rooms.delete(id);
     throw new CallError("Meeting not found or expired.", 404);
   }
   return room;
 }
 
-function participantOrThrow(room: Room, userId: string) {
+function participantOrThrow(room: Room, userId: string): Participant {
   const participant = room.participants.get(userId);
   if (!participant) throw new CallError("Join this meeting first.", 403);
   room.lastSeenAt.set(userId, Date.now());
   return participant;
 }
 
-function participantList(room: Room) { return [...room.participants.values()]; }
-function isModerator(room: Room, userId: string) { return room.hostId === userId || room.coHostUserIds.has(userId); }
-function controlState(room: Room) {
-  return { locked: room.locked, chatRestricted: room.chatRestricted, screenSharingRestricted: room.screenSharingRestricted, coHostUserIds: [...room.coHostUserIds], screenSharingUserIds: [...room.screenSharingUsers] };
+function participantList(room: Room): Participant[] {
+  return [...room.participants.values()];
 }
 
-function transferHost(room: Room, departingUserId: string) {
+function isModerator(room: Room, userId: string): boolean {
+  return room.hostId === userId || room.coHostUserIds.has(userId);
+}
+
+function controlState(room: Room) {
+  return {
+    locked: room.locked,
+    chatRestricted: room.chatRestricted,
+    screenSharingRestricted: room.screenSharingRestricted,
+    coHostUserIds: [...room.coHostUserIds],
+    screenSharingUserIds: [...room.screenSharingUsers],
+  };
+}
+
+function broadcast(room: Room, fromUserId: string, kind: string, payload: unknown) {
+  for (const toUserId of room.participants.keys()) {
+    if (toUserId === fromUserId) continue;
+    emitSignal(room, {
+      seq: ++room.seq,
+      fromUserId,
+      toUserId,
+      kind,
+      payload,
+      createdAt: new Date().toISOString(),
+    });
+  }
+}
+
+async function transferHost(room: Room, departingUserId: string) {
   if (room.hostId !== departingUserId || !room.participants.size) return;
   const nextHostId = [...room.participants.keys()].find((userId) => room.coHostUserIds.has(userId))
     ?? room.participants.keys().next().value as string;
   room.hostId = nextHostId;
   room.coHostUserIds.delete(nextHostId);
+
+  // Update in database
+  if (room.dbId && prisma?.meeting?.update) {
+    try {
+      await prisma.meeting.update({
+        where: { id: room.dbId },
+        data: { hostId: nextHostId },
+      });
+      await prisma.meetingParticipant.updateMany({
+        where: { meetingId: room.dbId, userId: nextHostId },
+        data: { role: "HOST" },
+      });
+    } catch {
+      // Best-effort DB persistence
+    }
+  }
+
   broadcast(room, departingUserId, "HOST_CHANGED", { hostId: nextHostId });
 }
 
@@ -82,83 +326,801 @@ function setScreenShareState(room: Room, userId: string, sharing: boolean) {
   else room.screenSharingUsers.delete(userId);
   for (const toUserId of room.participants.keys()) {
     if (toUserId === userId) continue;
-    room.signals.push({ seq: ++room.seq, fromUserId: userId, toUserId, kind: "SCREEN_STATE", payload: { userId, sharing }, createdAt: new Date().toISOString() });
+    emitSignal(room, {
+      seq: ++room.seq,
+      fromUserId: userId,
+      toUserId,
+      kind: "SCREEN_STATE",
+      payload: { userId, sharing },
+      createdAt: new Date().toISOString(),
+    });
   }
   return { sharing, ...controlState(room) };
 }
 
-export async function createMeeting(userId: string, title: string) {
+export function generateMeetingCode(): string {
+  return randomUUID().replace(/-/gu, "").slice(0, 12).toUpperCase();
+}
+
+export function buildMeetingInvitationLink(code: string): string {
+  const base = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/u, "");
+  return `${base}/?meeting=${encodeURIComponent(code)}`;
+}
+
+// ─── Public API Service Functions ───────────────────────────────────────────
+
+export interface CreateMeetingInput {
+  title?: string;
+  description?: string;
+  type?: "ONE_TO_ONE" | "GROUP";
+  maxParticipants?: number;
+}
+
+export async function createMeeting(
+  userId: string,
+  titleOrInput: string | CreateMeetingInput = "Vidora meeting",
+) {
   cleanupRooms();
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { name: true } });
+
+  const title = typeof titleOrInput === "string"
+    ? titleOrInput.trim() || "Vidora meeting"
+    : (titleOrInput.title?.trim() || "Vidora meeting");
+  const description = typeof titleOrInput === "object" ? titleOrInput.description?.trim() : undefined;
+  const type = typeof titleOrInput === "object" && titleOrInput.type === "ONE_TO_ONE" ? "ONE_TO_ONE" : "GROUP";
+  const maxParticipants = typeof titleOrInput === "object" && Number.isInteger(titleOrInput.maxParticipants) && (titleOrInput.maxParticipants ?? 0) > 0
+    ? Math.min(100, titleOrInput.maxParticipants!)
+    : (type === "ONE_TO_ONE" ? 2 : 50);
+
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, name: true, username: true },
+  });
   if (!user) throw new CallError("User not found.", 404);
-  const id = randomUUID().replace(/-/gu, "").slice(0, 12).toUpperCase();
-  const participant: Participant = { userId, name: user.name, joinedAt: new Date().toISOString(), handRaised: false, muted: false, cameraOff: false };
+
+  const code = generateMeetingCode();
   const now = Date.now();
-  const room: Room = { id, title, hostId: userId, createdAt: now, locked: false, ended: false, endedAt: null, removedUsers: new Set(), coHostUserIds: new Set(), chatRestricted: false, screenSharingRestricted: false, screenSharingUsers: new Set(), participants: new Map([[userId, participant]]), lastSeenAt: new Map([[userId, now]]), signals: [], chat: [], seq: 0 };
-  rooms.set(id, room);
-  return { id, title, hostId: userId, startedAt: room.createdAt, participants: participantList(room), host: true, ...controlState(room), signalCursor: room.seq };
+  let dbId: string | undefined;
+
+  // Persist in database
+  if (prisma?.meeting?.create) {
+    try {
+      const dbMeeting = await prisma.meeting.create({
+        data: {
+          code,
+          title,
+          description,
+          hostId: userId,
+          type,
+          status: "ACTIVE",
+          maxParticipants,
+          participants: {
+            create: {
+              userId,
+              role: "HOST",
+            },
+          },
+        },
+      });
+      dbId = dbMeeting.id;
+    } catch {
+      // In mock environments where only prisma.user is mocked, continue with memory
+    }
+  }
+
+  const participant: Participant = {
+    userId,
+    name: user.name,
+    joinedAt: new Date().toISOString(),
+    handRaised: false,
+    muted: false,
+    cameraOff: false,
+    role: "HOST",
+  };
+
+  const room: Room = {
+    id: code,
+    dbId,
+    title,
+    description,
+    hostId: userId,
+    createdAt: now,
+    locked: false,
+    ended: false,
+    endedAt: null,
+    maxParticipants,
+    removedUsers: new Set(),
+    coHostUserIds: new Set(),
+    chatRestricted: false,
+    screenSharingRestricted: false,
+    screenSharingUsers: new Set(),
+    participants: new Map([[userId, participant]]),
+    lastSeenAt: new Map([[userId, now]]),
+    signals: [],
+    chat: [],
+    seq: 0,
+  };
+  rooms.set(code, room);
+
+  const invitationLink = buildMeetingInvitationLink(code);
+
+  return {
+    id: code,
+    code,
+    title,
+    description,
+    hostId: userId,
+    type,
+    maxParticipants,
+    invitationLink,
+    startedAt: room.createdAt,
+    participants: participantList(room),
+    host: true,
+    ...controlState(room),
+    signalCursor: room.seq,
+  };
+}
+
+export async function listUserMeetings(userId: string) {
+  if (prisma?.meeting?.findMany) {
+    try {
+      const dbMeetings = await prisma.meeting.findMany({
+        where: {
+          OR: [
+            { hostId: userId },
+            { participants: { some: { userId } } },
+          ],
+        },
+        include: {
+          host: { select: { id: true, name: true, username: true } },
+          _count: { select: { participants: true } },
+        },
+        orderBy: { createdAt: "desc" },
+        take: 30,
+      });
+
+      return dbMeetings.map((m) => ({
+        id: m.code,
+        code: m.code,
+        title: m.title,
+        description: m.description,
+        hostId: m.hostId,
+        host: m.host,
+        type: m.type,
+        status: m.status,
+        isLocked: m.isLocked,
+        participantCount: m._count.participants,
+        invitationLink: buildMeetingInvitationLink(m.code),
+        startedAt: m.startedAt.toISOString(),
+        endedAt: m.endedAt ? m.endedAt.toISOString() : null,
+        createdAt: m.createdAt.toISOString(),
+      }));
+    } catch {
+      // Fallback to in-memory list
+    }
+  }
+
+  // Fallback from memory
+  const userRooms = [...rooms.values()].filter(
+    (r) => r.hostId === userId || r.participants.has(userId),
+  );
+  return userRooms.map((r) => ({
+    id: r.id,
+    code: r.id,
+    title: r.title,
+    description: r.description,
+    hostId: r.hostId,
+    type: "GROUP",
+    status: r.ended ? "ENDED" : "ACTIVE",
+    isLocked: r.locked,
+    participantCount: r.participants.size,
+    invitationLink: buildMeetingInvitationLink(r.id),
+    startedAt: new Date(r.createdAt).toISOString(),
+    endedAt: r.endedAt ? new Date(r.endedAt).toISOString() : null,
+    createdAt: new Date(r.createdAt).toISOString(),
+  }));
+}
+
+export async function getMeetingDetails(userId: string, codeOrId: string) {
+  const room = await resolveRoom(codeOrId);
+
+  return {
+    id: room.id,
+    code: room.id,
+    title: room.title,
+    description: room.description,
+    hostId: room.hostId,
+    status: room.ended ? "ENDED" : "ACTIVE",
+    isLocked: room.locked,
+    maxParticipants: room.maxParticipants,
+    participantCount: room.participants.size,
+    invitationLink: buildMeetingInvitationLink(room.id),
+    startedAt: new Date(room.createdAt).toISOString(),
+    endedAt: room.endedAt ? new Date(room.endedAt).toISOString() : null,
+    isHost: room.hostId === userId,
+    isCoHost: room.coHostUserIds.has(userId),
+    isParticipant: room.participants.has(userId),
+    ...controlState(room),
+  };
 }
 
 export async function joinMeeting(userId: string, id: string) {
-  const room = roomOrThrow(id.toUpperCase());
+  const room = await resolveRoom(id);
+
   if (room.ended) throw new CallError("This meeting has ended.", 410);
+
   const existing = room.participants.get(userId);
   if (existing) {
     const user = await prisma.user.findUnique({ where: { id: userId }, select: { name: true } });
     if (!user) throw new CallError("User not found.", 404);
-    const refreshed: Participant = { ...existing, name: user.name, joinedAt: new Date().toISOString(), handRaised: false, muted: false, cameraOff: false };
+    const refreshed: Participant = {
+      ...existing,
+      name: user.name,
+      handRaised: false,
+      muted: false,
+      cameraOff: false,
+    };
     room.participants.set(userId, refreshed);
     room.lastSeenAt.set(userId, Date.now());
     broadcast(room, userId, "PARTICIPANT_JOINED", { userId, name: user.name, rejoined: true });
-    return { id: room.id, title: room.title, hostId: room.hostId, startedAt: room.createdAt, participants: participantList(room), host: room.hostId === userId, chat: room.chat, ...controlState(room), signalCursor: room.seq };
+
+    return {
+      id: room.id,
+      code: room.id,
+      title: room.title,
+      hostId: room.hostId,
+      startedAt: room.createdAt,
+      participants: participantList(room),
+      host: room.hostId === userId,
+      chat: room.chat,
+      ...controlState(room),
+      signalCursor: room.seq,
+    };
   }
-  if (room.removedUsers.has(userId)) throw new CallError("You were removed from this meeting.", 403);
-  if (room.locked && room.hostId !== userId) throw new CallError("The host locked this meeting.", 403);
-  if (room.participants.size >= 8) throw new CallError("This meeting has reached its 8 participant limit.", 409);
+
+  if (room.removedUsers.has(userId)) {
+    throw new CallError("You were removed from this meeting.", 403);
+  }
+
+  if (room.locked && room.hostId !== userId && !room.coHostUserIds.has(userId)) {
+    throw new CallError("The host locked this meeting.", 403);
+  }
+
+  const limit = room.maxParticipants || 50;
+  if (room.participants.size >= limit) {
+    throw new CallError(`This meeting has reached its ${limit} participant limit.`, 409);
+  }
+
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { name: true } });
   if (!user) throw new CallError("User not found.", 404);
-  if (room.participants.size === 0 && room.hostId !== userId) room.hostId = userId;
-  room.participants.set(userId, { userId, name: user.name, joinedAt: new Date().toISOString(), handRaised: false, muted: false, cameraOff: false });
+
+  if (room.participants.size === 0 && room.hostId !== userId) {
+    room.hostId = userId;
+  }
+
+  const role: "HOST" | "CO_HOST" | "PARTICIPANT" = room.hostId === userId
+    ? "HOST"
+    : room.coHostUserIds.has(userId)
+      ? "CO_HOST"
+      : "PARTICIPANT";
+
+  // Persist participant in PostgreSQL
+  if (room.dbId && prisma?.meetingParticipant?.upsert) {
+    try {
+      await prisma.meetingParticipant.upsert({
+        where: { meetingId_userId: { meetingId: room.dbId, userId } },
+        update: {
+          leftAt: null,
+          lastSeenAt: new Date(),
+          isRemoved: false,
+        },
+        create: {
+          meetingId: room.dbId,
+          userId,
+          role,
+        },
+      });
+    } catch {
+      // In mock environments continue gracefully
+    }
+  }
+
+  room.participants.set(userId, {
+    userId,
+    name: user.name,
+    joinedAt: new Date().toISOString(),
+    handRaised: false,
+    muted: false,
+    cameraOff: false,
+    role,
+  });
   room.lastSeenAt.set(userId, Date.now());
   broadcast(room, userId, "PARTICIPANT_JOINED", { userId, name: user.name });
-  return { id: room.id, title: room.title, hostId: room.hostId, startedAt: room.createdAt, participants: participantList(room), host: room.hostId === userId, chat: room.chat, ...controlState(room), signalCursor: room.seq };
+
+  return {
+    id: room.id,
+    code: room.id,
+    title: room.title,
+    hostId: room.hostId,
+    startedAt: room.createdAt,
+    participants: participantList(room),
+    host: room.hostId === userId,
+    chat: room.chat,
+    ...controlState(room),
+    signalCursor: room.seq,
+  };
 }
 
-function broadcast(room: Room, fromUserId: string, kind: string, payload: unknown) {
-  for (const toUserId of room.participants.keys()) {
-    if (toUserId === fromUserId) continue;
-    room.signals.push({ seq: ++room.seq, fromUserId, toUserId, kind, payload, createdAt: new Date().toISOString() });
+export async function leaveMeeting(userId: string, roomId: string) {
+  let room: Room;
+  try {
+    room = await resolveRoom(roomId);
+  } catch {
+    return { left: true }; // Idempotent leave
   }
+
+  if (!room.participants.has(userId)) {
+    return { left: true }; // Idempotent leave
+  }
+
+  room.participants.delete(userId);
+  room.lastSeenAt.delete(userId);
+  room.coHostUserIds.delete(userId);
+  room.screenSharingUsers.delete(userId);
+
+  // Update in database
+  if (room.dbId && prisma?.meetingParticipant?.updateMany) {
+    try {
+      await prisma.meetingParticipant.updateMany({
+        where: { meetingId: room.dbId, userId },
+        data: { leftAt: new Date() },
+      });
+    } catch {
+      // Best effort DB update
+    }
+  }
+
+  broadcast(room, userId, "PARTICIPANT_LEFT", { userId });
+
+  if (!room.participants.size) {
+    rooms.delete(room.id);
+  } else {
+    await transferHost(room, userId);
+  }
+
+  return { left: true };
 }
 
-export function sendCallSignal(userId: string, roomId: string, toUserId: string, kind: string, payload: unknown) {
+export async function hostControl(
+  userId: string,
+  roomId: string,
+  action: CallControlAction,
+  targetUserId?: string,
+) {
+  const room = await resolveRoom(roomId);
+  if (room.ended) throw new CallError("This meeting has ended.", 410);
+
+  participantOrThrow(room, userId);
+
+  const hostOnlyAction = ["LOCK", "UNLOCK", "REMOVE", "END", "CANCEL", "ASSIGN_COHOST", "REVOKE_COHOST"].includes(action);
+  const restrictionAction = ["RESTRICT_CHAT", "ALLOW_CHAT", "RESTRICT_SCREEN_SHARING", "ALLOW_SCREEN_SHARING", "MUTE_PARTICIPANT"].includes(action);
+
+  if (hostOnlyAction && room.hostId !== userId) {
+    throw new CallError("Only the host can manage this meeting.", 403);
+  }
+  if (restrictionAction && !isModerator(room, userId)) {
+    throw new CallError("Only the host or a co-host can change participant restrictions.", 403);
+  }
+
+  if (action === "LOCK") {
+    room.locked = true;
+    if (room.dbId && prisma?.meeting?.update) {
+      await prisma.meeting.update({ where: { id: room.dbId }, data: { isLocked: true } }).catch(() => undefined);
+    }
+  }
+  if (action === "UNLOCK") {
+    room.locked = false;
+    if (room.dbId && prisma?.meeting?.update) {
+      await prisma.meeting.update({ where: { id: room.dbId }, data: { isLocked: false } }).catch(() => undefined);
+    }
+  }
+
+  if (action === "ASSIGN_COHOST" || action === "REVOKE_COHOST") {
+    if (!targetUserId || targetUserId === room.hostId || !room.participants.has(targetUserId)) {
+      throw new CallError("Choose another participant in this meeting.", 404);
+    }
+    if (action === "ASSIGN_COHOST") {
+      room.coHostUserIds.add(targetUserId);
+      const participant = room.participants.get(targetUserId);
+      if (participant) participant.role = "CO_HOST";
+      if (room.dbId && prisma?.meetingParticipant?.updateMany) {
+        await prisma.meetingParticipant.updateMany({
+          where: { meetingId: room.dbId, userId: targetUserId },
+          data: { role: "CO_HOST" },
+        }).catch(() => undefined);
+      }
+    } else {
+      room.coHostUserIds.delete(targetUserId);
+      const participant = room.participants.get(targetUserId);
+      if (participant) participant.role = "PARTICIPANT";
+      if (room.dbId && prisma?.meetingParticipant?.updateMany) {
+        await prisma.meetingParticipant.updateMany({
+          where: { meetingId: room.dbId, userId: targetUserId },
+          data: { role: "PARTICIPANT" },
+        }).catch(() => undefined);
+      }
+      if (room.screenSharingRestricted && room.screenSharingUsers.delete(targetUserId)) {
+        emitSignal(room, {
+          seq: ++room.seq,
+          fromUserId: userId,
+          toUserId: targetUserId,
+          kind: "SCREEN_SHARE_STOP",
+          payload: {},
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+  }
+
+  if (action === "RESTRICT_CHAT") {
+    room.chatRestricted = true;
+    if (room.dbId && prisma?.meeting?.update) {
+      await prisma.meeting.update({ where: { id: room.dbId }, data: { chatRestricted: true } }).catch(() => undefined);
+    }
+  }
+  if (action === "ALLOW_CHAT") {
+    room.chatRestricted = false;
+    if (room.dbId && prisma?.meeting?.update) {
+      await prisma.meeting.update({ where: { id: room.dbId }, data: { chatRestricted: false } }).catch(() => undefined);
+    }
+  }
+
+  if (action === "RESTRICT_SCREEN_SHARING") {
+    room.screenSharingRestricted = true;
+    if (room.dbId && prisma?.meeting?.update) {
+      await prisma.meeting.update({ where: { id: room.dbId }, data: { screenShareRestricted: true } }).catch(() => undefined);
+    }
+    for (const sharerId of [...room.screenSharingUsers]) {
+      if (isModerator(room, sharerId)) continue;
+      room.screenSharingUsers.delete(sharerId);
+      emitSignal(room, {
+        seq: ++room.seq,
+        fromUserId: userId,
+        toUserId: sharerId,
+        kind: "SCREEN_SHARE_STOP",
+        payload: {},
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+  if (action === "ALLOW_SCREEN_SHARING") {
+    room.screenSharingRestricted = false;
+    if (room.dbId && prisma?.meeting?.update) {
+      await prisma.meeting.update({ where: { id: room.dbId }, data: { screenShareRestricted: false } }).catch(() => undefined);
+    }
+  }
+
+  if (action === "MUTE_PARTICIPANT") {
+    if (!targetUserId || !room.participants.has(targetUserId)) {
+      throw new CallError("Participant not found.", 404);
+    }
+    const target = room.participants.get(targetUserId)!;
+    target.muted = true;
+    if (room.dbId && prisma?.meetingParticipant?.updateMany) {
+      await prisma.meetingParticipant.updateMany({
+        where: { meetingId: room.dbId, userId: targetUserId },
+        data: { isMuted: true },
+      }).catch(() => undefined);
+    }
+    emitSignal(room, {
+      seq: ++room.seq,
+      fromUserId: userId,
+      toUserId: targetUserId,
+      kind: "MUTE_REQUEST",
+      payload: { forced: true },
+      createdAt: new Date().toISOString(),
+    });
+    broadcast(room, userId, "PARTICIPANT_STATE", target);
+  }
+
+  if (action === "REMOVE" && targetUserId) {
+    if (!room.participants.has(targetUserId) || targetUserId === room.hostId) {
+      throw new CallError("Participant not found.", 404);
+    }
+    emitSignal(room, {
+      seq: ++room.seq,
+      fromUserId: userId,
+      toUserId: targetUserId,
+      kind: "REMOVED",
+      payload: {},
+      createdAt: new Date().toISOString(),
+    });
+    room.participants.delete(targetUserId);
+    room.lastSeenAt.delete(targetUserId);
+    room.coHostUserIds.delete(targetUserId);
+    room.screenSharingUsers.delete(targetUserId);
+    room.removedUsers.add(targetUserId);
+
+    if (room.dbId && prisma?.meetingParticipant?.updateMany) {
+      await prisma.meetingParticipant.updateMany({
+        where: { meetingId: room.dbId, userId: targetUserId },
+        data: { isRemoved: true, leftAt: new Date() },
+      }).catch(() => undefined);
+    }
+
+    for (const toUserId of room.participants.keys()) {
+      if (toUserId === userId) continue;
+      emitSignal(room, {
+        seq: ++room.seq,
+        fromUserId: targetUserId,
+        toUserId,
+        kind: "PARTICIPANT_LEFT",
+        payload: { userId: targetUserId },
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  if (action === "END" || action === "CANCEL") {
+    broadcast(room, userId, "MEETING_ENDED", {});
+    room.ended = true;
+    room.endedAt = Date.now();
+
+    const targetStatus = action === "CANCEL" ? "CANCELLED" : "ENDED";
+    if (room.dbId && prisma?.meeting?.update) {
+      await prisma.meeting.update({
+        where: { id: room.dbId },
+        data: { status: targetStatus, endedAt: new Date() },
+      }).catch(() => undefined);
+      await prisma.meetingParticipant.updateMany({
+        where: { meetingId: room.dbId, leftAt: null },
+        data: { leftAt: new Date() },
+      }).catch(() => undefined);
+    }
+
+    const timer = setTimeout(() => {
+      if (rooms.get(room.id) === room) rooms.delete(room.id);
+    }, ENDED_ROOM_GRACE_MS);
+    timer.unref?.();
+  }
+
+  return controlState(room);
+}
+
+/**
+ * Verifies that a user is authorized and eligible to connect/reconnect to a meeting.
+ * Ensures the meeting has not ended, the user has not been kicked/removed,
+ * and the meeting is not locked to non-participants.
+ */
+export async function checkParticipantEligibility(userId: string, roomId: string): Promise<boolean> {
+  const room = await resolveRoom(roomId);
+  if (room.ended) {
+    throw new CallError("This meeting has ended.", 410);
+  }
+  if (room.removedUsers.has(userId)) {
+    throw new CallError("You were removed from this meeting.", 403);
+  }
+  if (room.locked && room.hostId !== userId && !room.coHostUserIds.has(userId) && !room.participants.has(userId)) {
+    throw new CallError("The host locked this meeting.", 403);
+  }
+  return true;
+}
+
+/**
+ * Generates secure, short-lived meeting access credentials.
+ * If LiveKit SFU credentials are configured in the environment, generates an official
+ * LiveKit access token with video room grants.
+ * Otherwise, generates a signed Vidora WebSocket meeting access token.
+ */
+export async function generateParticipantMeetingToken(userId: string, roomId: string) {
+  const room = await resolveRoom(roomId);
+  if (room.ended) throw new CallError("This meeting has ended.", 410);
+
+  const participant = participantOrThrow(room, userId);
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, name: true, username: true },
+  });
+  if (!user) throw new CallError("User not found.", 404);
+
+  const isHost = room.hostId === userId;
+  const isCoHost = room.coHostUserIds.has(userId);
+  const role = isHost ? "HOST" : isCoHost ? "CO_HOST" : "PARTICIPANT";
+  const ttlSeconds = 60 * 60; // 1 hour
+  const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+
+  // Check if LiveKit credentials are configured
+  const livekitUrl = process.env.LIVEKIT_URL?.trim();
+  const livekitApiKey = process.env.LIVEKIT_API_KEY?.trim();
+  const livekitApiSecret = process.env.LIVEKIT_API_SECRET?.trim();
+
+  if (livekitUrl && livekitApiKey && livekitApiSecret && livekitApiSecret.length >= 16) {
+    const now = Math.floor(Date.now() / 1000);
+    const token = jwt.sign(
+      {
+        iss: livekitApiKey,
+        sub: userId,
+        name: user.name,
+        video: {
+          room: room.id,
+          roomJoin: true,
+          canPublish: true,
+          canSubscribe: true,
+          canPublishData: true,
+          roomAdmin: isHost || isCoHost,
+        },
+        metadata: JSON.stringify({ userId, username: user.username, role }),
+        iat: now,
+        exp: now + ttlSeconds,
+        nbf: now,
+      },
+      livekitApiSecret,
+      { algorithm: "HS256" },
+    );
+
+    return {
+      token,
+      provider: "livekit" as const,
+      serverUrl: livekitUrl,
+      roomCode: room.id,
+      meetingId: room.dbId ?? room.id,
+      role,
+      expiresAt,
+    };
+  }
+
+  // Fallback to Vidora signaling token
+  const secret = process.env.JWT_SECRET?.trim();
+  if (!secret || secret.length < 32) {
+    throw new CallError("Call service is not configured correctly.", 503);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const token = jwt.sign(
+    {
+      sub: userId,
+      userId,
+      name: user.name,
+      username: user.username,
+      roomId: room.id,
+      roomCode: room.id,
+      meetingId: room.dbId ?? room.id,
+      role,
+      type: "CALL_ACCESS_TOKEN",
+      iat: now,
+      exp: now + ttlSeconds,
+    },
+    secret,
+    { algorithm: "HS256" },
+  );
+
+  const serverUrl = process.env.API_PUBLIC_URL
+    ? `${process.env.API_PUBLIC_URL.replace(/^http/iu, "ws")}/api/v1/calls/ws`
+    : "ws://localhost:5000/api/v1/calls/ws";
+
+  return {
+    token,
+    provider: "webrtc-signaling" as const,
+    serverUrl,
+    roomCode: room.id,
+    meetingId: room.dbId ?? room.id,
+    role,
+    expiresAt,
+  };
+}
+
+export function sendCallSignal(
+  userId: string,
+  roomId: string,
+  toUserId: string,
+  kind: string,
+  payload: unknown,
+) {
   const room = roomOrThrow(roomId.toUpperCase());
   if (room.ended) throw new CallError("This meeting has ended.", 410);
   participantOrThrow(room, userId);
-  if (!room.participants.has(toUserId) || toUserId === userId) throw new CallError("Signal recipient is not in this meeting.", 404);
-  if (!["OFFER", "ANSWER", "ICE", "CHAT", "HAND_RAISED", "MUTE_REQUEST", "CAMERA_STATE", "SCREEN_STATE"].includes(kind)) throw new CallError("Unsupported meeting signal.", 400);
+  if (kind !== "REACTION" && kind !== "CHAT" && kind !== "FILE_SHARED") {
+    if (!room.participants.has(toUserId) || toUserId === userId) {
+      throw new CallError("Signal recipient is not in this meeting.", 404);
+    }
+  }
+  if (!["OFFER", "ANSWER", "ICE", "CHAT", "HAND_RAISED", "MUTE_REQUEST", "CAMERA_STATE", "SCREEN_STATE", "REACTION", "FILE_SHARED"].includes(kind)) {
+    throw new CallError("Unsupported meeting signal.", 400);
+  }
   if (kind === "MUTE_REQUEST" && !isModerator(room, userId)) {
     throw new CallError("Only the host or a co-host can request that a participant mute.", 403);
   }
   if (kind === "SCREEN_STATE") {
-    const sharing = typeof payload === "object" && payload !== null && "sharing" in payload ? (payload as { sharing: unknown }).sharing : null;
+    const sharing = typeof payload === "object" && payload !== null && "sharing" in payload
+      ? (payload as { sharing: unknown }).sharing
+      : null;
     if (typeof sharing !== "boolean") throw new CallError("Screen-sharing state is invalid.", 400);
     return setScreenShareState(room, userId, sharing);
+  }
+  if (kind === "REACTION") {
+    const rawEmoji = typeof payload === "object" && payload !== null && "emoji" in payload
+      ? (payload as { emoji: unknown }).emoji
+      : payload;
+    const emoji = typeof rawEmoji === "string" ? rawEmoji.trim() : "";
+    if (!ALLOWED_REACTION_EMOJIS.has(emoji)) {
+      throw new CallError("Reaction must be one of: ❤️, 👍, 👏, 🎉, 🔥, 😂.", 400);
+    }
+    const now = Date.now();
+    const lastReaction = participantLastReaction.get(userId) ?? 0;
+    if (now - lastReaction < 1000) {
+      throw new CallError("Please wait before sending another reaction.", 429);
+    }
+    participantLastReaction.set(userId, now);
+    const participant = participantOrThrow(room, userId);
+    const reactionPayload = {
+      id: randomUUID(),
+      emoji,
+      fromUserId: userId,
+      senderName: participant.name,
+      createdAt: new Date().toISOString(),
+    };
+    for (const to of room.participants.keys()) {
+      emitSignal(room, {
+        seq: ++room.seq,
+        fromUserId: userId,
+        toUserId: to,
+        kind: "REACTION",
+        payload: reactionPayload,
+        createdAt: reactionPayload.createdAt,
+      });
+    }
+    return { sent: true, ...reactionPayload };
   }
   if (kind === "CHAT") {
     if (room.chatRestricted && !isModerator(room, userId)) {
       throw new CallError("The host has disabled participant chat in this meeting.", 403);
     }
-    const text = typeof payload === "object" && payload !== null && "text" in payload ? (payload as { text: unknown }).text : null;
-    if (typeof text !== "string" || !text.trim() || text.length > 1000) throw new CallError("Chat messages must be between 1 and 1,000 characters.", 400);
+    const text = typeof payload === "object" && payload !== null && "text" in payload
+      ? (payload as { text: unknown }).text
+      : null;
+    if (typeof text !== "string" || text.length > 6000 || !isEncryptedMeetingChat(text.trim())) {
+      throw new CallError("Chat messages must be end-to-end encrypted and no longer than 1,000 characters.", 400);
+    }
     const participant = participantOrThrow(room, userId);
-    const message = { id: randomUUID(), userId, name: participant.name, text: text.trim(), createdAt: new Date().toISOString() };
+    const message = {
+      id: randomUUID(),
+      userId,
+      name: participant.name,
+      text: text.trim(),
+      createdAt: new Date().toISOString(),
+    };
     room.chat.push(message);
     room.chat = room.chat.slice(-200);
-    for (const to of room.participants.keys()) room.signals.push({ seq: ++room.seq, fromUserId: userId, toUserId: to, kind: "CHAT", payload: message, createdAt: message.createdAt });
+
+    // Persist chat in PostgreSQL if dbId is present
+    if (room.dbId && prisma?.meetingChat?.create) {
+      prisma.meetingChat.create({
+        data: {
+          meetingId: room.dbId,
+          userId,
+          text: message.text,
+        },
+      }).catch(() => undefined);
+    }
+
+    for (const to of room.participants.keys()) {
+      emitSignal(room, {
+        seq: ++room.seq,
+        fromUserId: userId,
+        toUserId: to,
+        kind: "CHAT",
+        payload: message,
+        createdAt: message.createdAt,
+      });
+    }
     return { sent: true };
   }
-  room.signals.push({ seq: ++room.seq, fromUserId: userId, toUserId, kind, payload, createdAt: new Date().toISOString() });
+  emitSignal(room, {
+    seq: ++room.seq,
+    fromUserId: userId,
+    toUserId,
+    kind,
+    payload,
+    createdAt: new Date().toISOString(),
+  });
   return { sent: true };
 }
 
@@ -169,7 +1131,6 @@ export function getCallSignals(userId: string, roomId: string, after: number) {
     if (removed.length) return removed.slice(0, 100);
     throw new CallError("Join this meeting first.", 403);
   }
-  // The authenticated long-poll is also the participant lease heartbeat.
   room.lastSeenAt.set(userId, Date.now());
   return room.signals.filter((signal) => signal.toUserId === userId && signal.seq > after).slice(0, 100);
 }
@@ -178,13 +1139,19 @@ export function getMeetingState(userId: string, roomId: string) {
   const room = roomOrThrow(roomId.toUpperCase());
   if (room.ended) throw new CallError("This meeting has ended.", 410);
   participantOrThrow(room, userId);
-  return { id: room.id, title: room.title, hostId: room.hostId, startedAt: room.createdAt, host: room.hostId === userId, participants: participantList(room), chat: room.chat, ...controlState(room) };
+  return {
+    id: room.id,
+    code: room.id,
+    title: room.title,
+    hostId: room.hostId,
+    startedAt: room.createdAt,
+    host: room.hostId === userId,
+    participants: participantList(room),
+    chat: room.chat,
+    ...controlState(room),
+  };
 }
 
-/**
- * Returns room-authorized ICE servers. TURN credentials use coturn's
- * time-limited shared-secret REST format and are never read from VITE config.
- */
 export function getCallIceConfig(userId: string, roomId: string) {
   const room = roomOrThrow(roomId.toUpperCase());
   if (room.ended) throw new CallError("This meeting has ended.", 410);
@@ -205,72 +1172,45 @@ export function getCallIceConfig(userId: string, roomId: string) {
   return { iceServers };
 }
 
-export function setParticipantState(userId: string, roomId: string, patch: { handRaised?: boolean; muted?: boolean; cameraOff?: boolean }) {
+export function setParticipantState(
+  userId: string,
+  roomId: string,
+  patch: { handRaised?: boolean; muted?: boolean; cameraOff?: boolean },
+) {
   const room = roomOrThrow(roomId.toUpperCase());
   if (room.ended) throw new CallError("This meeting has ended.", 410);
   const participant = participantOrThrow(room, userId);
   Object.assign(participant, patch);
+
+  // Update in database
+  if (room.dbId && prisma?.meetingParticipant?.updateMany) {
+    prisma.meetingParticipant.updateMany({
+      where: { meetingId: room.dbId, userId },
+      data: {
+        isHandRaised: participant.handRaised,
+        isMuted: participant.muted,
+        isCameraOff: participant.cameraOff,
+      },
+    }).catch(() => undefined);
+  }
+
   broadcast(room, userId, "PARTICIPANT_STATE", participant);
   return participant;
 }
 
-export type CallControlAction = "LOCK" | "UNLOCK" | "REMOVE" | "END" | "ASSIGN_COHOST" | "REVOKE_COHOST" | "RESTRICT_CHAT" | "ALLOW_CHAT" | "RESTRICT_SCREEN_SHARING" | "ALLOW_SCREEN_SHARING";
-
-export function hostControl(userId: string, roomId: string, action: CallControlAction, targetUserId?: string) {
-  const room = roomOrThrow(roomId.toUpperCase());
-  if (room.ended) throw new CallError("This meeting has ended.", 410);
-  participantOrThrow(room, userId);
-  const hostOnlyAction = ["LOCK", "UNLOCK", "REMOVE", "END", "ASSIGN_COHOST", "REVOKE_COHOST"].includes(action);
-  const restrictionAction = ["RESTRICT_CHAT", "ALLOW_CHAT", "RESTRICT_SCREEN_SHARING", "ALLOW_SCREEN_SHARING"].includes(action);
-  if (hostOnlyAction && room.hostId !== userId) throw new CallError("Only the host can manage this meeting.", 403);
-  if (restrictionAction && !isModerator(room, userId)) throw new CallError("Only the host or a co-host can change participant restrictions.", 403);
-  if (action === "LOCK") room.locked = true;
-  if (action === "UNLOCK") room.locked = false;
-  if (action === "ASSIGN_COHOST" || action === "REVOKE_COHOST") {
-    if (!targetUserId || targetUserId === room.hostId || !room.participants.has(targetUserId)) throw new CallError("Choose another participant in this meeting.", 404);
-    if (action === "ASSIGN_COHOST") room.coHostUserIds.add(targetUserId);
-    else {
-      room.coHostUserIds.delete(targetUserId);
-      if (room.screenSharingRestricted && room.screenSharingUsers.delete(targetUserId)) {
-        room.signals.push({ seq: ++room.seq, fromUserId: userId, toUserId: targetUserId, kind: "SCREEN_SHARE_STOP", payload: {}, createdAt: new Date().toISOString() });
-      }
-    }
-  }
-  if (action === "RESTRICT_CHAT") room.chatRestricted = true;
-  if (action === "ALLOW_CHAT") room.chatRestricted = false;
-  if (action === "RESTRICT_SCREEN_SHARING") {
-    room.screenSharingRestricted = true;
-    for (const sharerId of [...room.screenSharingUsers]) {
-      if (isModerator(room, sharerId)) continue;
-      room.screenSharingUsers.delete(sharerId);
-      room.signals.push({ seq: ++room.seq, fromUserId: userId, toUserId: sharerId, kind: "SCREEN_SHARE_STOP", payload: {}, createdAt: new Date().toISOString() });
-    }
-  }
-  if (action === "ALLOW_SCREEN_SHARING") room.screenSharingRestricted = false;
-  if (action === "REMOVE" && targetUserId) {
-    if (!room.participants.has(targetUserId) || targetUserId === room.hostId) throw new CallError("Participant not found.", 404);
-    room.signals.push({ seq: ++room.seq, fromUserId: userId, toUserId: targetUserId, kind: "REMOVED", payload: {}, createdAt: new Date().toISOString() });
-    room.participants.delete(targetUserId);
-    room.lastSeenAt.delete(targetUserId);
-    room.coHostUserIds.delete(targetUserId);
-    room.screenSharingUsers.delete(targetUserId);
-    room.removedUsers.add(targetUserId);
-    for (const toUserId of room.participants.keys()) {
-      if (toUserId === userId) continue;
-      room.signals.push({ seq: ++room.seq, fromUserId: targetUserId, toUserId, kind: "PARTICIPANT_LEFT", payload: { userId: targetUserId }, createdAt: new Date().toISOString() });
-    }
-  }
-  if (action === "END") {
-    broadcast(room, userId, "MEETING_ENDED", {});
-    room.ended = true;
-    room.endedAt = Date.now();
-    const timer = setTimeout(() => {
-      if (rooms.get(room.id) === room) rooms.delete(room.id);
-    }, ENDED_ROOM_GRACE_MS);
-    timer.unref?.();
-  }
-  return controlState(room);
-}
+export type CallControlAction =
+  | "LOCK"
+  | "UNLOCK"
+  | "REMOVE"
+  | "END"
+  | "CANCEL"
+  | "ASSIGN_COHOST"
+  | "REVOKE_COHOST"
+  | "RESTRICT_CHAT"
+  | "ALLOW_CHAT"
+  | "RESTRICT_SCREEN_SHARING"
+  | "ALLOW_SCREEN_SHARING"
+  | "MUTE_PARTICIPANT";
 
 export function setParticipantScreenSharing(userId: string, roomId: string, sharing: boolean) {
   const room = roomOrThrow(roomId.toUpperCase());
@@ -279,15 +1219,254 @@ export function setParticipantScreenSharing(userId: string, roomId: string, shar
   return setScreenShareState(room, userId, sharing);
 }
 
-export function leaveMeeting(userId: string, roomId: string) {
-  const room = roomOrThrow(roomId.toUpperCase());
+export async function getMeetingChatHistory(userId: string, roomId: string): Promise<ChatMessage[]> {
+  const room = await resolveRoom(roomId);
+  if (room.ended) throw new CallError("This meeting has ended.", 410);
   participantOrThrow(room, userId);
-  room.participants.delete(userId);
-  room.lastSeenAt.delete(userId);
-  room.coHostUserIds.delete(userId);
-  room.screenSharingUsers.delete(userId);
-  broadcast(room, userId, "PARTICIPANT_LEFT", { userId });
-  if (!room.participants.size) rooms.delete(room.id);
-  else transferHost(room, userId);
-  return { left: true };
+
+  if (room.dbId && prisma?.meetingChat?.findMany) {
+    try {
+      const records = await prisma.meetingChat.findMany({
+        where: { meetingId: room.dbId },
+        include: { user: { select: { id: true, name: true } } },
+        orderBy: { createdAt: "asc" },
+        take: 200,
+      });
+      return records.map((r) => ({
+        id: r.id,
+        userId: r.userId,
+        name: r.user.name,
+        text: r.text,
+        createdAt: r.createdAt.toISOString(),
+      }));
+    } catch {
+      // Fallback to in-memory messages
+    }
+  }
+
+  return room.chat;
+}
+
+export async function postMeetingChat(userId: string, roomId: string, text: string): Promise<ChatMessage> {
+  const room = await resolveRoom(roomId);
+  if (room.ended) throw new CallError("This meeting has ended.", 410);
+  const participant = participantOrThrow(room, userId);
+
+  if (room.chatRestricted && !isModerator(room, userId)) {
+    throw new CallError("The host has disabled participant chat in this meeting.", 403);
+  }
+
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (trimmed.length > 6000 || !isEncryptedMeetingChat(trimmed)) {
+    throw new CallError("Chat messages must be end-to-end encrypted and no longer than 1,000 characters.", 400);
+  }
+
+  const message: ChatMessage = {
+    id: randomUUID(),
+    userId,
+    name: participant.name,
+    text: trimmed,
+    createdAt: new Date().toISOString(),
+  };
+
+  room.chat.push(message);
+  room.chat = room.chat.slice(-200);
+
+  if (room.dbId && prisma?.meetingChat?.create) {
+    try {
+      const created = await prisma.meetingChat.create({
+        data: {
+          meetingId: room.dbId,
+          userId,
+          text: trimmed,
+        },
+      });
+      message.id = created.id;
+      message.createdAt = created.createdAt.toISOString();
+    } catch {
+      // In-memory fallback
+    }
+  }
+
+  for (const to of room.participants.keys()) {
+    emitSignal(room, {
+      seq: ++room.seq,
+      fromUserId: userId,
+      toUserId: to,
+      kind: "CHAT",
+      payload: message,
+      createdAt: message.createdAt,
+    });
+  }
+
+  return message;
+}
+
+export async function uploadMeetingFile(
+  userId: string,
+  roomId: string,
+  input: { fileName: string; mimeType: string; buffer: Buffer },
+) {
+  const room = await resolveRoom(roomId);
+  if (room.ended) throw new CallError("This meeting has ended.", 410);
+  const participant = participantOrThrow(room, userId);
+
+  const buffer = input.buffer;
+  if (!buffer || buffer.length === 0) {
+    throw new CallError("Uploaded file cannot be empty.", 400);
+  }
+  if (buffer.length > MAX_FILE_SIZE_BYTES) {
+    throw new CallError("File exceeds the maximum 10 MB limit.", 400);
+  }
+  if (buffer.length <= ENCRYPTED_FILE_MAGIC.length || !buffer.subarray(0, ENCRYPTED_FILE_MAGIC.length).equals(ENCRYPTED_FILE_MAGIC)) {
+    throw new CallError("Meeting files must be end-to-end encrypted before upload.", 400);
+  }
+
+  const safeFileName = sanitizeFileName(input.fileName || "file");
+  const ext = path.extname(safeFileName).toLowerCase();
+  if (DANGEROUS_EXTENSIONS.has(ext)) {
+    throw new CallError("Executable and script files cannot be shared.", 400);
+  }
+
+  const mimeType = (input.mimeType || "application/octet-stream").trim().toLowerCase().slice(0, 100);
+  if (DANGEROUS_MIMES.has(mimeType)) {
+    throw new CallError("This file type is not allowed for security reasons.", 400);
+  }
+
+  const fileId = randomUUID();
+  const uploadsDir = path.resolve(process.cwd(), "uploads", "meetings", room.id);
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  const diskFileName = `${fileId}-${safeFileName}`;
+  const diskPath = path.join(uploadsDir, diskFileName);
+  fs.writeFileSync(diskPath, buffer);
+
+  const relativeStorage = path.join("uploads", "meetings", room.id, diskFileName);
+  let dbRecordId: string = fileId;
+  let createdAt = new Date().toISOString();
+
+  if (room.dbId && prisma?.meetingFile?.create) {
+    try {
+      const created = await prisma.meetingFile.create({
+        data: {
+          meetingId: room.dbId,
+          uploaderId: userId,
+          fileName: safeFileName,
+          fileSize: buffer.length,
+          mimeType,
+          storageUrl: relativeStorage,
+        },
+      });
+      dbRecordId = created.id;
+      createdAt = created.createdAt.toISOString();
+    } catch {
+      // In-memory fallback
+    }
+  }
+
+  const filePayload = {
+    id: dbRecordId,
+    meetingId: room.id,
+    fileName: safeFileName,
+    fileSize: buffer.length,
+    mimeType,
+    uploaderId: userId,
+    uploaderName: participant.name,
+    createdAt,
+    downloadUrl: `/api/v1/calls/${room.id}/files/${dbRecordId}/download`,
+  };
+
+  for (const to of room.participants.keys()) {
+    emitSignal(room, {
+      seq: ++room.seq,
+      fromUserId: userId,
+      toUserId: to,
+      kind: "FILE_SHARED",
+      payload: filePayload,
+      createdAt,
+    });
+  }
+
+  return filePayload;
+}
+
+export async function listMeetingFiles(userId: string, roomId: string) {
+  const room = await resolveRoom(roomId);
+  if (room.ended) throw new CallError("This meeting has ended.", 410);
+  participantOrThrow(room, userId);
+
+  if (room.dbId && prisma?.meetingFile?.findMany) {
+    try {
+      const records = await prisma.meetingFile.findMany({
+        where: { meetingId: room.dbId },
+        include: { uploader: { select: { id: true, name: true } } },
+        orderBy: { createdAt: "desc" },
+        take: 100,
+      });
+      return records.map((r) => ({
+        id: r.id,
+        meetingId: room.id,
+        fileName: r.fileName,
+        fileSize: r.fileSize,
+        mimeType: r.mimeType,
+        uploaderId: r.uploaderId,
+        uploaderName: r.uploader.name,
+        createdAt: r.createdAt.toISOString(),
+        downloadUrl: `/api/v1/calls/${room.id}/files/${r.id}/download`,
+      }));
+    } catch {
+      // In-memory fallback
+    }
+  }
+
+  return [];
+}
+
+export async function getMeetingFileForDownload(userId: string, roomId: string, fileId: string) {
+  const room = await resolveRoom(roomId);
+  participantOrThrow(room, userId);
+
+  let record: { id: string; fileName: string; fileSize: number; mimeType: string; storageUrl: string } | null = null;
+  if (room.dbId && prisma?.meetingFile?.findFirst) {
+    try {
+      record = await prisma.meetingFile.findFirst({
+        where: {
+          id: fileId,
+          meetingId: room.dbId,
+        },
+      });
+    } catch {
+      // Fallback
+    }
+  }
+
+  if (!record) {
+    const uploadsDir = path.resolve(process.cwd(), "uploads", "meetings", room.id);
+    if (fs.existsSync(uploadsDir)) {
+      const files = fs.readdirSync(uploadsDir);
+      const match = files.find((f) => f.startsWith(`${fileId}-`));
+      if (match) {
+        const fullPath = path.join(uploadsDir, match);
+        const stats = fs.statSync(fullPath);
+        return {
+          filePath: fullPath,
+          fileName: match.slice(fileId.length + 1),
+          fileSize: stats.size,
+          mimeType: "application/octet-stream",
+        };
+      }
+    }
+    throw new CallError("Requested meeting file was not found.", 404);
+  }
+
+  const absolutePath = path.resolve(process.cwd(), record.storageUrl);
+  if (!fs.existsSync(absolutePath)) {
+    throw new CallError("File content is unavailable on the server.", 404);
+  }
+
+  return {
+    filePath: absolutePath,
+    fileName: record.fileName,
+    fileSize: record.fileSize,
+    mimeType: record.mimeType,
+  };
 }

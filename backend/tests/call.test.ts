@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHmac } from "node:crypto";
+import { createCipheriv, createHmac, randomBytes } from "node:crypto";
 
 const { prismaMock } = vi.hoisted(() => ({ prismaMock: { user: { findUnique: vi.fn() } } }));
 vi.mock("../src/config/prisma.js", () => ({ default: { user: prismaMock.user } }));
 
 import { createMeeting, getCallIceConfig, getCallSignals, getMeetingState, hostControl, joinMeeting, leaveMeeting, sendCallSignal, setParticipantScreenSharing } from "../src/services/call.service.js";
+
+function encryptedChat(plaintext: string): string {
+  const key = randomBytes(32);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final(), cipher.getAuthTag()]);
+  return `enc:v1:${Buffer.concat([iv, ciphertext]).toString("base64url")}`;
+}
 
 const originalParticipantTimeout = process.env.CALL_PARTICIPANT_TIMEOUT_MS;
 const originalCallStunUrl = process.env.CALL_STUN_URL;
@@ -45,16 +53,16 @@ describe("call signal permissions", () => {
   it("transfers host permissions when the host leaves", async () => {
     const room = await createMeeting("host", "Test meeting");
     await joinMeeting("guest", room.id);
-    leaveMeeting("host", room.id);
+    await leaveMeeting("host", room.id);
 
-    expect(hostControl("guest", room.id, "LOCK")).toMatchObject({ locked: true });
-    expect(() => hostControl("host", room.id, "UNLOCK")).toThrowError("Join this meeting first.");
+    expect(await hostControl("guest", room.id, "LOCK")).toMatchObject({ locked: true });
+    await expect(hostControl("host", room.id, "UNLOCK")).rejects.toThrowError("Join this meeting first.");
   });
 
   it("keeps removed participants out while allowing them to receive the removal signal", async () => {
     const room = await createMeeting("host", "Test meeting");
     await joinMeeting("guest", room.id);
-    hostControl("host", room.id, "REMOVE", "guest");
+    await hostControl("host", room.id, "REMOVE", "guest");
 
     expect(getCallSignals("guest", room.id, 0).map((signal) => signal.kind)).toContain("REMOVED");
     await expect(joinMeeting("guest", room.id)).rejects.toMatchObject({ statusCode: 403 });
@@ -63,7 +71,7 @@ describe("call signal permissions", () => {
   it("delivers the meeting-ended signal during the room cleanup grace period and blocks further joins", async () => {
     const room = await createMeeting("host", "Test meeting");
     await joinMeeting("guest", room.id);
-    hostControl("host", room.id, "END");
+    await hostControl("host", room.id, "END");
 
     expect(getCallSignals("guest", room.id, 0).map((signal) => signal.kind)).toContain("MEETING_ENDED");
     await expect(joinMeeting("new-guest", room.id)).rejects.toMatchObject({ statusCode: 410 });
@@ -101,7 +109,7 @@ describe("call signal permissions", () => {
   it("keeps one participant entry and broadcasts each same-user refresh so peers renegotiate", async () => {
     const room = await createMeeting("host", "Refresh test");
     const firstJoin = await joinMeeting("guest", room.id);
-    sendCallSignal("host", room.id, "guest", "CHAT", { text: "old session" });
+    sendCallSignal("host", room.id, "guest", "CHAT", { text: encryptedChat("old session") });
     const refreshed = await joinMeeting("guest", room.id);
 
     expect(refreshed.participants.filter((participant) => participant.userId === "guest")).toHaveLength(1);
@@ -164,7 +172,7 @@ describe("call signal permissions", () => {
     const state = getMeetingState("guest", room.id);
     expect(state.hostId).toBe("guest");
     expect(state.host).toBe(true);
-    expect(hostControl("guest", room.id, "LOCK")).toMatchObject({ locked: true });
+    expect(await hostControl("guest", room.id, "LOCK")).toMatchObject({ locked: true });
     expect(getCallSignals("guest", room.id, 0).map((signal) => signal.kind)).toContain("HOST_CHANGED");
   });
 
@@ -183,13 +191,13 @@ describe("call signal permissions", () => {
     await joinMeeting("cohost", room.id);
     await joinMeeting("guest", room.id);
 
-    expect(hostControl("host", room.id, "ASSIGN_COHOST", "cohost").coHostUserIds).toContain("cohost");
-    expect(() => hostControl("guest", room.id, "ASSIGN_COHOST", "guest")).toThrowError("Only the host can manage this meeting.");
-    expect(() => hostControl("cohost", room.id, "REVOKE_COHOST", "guest")).toThrowError("Only the host can manage this meeting.");
-    expect(() => hostControl("cohost", room.id, "END")).toThrowError("Only the host can manage this meeting.");
-    hostControl("host", room.id, "RESTRICT_SCREEN_SHARING");
+    expect((await hostControl("host", room.id, "ASSIGN_COHOST", "cohost")).coHostUserIds).toContain("cohost");
+    await expect(hostControl("guest", room.id, "ASSIGN_COHOST", "guest")).rejects.toThrowError("Only the host can manage this meeting.");
+    await expect(hostControl("cohost", room.id, "REVOKE_COHOST", "guest")).rejects.toThrowError("Only the host can manage this meeting.");
+    await expect(hostControl("cohost", room.id, "END")).rejects.toThrowError("Only the host can manage this meeting.");
+    await hostControl("host", room.id, "RESTRICT_SCREEN_SHARING");
     setParticipantScreenSharing("cohost", room.id, true);
-    expect(hostControl("host", room.id, "REVOKE_COHOST", "cohost").coHostUserIds).not.toContain("cohost");
+    expect((await hostControl("host", room.id, "REVOKE_COHOST", "cohost")).coHostUserIds).not.toContain("cohost");
     expect(getCallSignals("cohost", room.id, 0).map((signal) => signal.kind)).toContain("SCREEN_SHARE_STOP");
   });
 
@@ -197,14 +205,14 @@ describe("call signal permissions", () => {
     const room = await createMeeting("host", "Co-host transfer");
     await joinMeeting("guest", room.id);
     await joinMeeting("cohost", room.id);
-    hostControl("host", room.id, "ASSIGN_COHOST", "cohost");
-    leaveMeeting("host", room.id);
+    await hostControl("host", room.id, "ASSIGN_COHOST", "cohost");
+    await leaveMeeting("host", room.id);
 
     const state = getMeetingState("cohost", room.id);
     expect(state.hostId).toBe("cohost");
     expect(state.host).toBe(true);
     expect(state.coHostUserIds).not.toContain("cohost");
-    expect(hostControl("cohost", room.id, "ASSIGN_COHOST", "guest").coHostUserIds).toContain("guest");
+    expect((await hostControl("cohost", room.id, "ASSIGN_COHOST", "guest")).coHostUserIds).toContain("guest");
   });
 
   it("promotes an active co-host when the host lease expires", async () => {
@@ -212,7 +220,7 @@ describe("call signal permissions", () => {
     const room = await createMeeting("host", "Co-host expiry transfer");
     await joinMeeting("cohost", room.id);
     await joinMeeting("guest", room.id);
-    hostControl("host", room.id, "ASSIGN_COHOST", "cohost");
+    await hostControl("host", room.id, "ASSIGN_COHOST", "cohost");
     await vi.advanceTimersByTimeAsync(20_000);
     getCallSignals("cohost", room.id, 0);
     getCallSignals("guest", room.id, 0);
@@ -228,29 +236,29 @@ describe("call signal permissions", () => {
     const room = await createMeeting("host", "Chat restriction");
     await joinMeeting("cohost", room.id);
     await joinMeeting("guest", room.id);
-    hostControl("host", room.id, "ASSIGN_COHOST", "cohost");
-    hostControl("host", room.id, "RESTRICT_CHAT");
+    await hostControl("host", room.id, "ASSIGN_COHOST", "cohost");
+    await hostControl("host", room.id, "RESTRICT_CHAT");
 
-    expect(() => sendCallSignal("guest", room.id, "host", "CHAT", { text: "blocked" })).toThrowError("The host has disabled participant chat in this meeting.");
-    expect(sendCallSignal("cohost", room.id, "host", "CHAT", { text: "moderator" })).toEqual({ sent: true });
-    expect(sendCallSignal("host", room.id, "guest", "CHAT", { text: "host" })).toEqual({ sent: true });
-    expect(() => hostControl("guest", room.id, "ALLOW_CHAT")).toThrowError("Only the host or a co-host can change participant restrictions.");
-    expect(hostControl("cohost", room.id, "ALLOW_CHAT").chatRestricted).toBe(false);
-    hostControl("cohost", room.id, "RESTRICT_CHAT");
+    expect(() => sendCallSignal("guest", room.id, "host", "CHAT", { text: encryptedChat("blocked") })).toThrowError("The host has disabled participant chat in this meeting.");
+    expect(sendCallSignal("cohost", room.id, "host", "CHAT", { text: encryptedChat("moderator") })).toEqual({ sent: true });
+    expect(sendCallSignal("host", room.id, "guest", "CHAT", { text: encryptedChat("host") })).toEqual({ sent: true });
+    await expect(hostControl("guest", room.id, "ALLOW_CHAT")).rejects.toThrowError("Only the host or a co-host can change participant restrictions.");
+    expect((await hostControl("cohost", room.id, "ALLOW_CHAT")).chatRestricted).toBe(false);
+    await hostControl("cohost", room.id, "RESTRICT_CHAT");
 
-    hostControl("host", room.id, "ALLOW_CHAT");
-    expect(sendCallSignal("guest", room.id, "host", "CHAT", { text: "allowed again" })).toEqual({ sent: true });
+    await hostControl("host", room.id, "ALLOW_CHAT");
+    expect(sendCallSignal("guest", room.id, "host", "CHAT", { text: encryptedChat("allowed again") })).toEqual({ sent: true });
   });
 
   it("blocks screen-sharing requests while restricted, stops current participant shares, and allows sharing again", async () => {
     const room = await createMeeting("host", "Screen-share restriction");
     await joinMeeting("cohost", room.id);
     await joinMeeting("guest", room.id);
-    hostControl("host", room.id, "ASSIGN_COHOST", "cohost");
+    await hostControl("host", room.id, "ASSIGN_COHOST", "cohost");
     expect(setParticipantScreenSharing("guest", room.id, true).sharing).toBe(true);
     expect(setParticipantScreenSharing("cohost", room.id, true).sharing).toBe(true);
 
-    const restricted = hostControl("host", room.id, "RESTRICT_SCREEN_SHARING");
+    const restricted = await hostControl("host", room.id, "RESTRICT_SCREEN_SHARING");
     expect(restricted.screenSharingUserIds).not.toContain("guest");
     expect(restricted.screenSharingUserIds).toContain("cohost");
     expect(getCallSignals("guest", room.id, 0).map((signal) => signal.kind)).toContain("SCREEN_SHARE_STOP");
@@ -258,7 +266,7 @@ describe("call signal permissions", () => {
     expect(() => sendCallSignal("guest", room.id, "host", "SCREEN_STATE", { sharing: true })).toThrowError("The host has disabled participant screen sharing in this meeting.");
     expect(setParticipantScreenSharing("guest", room.id, false).sharing).toBe(false);
 
-    hostControl("host", room.id, "ALLOW_SCREEN_SHARING");
+    await hostControl("host", room.id, "ALLOW_SCREEN_SHARING");
     expect(setParticipantScreenSharing("guest", room.id, true).sharing).toBe(true);
   });
 });

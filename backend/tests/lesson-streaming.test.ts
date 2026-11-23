@@ -104,7 +104,46 @@ describe("streamLessonVideo controller", () => {
     expect(chunks.join("")).toBe("chunk1chunk2");
     expect(res.headers.get("Content-Type")).toBe("video/mp4");
     expect(res.headers.get("Content-Disposition")).toBe('inline; filename="Sample Lesson.mp4"');
+    expect(res.headers.get("Access-Control-Expose-Headers")).toBe("Content-Range, Content-Length, Accept-Ranges");
     expect(cancelCalled).toBe(false);
+  });
+
+  it("normalizes codec-suffixed video/mp4 upstream Content-Type and handles HTTP 206 Range", async () => {
+    const body = webStream(["partial-bytes"]);
+    serviceMocks.getAuthorizedLessonStream.mockResolvedValue({
+      title: "Introduction to UI/UX",
+      upstream: new Response(body, {
+        status: 206,
+        headers: {
+          "content-type": "video/mp4;codecs=avc1",
+          "content-length": "13",
+          "content-range": "bytes 0-12/9763377",
+          "accept-ranges": "bytes",
+        },
+      }),
+    });
+
+    const res = makeResponse();
+    const chunks: string[] = [];
+    res.on("data", (c) => chunks.push(c.toString()));
+
+    await streamLessonVideo(makeRequest("bytes=0-12"), res);
+    await waitFor(() => res.writableFinished);
+
+    expect(chunks.join("")).toBe("partial-bytes");
+    expect(res.statusCode).toBe(206);
+    expect(res.headers.get("Content-Type")).toBe("video/mp4");
+    expect(res.headers.get("Content-Range")).toBe("bytes 0-12/9763377");
+    expect(res.headers.get("Content-Length")).toBe("13");
+    expect(res.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(res.headers.get("Access-Control-Expose-Headers")).toBe("Content-Range, Content-Length, Accept-Ranges");
+  });
+
+  it("returns 400 when stream token is missing", async () => {
+    const res = makeResponse();
+    await streamLessonVideo({ params: {} } as never, res);
+    expect(res.statusCode).toBe(400);
+    expect(res.jsonBody).toEqual({ success: false, message: "Video access token is required." });
   });
 
   it("handles upstream stream error before headers sent by returning 502 JSON", async () => {

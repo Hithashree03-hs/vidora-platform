@@ -1,0 +1,95 @@
+WEBVTT
+
+NOTE Narration captions aligned to the audio for Complete Web Development — JavaScript Essentials
+
+1
+00:00:00.323 --> 00:00:02.557
+Welcome to JavaScript Essentials!
+
+2
+00:00:03.606 --> 00:00:07.636
+In this lesson, we will unlock the true dynamic power of the web.
+
+3
+00:00:08.777 --> 00:00:14.080
+You will learn modern ECMAScript syntax, DOM event handling, and how to
+
+4
+00:00:14.080 --> 00:00:18.499
+fetch data asynchronously from backend REST APIs without reloading the
+
+5
+00:00:18.499 --> 00:00:18.940
+page.
+
+6
+00:00:20.523 --> 00:00:26.071
+The Document Object Model, or DOM, represents your HTML as an interactive
+
+7
+00:00:26.071 --> 00:00:27.458
+tree of objects.
+
+8
+00:00:28.486 --> 00:00:33.319
+Using querySelector and event listeners, your JavaScript can react
+
+9
+00:00:33.319 --> 00:00:38.689
+instantaneously to user clicks, update on-screen text, and provide fluid,
+
+10
+00:00:38.689 --> 00:00:39.763
+responsive feedback.
+
+11
+00:00:41.363 --> 00:00:45.706
+Web applications frequently exchange data with backend APIs.
+
+12
+00:00:46.750 --> 00:00:51.117
+Because network calls take time, asynchronous programming with async and
+
+13
+00:00:51.117 --> 00:00:55.485
+await allows your application to execute network requests in the
+
+14
+00:00:55.485 --> 00:00:58.105
+background without freezing the user interface.
+
+15
+00:00:59.645 --> 00:01:04.988
+Once data arrives from the server, we use modern array methods like map
+
+16
+00:01:04.988 --> 00:01:09.920
+and template literals to transform raw JSON objects into rich HTML markup.
+
+17
+00:01:11.075 --> 00:01:15.148
+This dynamic rendering is the very foundation that frameworks like React
+
+18
+00:01:15.148 --> 00:01:16.999
+and Vue are built upon.
+
+19
+00:01:18.608 --> 00:01:22.189
+Congratulations on completing JavaScript Essentials!
+
+20
+00:01:23.242 --> 00:01:29.067
+You now possess the three pillars of web engineering: semantic HTML,
+
+21
+00:01:29.067 --> 00:01:31.715
+responsive CSS, and dynamic JavaScript.
+
+22
+00:01:32.745 --> 00:01:37.886
+Keep coding, keep building, and continue your learning journey with
+
+23
+00:01:37.886 --> 00:01:38.400
+Vidora!
