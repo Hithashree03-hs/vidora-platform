@@ -15,7 +15,7 @@ function respondWithOtpDeliveryError(res: Response, error: unknown): boolean {
     },
     OTP_EMAIL_PROVIDER_INVALID: {
       status: 503,
-      message: "The configured email provider is invalid. Set EMAIL_PROVIDER to smtp or resend.",
+      message: "The configured email provider is invalid. Set EMAIL_PROVIDER to smtp, resend, or apps_script.",
     },
     OTP_SMTP_CONFIGURATION_INVALID: {
       status: 503,

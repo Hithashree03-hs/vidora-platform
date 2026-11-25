@@ -14,6 +14,7 @@ import { OtpEmailDeliveryError, sendLoginOtp } from "../src/services/email.servi
 const trackedEnv = [
   "NODE_ENV", "RESEND_API_KEY", "EMAIL_FROM", "EMAIL_PROVIDER", "DEV_OTP_ENABLED", "DEV_OTP_RECIPIENT",
   "SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "SMTP_USER", "SMTP_PASS",
+  "GOOGLE_APPS_SCRIPT_URL", "GOOGLE_APPS_SCRIPT_SECRET",
 ] as const;
 const originalEnv = new Map(trackedEnv.map((name) => [name, process.env[name]]));
 
@@ -101,6 +102,74 @@ describe("sendLoginOtp", () => {
     expect(String(error)).not.toContain("619204");
     expect(errorLog).not.toHaveBeenCalled();
     expect(responseText).not.toHaveBeenCalled();
+  });
+
+  it("sends OTP mail through Apps Script and requires success: true", async () => {
+    process.env.EMAIL_PROVIDER = "apps_script";
+    process.env.GOOGLE_APPS_SCRIPT_URL = "https://script.google.com/macros/s/test-deployment/exec";
+    process.env.GOOGLE_APPS_SCRIPT_SECRET = "test-apps-script-secret";
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({ success: true }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await sendLoginOtp("learner@example.test", "Learner", "638241");
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(process.env.GOOGLE_APPS_SCRIPT_URL, expect.objectContaining({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: expect.any(AbortSignal),
+    }));
+    const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body as string) as Record<string, unknown>;
+    expect(requestBody).toEqual({
+      secret: "test-apps-script-secret",
+      to: "learner@example.test",
+      subject: "Your Vidora sign-in verification code",
+      body: expect.stringContaining("638241"),
+    });
+    expect(Object.keys(requestBody).sort()).toEqual(["body", "secret", "subject", "to"]);
+    expect(result).toEqual({ deliveredTo: "learner@example.test" });
+    expect(JSON.stringify(result)).not.toContain("638241");
+    expect(createTransportMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "provider reports failure", response: { ok: true, status: 200, json: vi.fn().mockResolvedValue({ success: false, message: "private error" }) } },
+    { name: "provider response is not JSON", response: { ok: true, status: 200, json: vi.fn().mockRejectedValue(new Error("invalid response body")) } },
+    { name: "provider returns HTTP failure", response: { ok: false, status: 502, json: vi.fn() } },
+  ])("fails safely when Apps Script $name", async ({ response }) => {
+    process.env.EMAIL_PROVIDER = "apps_script";
+    process.env.GOOGLE_APPS_SCRIPT_URL = "https://script.google.com/macros/s/test-deployment/exec";
+    process.env.GOOGLE_APPS_SCRIPT_SECRET = "test-apps-script-secret";
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+
+    const error = await sendLoginOtp("learner@example.test", "Learner", "638241").catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(OtpEmailDeliveryError);
+    expect(error).toMatchObject({ code: "OTP_DELIVERY_FAILED" });
+    expect(String(error)).not.toContain("test-apps-script-secret");
+    expect(String(error)).not.toContain("638241");
+    expect(errorLog).not.toHaveBeenCalled();
+  });
+
+  it("sanitizes Apps Script network errors and rejects missing provider configuration", async () => {
+    process.env.EMAIL_PROVIDER = "apps_script";
+    process.env.GOOGLE_APPS_SCRIPT_URL = "https://script.google.com/macros/s/test-deployment/exec";
+    process.env.GOOGLE_APPS_SCRIPT_SECRET = "test-apps-script-secret";
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("request failed with sensitive details")));
+
+    const error = await sendLoginOtp("learner@example.test", "Learner", "638241").catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(OtpEmailDeliveryError);
+    expect(error).toMatchObject({ code: "OTP_DELIVERY_FAILED" });
+    expect(String(error)).not.toContain("sensitive details");
+
+    delete process.env.GOOGLE_APPS_SCRIPT_SECRET;
+    await expect(sendLoginOtp("learner@example.test", "Learner", "638241"))
+      .rejects.toThrow("OTP_EMAIL_NOT_CONFIGURED");
   });
 
   it("does not fall back to Resend when SMTP is selected but is misconfigured", async () => {

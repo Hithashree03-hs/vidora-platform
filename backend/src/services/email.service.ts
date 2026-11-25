@@ -25,9 +25,9 @@ interface EmailMessage {
   text: string;
 }
 
-function getEmailProvider(): "smtp" | "resend" {
+function getEmailProvider(): "smtp" | "resend" | "apps_script" {
   const provider = (process.env.EMAIL_PROVIDER ?? "resend").trim().toLowerCase();
-  if (provider === "smtp" || provider === "resend") return provider;
+  if (provider === "smtp" || provider === "resend" || provider === "apps_script") return provider;
   throw new OtpEmailDeliveryError("OTP_EMAIL_PROVIDER_INVALID");
 }
 
@@ -74,10 +74,47 @@ function classifySmtpFailure(error: unknown): OtpEmailDeliveryErrorCode {
 }
 
 async function deliverEmail(message: EmailMessage): Promise<void> {
+  const provider = getEmailProvider();
+
+  if (provider === "apps_script") {
+    const url = process.env.GOOGLE_APPS_SCRIPT_URL?.trim();
+    const secret = process.env.GOOGLE_APPS_SCRIPT_SECRET;
+    if (!url || !secret) throw new OtpEmailDeliveryError("OTP_EMAIL_NOT_CONFIGURED");
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          secret,
+          to: message.to,
+          subject: message.subject,
+          body: message.text,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      throw new OtpEmailDeliveryError("OTP_DELIVERY_FAILED");
+    }
+
+    if (!response.ok) throw new OtpEmailDeliveryError("OTP_DELIVERY_FAILED", response.status);
+
+    let result: unknown;
+    try {
+      result = await response.json();
+    } catch {
+      throw new OtpEmailDeliveryError("OTP_DELIVERY_FAILED", response.status);
+    }
+    if (!result || typeof result !== "object" || !("success" in result) || result.success !== true) {
+      throw new OtpEmailDeliveryError("OTP_DELIVERY_FAILED", response.status);
+    }
+    return;
+  }
+
   const from = process.env.EMAIL_FROM?.trim();
   if (!from) throw new OtpEmailDeliveryError("OTP_EMAIL_NOT_CONFIGURED");
 
-  const provider = getEmailProvider();
   if (provider === "resend") {
     const apiKey = process.env.RESEND_API_KEY;
     if (!apiKey) throw new OtpEmailDeliveryError("OTP_EMAIL_NOT_CONFIGURED");
