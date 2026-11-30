@@ -153,6 +153,23 @@ async function deliverEmail(message: EmailMessage): Promise<void> {
   }
 }
 
+function isEmailDeliveryConfigured(): boolean {
+  const provider = getEmailProvider();
+  if (provider === "apps_script") {
+    return Boolean(process.env.GOOGLE_APPS_SCRIPT_URL?.trim() && process.env.GOOGLE_APPS_SCRIPT_SECRET);
+  }
+  const from = process.env.EMAIL_FROM?.trim();
+  if (!from) return false;
+  if (provider === "resend") {
+    return Boolean(process.env.RESEND_API_KEY?.trim());
+  }
+  return true;
+}
+
+function getSupportContact(): string {
+  return process.env.SUPPORT_EMAIL?.trim() || process.env.EMAIL_FROM?.trim() || "Vidora Support";
+}
+
 export async function sendSubscriptionReceipt(input: {
   email: string;
   name: string;
@@ -165,8 +182,7 @@ export async function sendSubscriptionReceipt(input: {
   paymentId: string;
   expiresAt: Date;
 }) {
-  const from = process.env.EMAIL_FROM;
-  if (!from) return { sent: false, reason: "EMAIL_NOT_CONFIGURED" } as const;
+  if (!isEmailDeliveryConfigured()) return { sent: false, reason: "EMAIL_NOT_CONFIGURED" } as const;
   const amount = new Intl.NumberFormat("en-IN", { style: "currency", currency: input.currency }).format(input.amountPaise / 100);
   const date = input.expiresAt.toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "long" });
   const text = [
@@ -178,7 +194,7 @@ export async function sendSubscriptionReceipt(input: {
     `Razorpay order: ${input.orderId}`,
     `Razorpay payment: ${input.paymentId}`,
     `Access expires: ${date}`,
-    `Support: ${process.env.SUPPORT_EMAIL ?? from}`,
+    `Support: ${getSupportContact()}`,
   ].join("\n");
   try {
     await deliverEmail({
@@ -228,8 +244,7 @@ export async function sendSecurityAlertEmail(input: {
   deviceInfo?: string | null;
   details?: string | null;
 }) {
-  const from = process.env.EMAIL_FROM;
-  if (!from) return { sent: false, reason: "EMAIL_NOT_CONFIGURED" } as const;
+  if (!isEmailDeliveryConfigured()) return { sent: false, reason: "EMAIL_NOT_CONFIGURED" } as const;
 
   const istTime = input.timestamp.toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
@@ -265,7 +280,7 @@ export async function sendSecurityAlertEmail(input: {
     "If you recognize this activity, no action is needed.",
     "If you did NOT perform this action, please sign in to your Vidora account, change your password immediately, and revoke unfamiliar sessions in your Security Dashboard.",
     "",
-    `Support: ${process.env.SUPPORT_EMAIL ?? from}`,
+    `Support: ${getSupportContact()}`,
   );
 
   const text = lines.join("\n");

@@ -433,6 +433,8 @@ export default function LessonComments({
   const [draft, setDraft] = useState("");
   const [language, setLanguage] = useState("en");
   const [sort, setSort] = useState("newest");
+  const [commentPagination, setCommentPagination] = useState<{ nextCursor: string | null; hasMore: boolean } | null>(null);
+  const [loadingMoreComments, setLoadingMoreComments] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [loading, setLoading] = useState(true);
@@ -455,12 +457,14 @@ export default function LessonComments({
   const [locationSaving, setLocationSaving] = useState(false);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const autoTranslationKey = useRef("");
+  const commentListRequestVersion = useRef(0);
   const [mentionSuggestions, setMentionSuggestions] = useState<MentionUser[]>([]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
   const draftTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [queue, setQueue] = useState<LessonComment[] | null>(null);
   const [queueLoading, setQueueLoading] = useState(false);
+  const [moderatingCommentId, setModeratingCommentId] = useState<string | null>(null);
   const [moderationScope, setModerationScope] = useState<"lesson" | "course">("lesson");
   const [reports, setReports] = useState<Report[] | null>(null);
   const [reportsLoading, setReportsLoading] = useState(false);
@@ -514,19 +518,64 @@ export default function LessonComments({
   };
 
   const loadComments = useCallback(async () => {
+    const requestVersion = ++commentListRequestVersion.current;
     setLoading(true);
+    setLoadingMoreComments(false);
     try {
-      const response = await apiFetch(`/comments/lessons/${encodeURIComponent(lessonId)}?sort=${sort}`, token) as { data: LessonComment[] };
+      const response = await apiFetch(`/comments/lessons/${encodeURIComponent(lessonId)}?sort=${sort}`, token) as {
+        data: LessonComment[];
+        pagination?: { nextCursor?: string | null; hasMore?: boolean };
+        nextCursor?: string | null;
+      };
+      if (requestVersion !== commentListRequestVersion.current) return response.data;
       setComments(response.data);
+      setCommentPagination({
+        nextCursor: response.pagination?.nextCursor ?? response.nextCursor ?? null,
+        hasMore: response.pagination?.hasMore ?? Boolean(response.nextCursor),
+      });
       setError("");
       return response.data;
     } finally {
-      setLoading(false);
+      if (requestVersion === commentListRequestVersion.current) setLoading(false);
     }
   }, [lessonId, sort, token]);
 
+  const loadMoreComments = useCallback(async () => {
+    const cursor = commentPagination?.nextCursor;
+    if (!cursor || loadingMoreComments) return;
+    const requestVersion = commentListRequestVersion.current;
+    setLoadingMoreComments(true);
+    try {
+      const response = await apiFetch(
+        `/comments/lessons/${encodeURIComponent(lessonId)}?sort=${encodeURIComponent(sort)}&cursor=${encodeURIComponent(cursor)}`,
+        token,
+      ) as {
+        data: LessonComment[];
+        pagination?: { nextCursor?: string | null; hasMore?: boolean };
+        nextCursor?: string | null;
+      };
+      if (requestVersion !== commentListRequestVersion.current) return;
+      setComments((current) => {
+        const existingIds = new Set(current.map(({ id }) => id));
+        return [...current, ...response.data.filter(({ id }) => !existingIds.has(id))];
+      });
+      setCommentPagination({
+        nextCursor: response.pagination?.nextCursor ?? response.nextCursor ?? null,
+        hasMore: response.pagination?.hasMore ?? Boolean(response.nextCursor),
+      });
+      setError("");
+    } catch (cause) {
+      if (requestVersion === commentListRequestVersion.current) {
+        setError(cause instanceof Error ? cause.message : "Unable to load more comments.");
+      }
+    } finally {
+      if (requestVersion === commentListRequestVersion.current) setLoadingMoreComments(false);
+    }
+  }, [commentPagination?.nextCursor, lessonId, loadingMoreComments, sort, token]);
+
   useEffect(() => {
     setComments([]);
+    setCommentPagination(null);
     void loadComments().catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Unable to load comments."));
   }, [loadComments]);
 
@@ -726,6 +775,7 @@ export default function LessonComments({
       if (captchaWidget.current && window.turnstile) window.turnstile.reset(captchaWidget.current);
       setLanguage((current) => normalizeCommentLanguage(current));
       setSuccess(response.message ?? "Comment submitted for moderator review.");
+      if (isModerator) void loadModerationQueue();
       void loadComments().catch((cause: unknown) => setError(cause instanceof Error ? `Comment submitted, but the list could not refresh: ${cause.message}` : "Comment submitted, but the list could not refresh."));
     } catch (cause) {
       let message = cause instanceof Error ? cause.message : "Unable to submit comment.";
@@ -810,6 +860,7 @@ export default function LessonComments({
       }) as { message?: string };
       setEditingCommentId(null);
       setCommentActionStatuses((current) => ({ ...current, [comment.id]: response.message ?? "Comment updated and sent for review." }));
+      if (isModerator) void loadModerationQueue();
       try {
         await loadComments();
       } catch (cause) {
@@ -842,15 +893,19 @@ export default function LessonComments({
     setSuccess("");
     setCommentActionErrors((current) => ({ ...current, [comment.id]: "" }));
     setCommentActionStatuses((current) => ({ ...current, [comment.id]: "" }));
+    const isSelfDelete = comment.userId === userId;
+    const statusText = isSelfDelete ? "Comment deleted." : "Comment removed by moderator.";
     try {
       await apiFetch(`/comments/${encodeURIComponent(comment.id)}`, token, { method: "DELETE" });
-      setSuccess("Comment deleted.");
-      setCommentActionStatuses((current) => ({ ...current, [comment.id]: "Comment deleted." }));
+      setSuccess(statusText);
+      setCommentActionStatuses((current) => ({ ...current, [comment.id]: statusText }));
+      setQueue((current) => current?.filter((item) => item.id !== comment.id) ?? null);
+      setReports((current) => current?.filter((item) => item.comment.id !== comment.id) ?? null);
       try {
         await loadComments();
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : "Unable to refresh comments.";
-        setCommentActionErrors((current) => ({ ...current, [comment.id]: `Comment deleted, but the list could not refresh: ${message}` }));
+        setCommentActionErrors((current) => ({ ...current, [comment.id]: `${statusText}, but the list could not refresh: ${message}` }));
       }
     } catch (cause) {
       setCommentActionErrors((current) => ({ ...current, [comment.id]: cause instanceof Error ? cause.message : "Unable to delete comment." }));
@@ -1013,18 +1068,29 @@ export default function LessonComments({
   };
 
   const moderate = async (id: string, status: "APPROVED" | "REJECTED") => {
+    if (moderatingCommentId) return;
+    setModeratingCommentId(id);
+    setError("");
+    setSuccess("");
     try {
       await apiFetch(`/comments/${encodeURIComponent(id)}/moderation`, token, {
         method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }),
       });
       setQueue((current) => current?.filter((comment) => comment.id !== id) ?? null);
+      if (status === "REJECTED") {
+        setReports((current) => current?.filter((item) => item.comment.id !== id) ?? null);
+      }
+      setSuccess(status === "APPROVED" ? "Comment approved." : "Comment rejected.");
       await loadComments();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to moderate comment.");
+    } finally {
+      setModeratingCommentId(null);
     }
   };
 
-  const loadModerationQueue = async () => {
+  const loadModerationQueue = useCallback(async () => {
+    if (!isModerator) return;
     const requestVersion = moderationScopeVersion.current;
     setQueueLoading(true);
     setError("");
@@ -1037,9 +1103,10 @@ export default function LessonComments({
     } finally {
       if (requestVersion === moderationScopeVersion.current) setQueueLoading(false);
     }
-  };
+  }, [courseId, isModerator, lessonId, moderationScope, token]);
 
-  const loadReports = async () => {
+  const loadReports = useCallback(async () => {
+    if (!isModerator) return;
     const requestVersion = moderationScopeVersion.current;
     setReportsLoading(true);
     setError("");
@@ -1052,18 +1119,39 @@ export default function LessonComments({
     } finally {
       if (requestVersion === moderationScopeVersion.current) setReportsLoading(false);
     }
-  };
+  }, [courseId, isModerator, lessonId, moderationScope, token]);
+
+  useEffect(() => {
+    if (!isModerator) return;
+    void loadModerationQueue();
+    void loadReports();
+  }, [isModerator, loadModerationQueue, loadReports]);
 
   const reviewReport = async (reportId: string, status: "RESOLVED" | "DISMISSED", removeComment = false) => {
     setReportActionBusyId(reportId);
     setError("");
+    setSuccess("");
     try {
+      const targetReport = reports?.find((item) => item.id === reportId);
       await apiFetch(`/comments/moderation/reports/${encodeURIComponent(reportId)}`, token, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status, removeComment: removeComment || undefined }),
       });
-      setReports((current) => current?.filter((item) => item.id !== reportId) ?? null);
+      setReports((current) => {
+        if (!current) return null;
+        if (removeComment && targetReport) {
+          return current.filter((item) => item.id !== reportId && item.comment.id !== targetReport.comment.id);
+        }
+        return current.filter((item) => item.id !== reportId);
+      });
+      setSuccess(
+        removeComment
+          ? "Comment removed and related reports resolved."
+          : status === "DISMISSED"
+            ? "Report dismissed. Comment preserved."
+            : "Report marked as resolved.",
+      );
       if (removeComment) await loadComments();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to review report.");
@@ -1122,7 +1210,9 @@ export default function LessonComments({
           )}
         </header>
         <p lang={hasTranslation && !isShowingOriginal ? translationLanguage : comment.language === "und" ? undefined : comment.language}>
-          {comment.deletedAt ? "[comment deleted]" : (hasTranslation && !isShowingOriginal ? translatedText : comment.content)}
+          {comment.deletedAt
+            ? (comment.content === "[hidden by moderation]" ? "[hidden by moderation]" : "[comment deleted]")
+            : (hasTranslation && !isShowingOriginal ? translatedText : comment.content)}
         </p>
         {comment.status === "PENDING" && <small>Awaiting moderator review</small>}
         {comment.status === "REJECTED" && <small>Not approved by a moderator</small>}
@@ -1202,20 +1292,25 @@ export default function LessonComments({
             setEditLanguage(comment.language);
             setEditingCommentId(comment.id);
           }}>Edit</button>}
-          {comment.userId === userId && !comment.deletedAt && <button
+          {(comment.userId === userId || isModerator) && !comment.deletedAt && <button
             type="button"
             style={{ minHeight: 44 }}
             disabled={commentActionBusyId !== null}
             onClick={() => {
+              const isSelfDelete = comment.userId === userId;
               setConfirmDialog({
-                message: "Delete this comment? It will be hidden from the lesson.",
-                confirmLabel: "Delete",
+                message: isSelfDelete
+                  ? "Delete this comment? It will be hidden from the lesson."
+                  : "Remove this comment as moderator? It will be hidden from the lesson.",
+                confirmLabel: isSelfDelete ? "Delete" : "Remove",
                 danger: true,
                 onConfirm: () => void deleteOwnComment(comment),
               });
             }}
           >
-            {commentActionBusyId === comment.id ? "Deleting..." : "Delete"}
+            {commentActionBusyId === comment.id
+              ? (comment.userId === userId ? "Deleting..." : "Removing...")
+              : (comment.userId === userId ? "Delete" : "Remove")}
           </button>}
           <button type="button" style={{ minHeight: 44 }} disabled={historyLoadingId !== null} onClick={() => void toggleCommentHistory(comment.id)}>
             {historyCommentId === comment.id ? "Hide history" : historyLoadingId === comment.id ? "Loading history..." : "History"}
@@ -1299,6 +1394,16 @@ export default function LessonComments({
 
       {/* Render any orphan replies gracefully */}
       {orphanReplies.map((comment) => renderCommentCard(comment, true))}
+      {commentPagination?.hasMore && (
+        <button
+          type="button"
+          className="comment-load-more"
+          disabled={loadingMoreComments || loading}
+          onClick={() => void loadMoreComments()}
+        >
+          {loadingMoreComments ? "Loading more comments…" : "Load more comments"}
+        </button>
+      )}
 
       <form className="comments-form" onSubmit={(event) => void post(event)}>
         <label htmlFor="lesson-comment">{replyTo ? "Reply to comment" : "Add a comment"} (use @username to mention)</label>
@@ -1507,10 +1612,13 @@ export default function LessonComments({
                 </div>
                 <p style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{comment.content}</p>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <button type="button" style={{ minHeight: 40 }} onClick={() => void moderate(comment.id, "APPROVED")}>✓ Approve</button>
+                  <button type="button" style={{ minHeight: 40 }} disabled={moderatingCommentId === comment.id} onClick={() => void moderate(comment.id, "APPROVED")}>
+                    {moderatingCommentId === comment.id ? "Working…" : "✓ Approve"}
+                  </button>
                   <button
                     type="button"
                     style={{ minHeight: 40 }}
+                    disabled={moderatingCommentId === comment.id}
                     onClick={() => {
                       setConfirmDialog({
                         message: "Reject this comment?",
@@ -1633,6 +1741,7 @@ export default function LessonComments({
             setComments((prev) =>
               prev.map((c) => (c.id === commentId ? { ...c, hasReported: true } : c)),
             );
+            if (isModerator) void loadReports();
           }}
         />
       )}

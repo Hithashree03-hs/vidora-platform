@@ -5,7 +5,6 @@ import { verifyCommentCaptchaChallenge } from "./comment-captcha.service.js";
 import { inspectCommentContent } from "./commentSafety.js";
 import { getActiveProviderIdentity, translateCommentText } from "./translation.service.js";
 import {
-  createNotificationsForApprovedComment,
   processNotificationOutbox,
   recordNotificationOutboxEvents,
 } from "./notification.service.js";
@@ -515,8 +514,36 @@ export async function createLessonComment(
         reason: initialReason,
       },
     });
+    if (
+      initialStatus === CommentStatus.APPROVED &&
+      typeof (tx as { notificationOutbox?: { upsert?: unknown } }).notificationOutbox?.upsert === "function"
+    ) {
+      const parentComment =
+        resolvedParentId && typeof (tx as { comment?: { findUnique?: unknown } }).comment?.findUnique === "function"
+          ? await tx.comment.findUnique({
+              where: { id: resolvedParentId },
+              select: { id: true, userId: true },
+            })
+          : null;
+      await recordNotificationOutboxEvents(tx, {
+        id: comment.id,
+        userId: comment.userId,
+        lessonId: comment.lessonId,
+        parentId: comment.parentId,
+        mentions: mentionedUsers.map(({ id }) => ({ userId: id })),
+        parent: parentComment,
+      });
+    }
     return comment;
   });
+  if (
+    created.status === CommentStatus.APPROVED &&
+    typeof (prisma as { notificationOutbox?: { findMany?: unknown } }).notificationOutbox?.findMany === "function"
+  ) {
+    await processNotificationOutbox().catch((err) => {
+      console.error("Immediate notification outbox processing error:", err);
+    });
+  }
   return created;
 }
 
@@ -544,16 +571,20 @@ export async function editLessonComment(userId: string, commentId: string, conte
     }
   }
   const mentionedUsers = await findMentionedUsers(normalized);
-  await prisma.$transaction(async (tx) => {
+  const edited = await prisma.$transaction(async (tx) => {
     const inspection = inspectCommentContent(normalized);
     const requiresReview = inspection.requiresReview;
+    const wasRejected = comment.status === CommentStatus.REJECTED;
     const shouldPreModerate = requiresReview ||
+      wasRejected ||
       process.env.COMMENT_REQUIRE_PRE_MODERATION === "true" ||
       (process.env.NODE_ENV === "test" && process.env.COMMENT_AUTO_APPROVE !== "true");
     const editStatus = shouldPreModerate ? CommentStatus.PENDING : CommentStatus.APPROVED;
     const editReason = requiresReview
       ? (inspection.reviewReason || "Flagged for moderator review: detected personal insults or harassment in edit")
-      : (editStatus === CommentStatus.APPROVED ? "Edited comment passed safety filters" : "Edited comment requires review");
+      : wasRejected
+        ? "Edited rejected comment requires moderator review"
+        : (editStatus === CommentStatus.APPROVED ? "Edited comment passed safety filters" : "Edited comment requires review");
 
     const result = await tx.comment.updateMany({
       where: { id: commentId, userId, revisionVersion: comment.revisionVersion },
@@ -575,7 +606,36 @@ export async function editLessonComment(userId: string, commentId: string, conte
         reason: editReason,
       },
     });
+    if (
+      editStatus === CommentStatus.APPROVED &&
+      typeof (tx as { notificationOutbox?: { upsert?: unknown } }).notificationOutbox?.upsert === "function"
+    ) {
+      const parentComment =
+        comment.parentId && typeof (tx as { comment?: { findUnique?: unknown } }).comment?.findUnique === "function"
+          ? await tx.comment.findUnique({
+              where: { id: comment.parentId },
+              select: { id: true, userId: true },
+            })
+          : null;
+      await recordNotificationOutboxEvents(tx, {
+        id: commentId,
+        userId: comment.userId,
+        lessonId: comment.lessonId,
+        parentId: comment.parentId,
+        mentions: mentionedUsers.map(({ id }) => ({ userId: id })),
+        parent: parentComment,
+      });
+    }
+    return editStatus;
   });
+  if (
+    edited === CommentStatus.APPROVED &&
+    typeof (prisma as { notificationOutbox?: { findMany?: unknown } }).notificationOutbox?.findMany === "function"
+  ) {
+    await processNotificationOutbox().catch((err) => {
+      console.error("Immediate notification outbox processing error:", err);
+    });
+  }
   return prisma.comment.findUniqueOrThrow({ where: { id: commentId }, select: commentSelection });
 }
 
@@ -649,6 +709,9 @@ export async function listCommentReports(userId: string, filter: CommentModerati
 
 export async function reviewCommentReport(userId: string, reportId: string, status: "RESOLVED" | "DISMISSED", removeComment = false) {
   if (!(await isCommentModerator(userId))) throw new CommentAccessError("Moderator access is required.", 403);
+  if (status === "DISMISSED" && removeComment) {
+    throw new CommentAccessError("Cannot remove a comment when dismissing a report.", 400);
+  }
   return prisma.$transaction(async (tx) => {
     const report = await tx.commentReport.findFirst({
       where: { id: reportId, status: "OPEN" },
@@ -669,10 +732,11 @@ export async function reviewCommentReport(userId: string, reportId: string, stat
 
     if (removeComment) {
       if (!report.comment.deletedAt) {
+        const hasReplies = (report.comment._count?.replies ?? 0) > 0;
         const moderated = await tx.comment.updateMany({
           where: { id: report.comment.id, deletedAt: null, revisionVersion: report.comment.revisionVersion },
           data: {
-            status: CommentStatus.REJECTED,
+            status: hasReplies ? CommentStatus.APPROVED : CommentStatus.REJECTED,
             deletedAt: reviewedAt,
             content: "[hidden by moderation]",
             revisionVersion: { increment: 1 },
@@ -857,6 +921,10 @@ export async function deleteLessonComment(userId: string, commentId: string) {
     await tx.commentModerationAction.create({
       data: { commentId, actorId: userId, action: CommentStatus.REJECTED, reason: author ? "Deleted by author" : "Deleted by moderator" },
     });
+    await (tx as { commentReport?: typeof tx.commentReport }).commentReport?.updateMany?.({
+      where: { commentId, status: "OPEN" },
+      data: { status: "RESOLVED", reviewedBy: userId, reviewedAt: deletedAt },
+    });
   });
   return { id: commentId };
 }
@@ -876,7 +944,7 @@ export async function listPendingComments(userId: string, filter: CommentModerat
   if (!(await isCommentModerator(userId))) {
     throw new CommentAccessError("Moderator access is required.", 403);
   }
-  return prisma.comment.findMany({
+  const pending = await prisma.comment.findMany({
     where: {
       status: CommentStatus.PENDING,
       lessonId: { not: null },
@@ -889,6 +957,7 @@ export async function listPendingComments(userId: string, filter: CommentModerat
     orderBy: { createdAt: "asc" },
     take: 200,
   });
+  return pending.filter((comment) => !comment.deletedAt);
 }
 
 export async function moderateComment(
@@ -906,6 +975,7 @@ export async function moderateComment(
         id: true,
         content: true,
         language: true,
+        deletedAt: true,
         revisionVersion: true,
         userId: true,
         lessonId: true,
@@ -916,12 +986,19 @@ export async function moderateComment(
       },
     });
     if (!existing) throw new CommentAccessError("Comment not found.", 404);
-    const content = status === "REJECTED" && existing._count.replies > 0 ? "[hidden by moderation]" : undefined;
+    if (existing.deletedAt) throw new CommentAccessError("Deleted comments cannot be moderated.", 409);
+    const hasReplies = (existing._count?.replies ?? 0) > 0;
+    const isThreadedRemoval = status === "REJECTED" && hasReplies;
+    const nextStatus = isThreadedRemoval ? CommentStatus.APPROVED : status;
+    const content = isThreadedRemoval ? "[hidden by moderation]" : undefined;
+    const moderatedAt = new Date();
     const updated = await tx.comment.updateMany({
-      where: { id: commentId, status: { not: status }, revisionVersion: existing.revisionVersion },
+      where: isThreadedRemoval
+        ? { id: commentId, deletedAt: null, revisionVersion: existing.revisionVersion }
+        : { id: commentId, status: { not: status }, revisionVersion: existing.revisionVersion },
       data: {
-        status,
-        ...(content ? { content, deletedAt: new Date() } : {}),
+        status: nextStatus,
+        ...(content ? { content, deletedAt: moderatedAt } : {}),
         revisionVersion: { increment: 1 },
       },
     });
@@ -936,6 +1013,12 @@ export async function moderateComment(
       });
     }
     await tx.commentModerationAction.create({ data: { commentId, actorId: userId, action: status } });
+    if (status === "REJECTED") {
+      await (tx as { commentReport?: typeof tx.commentReport }).commentReport?.updateMany?.({
+        where: { commentId, status: "OPEN" },
+        data: { status: "RESOLVED", reviewedBy: userId, reviewedAt: moderatedAt },
+      });
+    }
 
     // Durable Transactional Outbox: Record notification events within the same atomic transaction
     if (status === "APPROVED") {

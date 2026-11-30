@@ -9,7 +9,12 @@ vi.mock("nodemailer", () => ({
   default: { createTransport: createTransportMock },
 }));
 
-import { OtpEmailDeliveryError, sendLoginOtp } from "../src/services/email.service.js";
+import {
+  OtpEmailDeliveryError,
+  sendLoginOtp,
+  sendSecurityAlertEmail,
+  sendSubscriptionReceipt,
+} from "../src/services/email.service.js";
 
 const trackedEnv = [
   "NODE_ENV", "RESEND_API_KEY", "EMAIL_FROM", "EMAIL_PROVIDER", "DEV_OTP_ENABLED", "DEV_OTP_RECIPIENT",
@@ -280,5 +285,65 @@ describe("sendLoginOtp", () => {
     expect(error).toBeInstanceOf(OtpEmailDeliveryError);
     expect(error).toMatchObject({ code: "OTP_SMTP_CONNECTION_FAILED" });
     expect(String(error)).not.toContain("ECONNREFUSED");
+  });
+
+  it("delivers subscription receipts through Apps Script even when EMAIL_FROM is unset", async () => {
+    process.env.EMAIL_PROVIDER = "apps_script";
+    process.env.GOOGLE_APPS_SCRIPT_URL = "https://script.google.com/macros/s/test-deployment/exec";
+    process.env.GOOGLE_APPS_SCRIPT_SECRET = "test-apps-script-secret";
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({ success: true }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await sendSubscriptionReceipt({
+      email: "learner@example.test",
+      name: "Learner",
+      plan: "BRONZE",
+      billingPeriod: "MONTHLY",
+      amountPaise: 19900,
+      currency: "INR",
+      invoiceNumber: "VID-2026-001",
+      orderId: "order_test_1",
+      paymentId: "pay_test_1",
+      expiresAt: new Date("2026-12-30T00:00:00.000Z"),
+    });
+
+    expect(result).toEqual({ sent: true });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body as string) as Record<string, string>;
+    expect(requestBody.to).toBe("learner@example.test");
+    expect(requestBody.subject).toContain("VID-2026-001");
+    expect(requestBody.body).toContain("Support: Vidora Support");
+  });
+
+  it("delivers security alert emails through Apps Script even when EMAIL_FROM is unset", async () => {
+    process.env.EMAIL_PROVIDER = "apps_script";
+    process.env.GOOGLE_APPS_SCRIPT_URL = "https://script.google.com/macros/s/test-deployment/exec";
+    process.env.GOOGLE_APPS_SCRIPT_SECRET = "test-apps-script-secret";
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({ success: true }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await sendSecurityAlertEmail({
+      email: "learner@example.test",
+      name: "Learner",
+      title: "New device sign-in",
+      eventType: "LOGIN_SUCCESS",
+      timestamp: new Date("2026-11-30T10:00:00.000Z"),
+      ipAddress: "203.0.113.10",
+    });
+
+    expect(result).toEqual({ sent: true });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body as string) as Record<string, string>;
+    expect(requestBody.to).toBe("learner@example.test");
+    expect(requestBody.subject).toContain("New device sign-in");
+    expect(requestBody.body).toContain("Support: Vidora Support");
   });
 });

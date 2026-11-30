@@ -12,6 +12,7 @@ import callRoutes from "./routes/call.routes.js";
 import notificationRoutes from "./routes/notification.routes.js";
 import videoRoutes from "./routes/video.routes.js";
 import { resolveCorsOrigins } from "./config/cors.js";
+import { errorHandler } from "./middleware/errorHandler.js";
 
 const app = express();
 
@@ -81,5 +82,6 @@ app.use("/api/v1/calls", callRoutes);
 app.use("/api/v1/notifications", notificationRoutes);
 app.use("/api/v1/videos", videoRoutes);
 
+app.use(errorHandler);
 
 export default app;

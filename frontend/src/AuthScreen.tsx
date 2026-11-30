@@ -9,6 +9,7 @@ type AuthUser = {
   username: string;
   email: string;
   plan: string;
+  role?: "USER" | "ADMIN";
 };
 
 type AuthResult = {

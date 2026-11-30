@@ -60,7 +60,7 @@ describe("subscription receipt recovery", () => {
     receiptMock.mockResolvedValue({ sent: false, reason: "EMAIL_NOT_CONFIGURED" });
     const response = await request(makeApp()).post("/subscription-1/receipt");
     expect(response.status).toBe(503);
-    expect(response.body.message).toContain("RESEND_API_KEY and EMAIL_FROM");
+    expect(response.body.message).toContain("active email provider");
   });
 
   it("does not email when no owner-scoped paid record exists", async () => {

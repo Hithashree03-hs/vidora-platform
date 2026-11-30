@@ -266,6 +266,30 @@ function containsTargetedHarassment(sentence: string, terms: string[]): boolean 
   return PERSON_REFERENCE_PATTERN.test(cleaned) || /@[\p{L}\p{N}_]{2,32}/u.test(sentence);
 }
 
+const NON_LINK_FILE_EXTENSIONS = new Set([
+  "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx",
+  "py", "css", "scss", "html", "htm", "json", "log",
+  "md", "txt", "sql", "yml", "yaml", "xml", "csv",
+  "java", "cpp", "vue", "svelte", "prisma",
+  "png", "jpg", "jpeg", "gif", "webp", "svg", "mp4", "vtt",
+]);
+
+function hasExternalOrMaliciousLink(text: string): boolean {
+  if (/(?:\b(?:https?|ftp):\/\/|www\.\S+|\b(?:javascript|vbscript):|data:text\/html|\b(?:\d{1,3}\.){3}\d{1,3}\b)/iu.test(text)) {
+    return true;
+  }
+
+  const domainPattern = /\b(?:[\p{L}\p{N}-]+\.)+([\p{L}]{2,})\b([/:?#]\S*)?/giu;
+  for (const match of text.matchAll(domainPattern)) {
+    const extension = (match[1] ?? "").toLowerCase();
+    const trailingUrlPart = match[2] ?? "";
+    if (!NON_LINK_FILE_EXTENSIONS.has(extension) || trailingUrlPart.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function inspectCommentContent(
   content: string,
   options: { blockedTerms?: string[]; spamTerms?: string[] } = {},
@@ -292,15 +316,17 @@ export function inspectCommentContent(
     containsTermMatch(spaced, cleaned, blockedTerms) ||
     containsTermMatch(collapsedSpaced, collapsedCleaned, blockedTerms);
 
-  // 2. Check spam terms
+  // 2. Check spam terms and single-comment word flooding
   const spamTerms = ["click here", "free money", "crypto giveaway", "buy followers", ...(options.spamTerms ?? [])];
+  const hasWordFlooding = /\b([\p{L}\p{N}]{2,})\b(?:\s+\1\b){7,}/iu.test(spaced);
   const containsSpam =
+    hasWordFlooding ||
     containsTermMatch(spaced, cleaned, spamTerms) ||
     containsTermMatch(collapsedSpaced, collapsedCleaned, spamTerms);
 
   // 3. Check links
   const withoutInvisible = normalized.replace(INVISIBLE_CHARACTERS, "");
-  const containsLink = /(?:\b(?:https?|ftp):\/\/|www\.\S+|\b(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b)/iu.test(withoutInvisible);
+  const containsLink = hasExternalOrMaliciousLink(withoutInvisible);
 
   // 4. Check repeated symbols and emoji flooding
   const visibleChars = characters.filter((character) => !/\s/u.test(character));

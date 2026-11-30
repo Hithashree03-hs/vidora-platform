@@ -283,7 +283,16 @@ export default function App() {
   const [themeSaving, setThemeSaving] = useState(false);
   const [billingPeriod, setBillingPeriod] = useState<"MONTHLY" | "QUARTERLY" | "YEARLY">("MONTHLY");
   const [plans, setPlans] = useState<SubscriptionPlanView[]>(defaultPlans);
-  useEffect(() => { void apiFetch("/subscriptions/plans").then((response) => setPlans((response as { data: SubscriptionPlanView[] }).data)).catch(() => setPlans([])); }, []);
+  useEffect(() => {
+    void apiFetch("/subscriptions/plans")
+      .then((response) => {
+        const incoming = (response as { data?: SubscriptionPlanView[] })?.data;
+        if (Array.isArray(incoming) && incoming.length > 0) {
+          setPlans(incoming);
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   const [backendStatus, setBackendStatus] =
 
@@ -295,7 +304,7 @@ export default function App() {
 
   const [coursesError, setCoursesError] = useState("");
 
-  const [auth, setAuth] = useState<{ user: { id: string; name: string; username?: string; email: string; plan: string }; token: string; theme?: "LIGHT" | "DARK"; themePreference?: ThemePreference } | null>(() => {
+  const [auth, setAuth] = useState<{ user: { id: string; name: string; username?: string; email: string; plan: string; role?: "USER" | "ADMIN" }; token: string; theme?: "LIGHT" | "DARK"; themePreference?: ThemePreference } | null>(() => {
   try { return JSON.parse(sessionStorage.getItem("vidora-auth") ?? "null"); }
   catch { return null; }
 });
@@ -1303,6 +1312,10 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
 
               </div>
 
+            <button type="button" className="mobile-logout-button" onClick={handleLogout}>
+              Logout
+            </button>
+
           </div>
 
         </header>
@@ -1636,35 +1649,35 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                 </div>
 
                 <div className="panel goal-panel">
-
                   <div className="section-heading">
-
                     <div>
-
-                      <h2>Your weekly goal</h2>
-
+                      <h2>Your learning progress</h2>
                       <p>Consistency is everything.</p>
-
                     </div>
-
                     <span className="goal-icon">✦</span>
-
                   </div>
-
                   <div className="goal-number">
-
-                    — <span>/ progress not connected</span>
-
+                    {!auth ? (
+                      <>— <span>/ sign in to track</span></>
+                    ) : myCoursesLoading ? (
+                      <>... <span>/ loading progress</span></>
+                    ) : myCoursesError ? (
+                      <>— <span>/ unavailable</span></>
+                    ) : (
+                      <>{dashboardStats.completedLessons} <span>/ {dashboardStats.totalLessons} lessons</span></>
+                    )}
                   </div>
-
                   <p className="muted">
-
-                    Your actual learning statistics will appear when lesson
-
-                    progress is connected to your account.
-
+                    {!auth
+                      ? "Sign in to track your completed lessons and watch time."
+                      : myCoursesLoading
+                        ? "Calculating your completed lessons and watch time."
+                        : myCoursesError
+                          ? myCoursesError
+                          : myCourses.length === 0
+                            ? "Enroll in a course to start tracking lessons and watch time."
+                            : `${dashboardStats.progressPercent}% overall completion · ${formatWatchTime(dashboardStats.totalWatchTimeSeconds)} watched`}
                   </p>
-
                 </div>
 
               </section>
@@ -1901,7 +1914,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                     token={auth.token}
                     userId={auth.user.id}
                     email={authenticatedProfile?.id === auth.user.id ? authenticatedProfile.email : auth.user.email}
-                    userRole={authenticatedProfile?.id === auth.user.id ? authenticatedProfile.role : undefined}
+                    userRole={authenticatedProfile?.id === auth.user.id ? authenticatedProfile.role : auth.user.role}
                   />}
 
                   {selectedCourse.lessons.length === 0 ? (

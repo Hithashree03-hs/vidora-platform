@@ -50,7 +50,12 @@ const reportSchema = z.object({
   details: z.string().trim().max(500).optional(),
 });
 const translationSchema = z.object({ targetLanguage: languageSchema.refine((value) => value !== "und").optional() });
-const reportReviewSchema = z.object({ status: z.enum(["RESOLVED", "DISMISSED"]), removeComment: z.boolean().optional().default(false) });
+const reportReviewSchema = z
+  .object({ status: z.enum(["RESOLVED", "DISMISSED"]), removeComment: z.boolean().optional().default(false) })
+  .refine((data) => !(data.status === "DISMISSED" && data.removeComment), {
+    message: "Cannot remove a comment when dismissing a report.",
+    path: ["removeComment"],
+  });
 const moderationFilterSchema = z.object({
   lessonId: lessonIdSchema.optional(),
   courseId: lessonIdSchema.optional(),
@@ -306,7 +311,12 @@ export async function reviewReport(req: AuthenticatedRequest, res: Response) {
   if (!req.userId) return void res.status(401).json({ success: false, message: "Authentication required." });
   const id = lessonIdSchema.safeParse(req.params.reportId);
   const input = reportReviewSchema.safeParse(req.body);
-  if (!id.success || !input.success) return void res.status(400).json({ success: false, message: "Choose RESOLVED or DISMISSED." });
+  if (!id.success || !input.success) {
+    const customMsg = !input.success && input.error.issues.some((issue) => issue.path.includes("removeComment"))
+      ? "Cannot remove a comment when dismissing a report."
+      : "Choose RESOLVED or DISMISSED.";
+    return void res.status(400).json({ success: false, message: customMsg });
+  }
   try { res.json({ success: true, data: await reviewCommentReport(req.userId, id.data, input.data.status, input.data.removeComment) }); }
   catch (error) { sendError(res, error, "Unable to review report."); }
 }

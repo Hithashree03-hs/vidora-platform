@@ -28,6 +28,7 @@ export interface VideoPageProps {
   userId?: string;
   userEmail?: string;
   userPlan?: string;
+  userRole?: "USER" | "ADMIN" | null;
   onLessonComplete?: (lessonId: string) => void;
   onProgress?: (seconds: number) => void;
   onPreviousLesson?: () => void;
@@ -44,6 +45,7 @@ export default function VideoPage({
   userId,
   userEmail,
   userPlan = "FREE",
+  userRole,
   onLessonComplete,
   onProgress,
   onPreviousLesson,
@@ -209,6 +211,7 @@ export default function VideoPage({
             token={token}
             userId={userId}
             email={userEmail}
+            userRole={userRole}
           />
         </section>
       )}

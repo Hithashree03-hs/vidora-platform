@@ -295,7 +295,7 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
 
     return {
       verificationRequired: false,
-      user: { id: user.id, name: user.name, username: user.username, email: user.email, plan: user.plan, theme: user.theme },
+      user: { id: user.id, name: user.name, username: user.username, email: user.email, plan: user.plan, role: user.role ?? "USER", theme: user.theme },
       theme: getLoginTheme(user.theme),
       themePreference: user.theme,
       token,
@@ -492,7 +492,7 @@ export async function verifyLoginOtp(input: unknown, metadata: LoginMetadata = {
   await createLoginRecord(challenge.userId, metadata, "OTP_VERIFIED_LOGIN", true, true);
   const { token } = await createUserSession(challenge.userId, metadata);
   return {
-    user: { id: challenge.user.id, name: challenge.user.name, username: challenge.user.username, email: challenge.user.email, plan: challenge.user.plan, theme: challenge.user.theme },
+    user: { id: challenge.user.id, name: challenge.user.name, username: challenge.user.username, email: challenge.user.email, plan: challenge.user.plan, theme: challenge.user.theme, role: challenge.user.role ?? "USER" },
     theme: getLoginTheme(challenge.user.theme),
     themePreference: challenge.user.theme,
     token,

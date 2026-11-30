@@ -73,7 +73,7 @@ export async function retryMySubscriptionReceipt(req: AuthenticatedRequest, res:
       expiresAt: subscription.expiresAt,
     });
     if (!delivery.sent) {
-      res.status(503).json({ success: false, message: "Receipt email is not configured. Set RESEND_API_KEY and EMAIL_FROM." });
+      res.status(503).json({ success: false, message: "Receipt email is not configured for the active email provider." });
       return;
     }
     res.json({ success: true, message: "Receipt email sent." });

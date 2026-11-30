@@ -6,7 +6,7 @@
 }
 
 .vidora.light {
-  --surface-shadow: 0 16px 42px rgba(42, 52, 85, 0.07);
+  --surface-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
   --surface-highlight: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 
@@ -56,6 +56,7 @@
 }
 
 .panel { backdrop-filter: blur(18px); }
+.vidora.light .panel { backdrop-filter: none; }
 .stat-card, .course-card, .plan-card, .lesson-comment,
 .download-history-item, .subscription-record-card {
   transition: transform 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
@@ -65,6 +66,11 @@
   transform: translateY(-2px);
   border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
   box-shadow: 0 22px 48px rgba(4, 8, 20, .17);
+}
+.vidora.light .course-card:hover, .vidora.light .plan-card:hover,
+.vidora.light .download-history-item:hover, .vidora.light .subscription-record-card:hover {
+  border-color: #d4d4d8;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.08);
 }
 
 .course-card { display: flex; flex-direction: column; }
@@ -180,6 +186,7 @@
 .project-tracker > div:nth-child(2) > div:nth-child(2) { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)) !important; }
 .project-tracker > div:nth-child(2) > div:nth-child(4) { grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)) !important; }
 .project-tracker input { max-width: 100%; min-height: 42px; }
+.vidora.light .project-tracker input::placeholder { color: rgba(255, 255, 255, 0.72); opacity: 1; }
 
 footer { margin-top: 40px; padding: 18px 0 8px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
 footer span { color: var(--text); }
@@ -192,7 +199,7 @@ footer span { color: var(--text); }
 
 @media (max-width: 700px) {
   .sidebar { width: 100%; padding: 11px 14px 9px; box-shadow: 0 10px 24px rgba(4, 9, 22, .08); }
-  .topbar { position: relative; min-height: 60px; padding: 9px 14px; }
+  .topbar { position: relative; top: 0; min-height: 60px; height: auto; padding: 9px 14px; }
   .topbar-context > span { display: none; }
   .topbar-context > strong { max-width: 34vw; font-size: 12px; }
   .top-actions { width: auto; gap: 7px; }
@@ -208,7 +215,7 @@ footer span { color: var(--text); }
 }
 
 @media (max-width: 520px) {
-  .topbar { align-items: flex-start; gap: 8px; }
+  .topbar { align-items: center; gap: 8px; }
   .top-actions { flex-wrap: wrap; justify-content: flex-end; }
   .theme-auto-btn { display: none; }
   .page-content { padding-right: 14px; padding-left: 14px; }
@@ -236,17 +243,17 @@ footer span { color: var(--text); }
   color: var(--text);
   background: var(--panel);
 }
-.vidora .page-content .vidora-player-actions select {
+.vidora .page-content .vidora-player .vidora-player-actions select {
   color: #f8fafc;
   background: #121a2a;
   border-color: #61708b;
   color-scheme: dark;
 }
-.vidora .page-content .vidora-player-actions select option {
+.vidora .page-content .vidora-player .vidora-player-actions select option {
   color: #f8fafc;
   background: #111827;
 }
-.vidora .page-content .vidora-player-actions select:focus-visible {
+.vidora .page-content .vidora-player .vidora-player-actions select:focus-visible {
   border-color: #a78bfa;
   outline: 2px solid #a78bfa;
   outline-offset: 2px;
@@ -304,9 +311,8 @@ footer span { color: var(--text); }
   box-shadow: var(--surface-shadow);
 }
 .vidora.light .page-content .panel {
-  background:
-    radial-gradient(ellipse at 100% 0%, rgba(99, 102, 241, .065), transparent 29rem),
-    linear-gradient(145deg, #ffffff 0%, #fdfcff 62%, #f4fbff 100%);
+  background: #ffffff;
+  backdrop-filter: none;
 }
 .vidora:not(.light) .page-content .panel {
   background:
@@ -318,7 +324,8 @@ footer span { color: var(--text); }
   box-shadow: 0 12px 30px rgba(53, 64, 111, .07);
 }
 .vidora.light .page-content .security-section {
-  background: linear-gradient(135deg, #ffffff 0%, #fcfbff 70%, #f4fbff 100%);
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 .vidora:not(.light) .page-content .security-section {
   background: linear-gradient(135deg, color-mix(in srgb, var(--panel) 92%, #6952ce), var(--panel) 65%, #10212a);
@@ -334,13 +341,35 @@ footer span { color: var(--text); }
   box-shadow: 0 10px 26px rgba(28, 39, 84, .07);
   transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
+.vidora .page-content .comment-load-more {
+  display: block;
+  min-height: 44px;
+  margin: 18px auto;
+  padding: 9px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel2);
+  color: var(--text);
+  font: inherit;
+}
+.vidora .page-content .comment-load-more:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel2));
+}
 .vidora .page-content .lesson-comment:hover {
   transform: translateY(-1px);
   border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
   box-shadow: 0 15px 32px rgba(28, 39, 84, .11);
 }
+.vidora.light .page-content .lesson-comment:hover {
+  border-color: #d4d4d8;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.07);
+}
 .vidora .page-content .lesson-comment-reply {
   border-left-color: color-mix(in srgb, #14b8a6 68%, var(--accent));
+}
+.vidora.light .page-content .lesson-comment-reply {
+  border-left-color: #0e7490;
 }
 .vidora .page-content .comment-actions button {
   transition: transform 140ms ease, background 140ms ease, border-color 140ms ease;
@@ -396,6 +425,32 @@ footer span { color: var(--text); }
 .notifications-empty-icon { color: var(--accent); font-size: 22px; }
 .notifications-empty strong { font-size: 13px; }
 .notifications-empty p { max-width: 330px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.vidora.light .mention-notifications .notification-popover {
+  border-color: var(--border);
+  background: #ffffff;
+  backdrop-filter: none;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.1);
+}
+.vidora.light .notification-popover > div:first-child {
+  border-bottom-color: var(--border);
+}
+.vidora.light .notification-card {
+  border-color: var(--border);
+  border-left-color: #d4d4d8;
+  background: #f4f4f5;
+}
+.vidora.light .notification-card.is-unread {
+  border-left-color: #6d28d9;
+  background: #f5f3ff;
+}
+.vidora.light .notification-card:hover {
+  border-color: #d4d4d8;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.07);
+}
+.vidora.light .notifications-empty {
+  border-color: var(--border);
+  background: #fafafa;
+}
 
 @media (prefers-reduced-motion: reduce) {
   .vidora .page-content .lesson-comment,
@@ -427,50 +482,45 @@ footer span { color: var(--text); }
 }
 
 :root[data-theme="light"] {
-  --bg: #f3f5fc;
+  --bg: #f7f7f8;
   --panel: #ffffff;
-  --panel2: #f5f5ff;
-  --border: #dfe3f2;
-  --text: #19213a;
-  --muted: #68748f;
+  --panel2: #f4f4f5;
+  --border: #e4e4e7;
+  --text: #18181b;
+  --muted: #52525b;
   --accent: #7257e9;
   --accent-strong: #5f43d1;
-  --accent-cool: #168f91;
+  --accent-cool: #0e7490;
   --accent-warm: #b66a24;
   --action-start: #7356dd;
   --action-mid: #5665cf;
   --action-end: #167f7d;
-  --success: #137c62;
-  --danger: #c33b52;
-  --surface-shadow: 0 18px 44px rgba(47, 57, 112, .085);
+  --success: #15803d;
+  --danger: #b91c1c;
+  --surface-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
 }
 
 body { background: var(--bg); color: var(--text); }
 .vidora {
   background: var(--bg);
   background-attachment: fixed;
-  transition: background-color 180ms ease, color 180ms ease;
 }
 .vidora.light {
-  --bg: #f3f5fc;
+  --bg: #f7f7f8;
   --panel: #ffffff;
-  --panel2: #f5f5ff;
-  --border: #dfe3f2;
-  --text: #19213a;
-  --muted: #68748f;
+  --panel2: #f4f4f5;
+  --border: #e4e4e7;
+  --text: #18181b;
+  --muted: #52525b;
   --accent: #7257e9;
   --accent-strong: #5f43d1;
-  --accent-cool: #168f91;
+  --accent-cool: #0e7490;
   --accent-warm: #a65f1d;
   --action-start: #7356dd;
   --action-mid: #5665cf;
   --action-end: #167f7d;
-  --surface-shadow: 0 18px 44px rgba(47, 57, 112, .085);
-  background:
-    radial-gradient(ellipse at 11% 0%, rgba(133, 103, 242, .16), transparent 34rem),
-    radial-gradient(ellipse at 97% 18%, rgba(34, 190, 178, .12), transparent 38rem),
-    radial-gradient(ellipse at 45% 100%, rgba(255, 193, 118, .08), transparent 38rem),
-    linear-gradient(135deg, #f5f4ff 0%, #f6f9ff 52%, #effaf8 100%);
+  --surface-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+  background: #f7f7f8;
 }
 .vidora.dark {
   --bg: #0b1020;
@@ -495,9 +545,10 @@ body { background: var(--bg); color: var(--text); }
 .main-content { background: transparent; }
 
 .vidora.light .sidebar {
-  border-right-color: #e1e3f4;
-  background: linear-gradient(180deg, rgba(255,255,255,.94), rgba(247,246,255,.96) 58%, rgba(239,250,249,.96));
-  box-shadow: 12px 0 38px rgba(60, 67, 122, .055);
+  border-right-color: var(--border);
+  background: #ffffff;
+  box-shadow: 1px 0 6px rgba(0, 0, 0, 0.03);
+  backdrop-filter: none;
 }
 .vidora.dark .sidebar {
   border-right-color: rgba(160, 177, 218, .13);
@@ -508,17 +559,17 @@ body { background: var(--bg); color: var(--text); }
   background: linear-gradient(145deg, #b59aff 0%, #7559ec 57%, #477de2 100%);
   box-shadow: 0 10px 24px rgba(111, 82, 220, .28);
 }
-.vidora.light .brand { color: #242043; }
+.vidora.light .brand { color: #18181b; }
 .vidora.dark .brand { color: #f1edff; }
-.vidora.light .nav-section-label { color: #8590aa; }
+.vidora.light .nav-section-label { color: #71717a; }
 .vidora.dark .nav-section-label { color: #7e8aa6; }
-.vidora.light .nav-item { color: #5e6b87; }
+.vidora.light .nav-item { color: #52525b; }
 .vidora.dark .nav-item { color: #a8b2c8; }
 .vidora.light .nav-item:hover,
 .vidora.light .nav-item.active {
-  border-color: rgba(119, 88, 230, .18);
-  background: linear-gradient(100deg, rgba(126, 99, 235, .14), rgba(58, 186, 177, .09));
-  color: #543cb8;
+  border-color: #ddd6fe;
+  background: #f5f3ff;
+  color: #4c1d95;
 }
 .vidora.dark .nav-item:hover,
 .vidora.dark .nav-item.active {
@@ -526,13 +577,14 @@ body { background: var(--bg); color: var(--text); }
   color: #e0d7ff;
 }
 .nav-item.active { box-shadow: inset 3px 0 var(--accent), 0 10px 28px rgba(60, 50, 120, .1); }
+.vidora.light .nav-item.active { box-shadow: inset 3px 0 var(--accent); }
 .nav-icon { color: var(--accent-cool); }
 
 .vidora.light .topbar {
-  border-bottom-color: rgba(207, 213, 234, .82);
-  background: rgba(249, 250, 255, .78);
-  box-shadow: 0 8px 28px rgba(69, 79, 130, .035);
-  backdrop-filter: blur(18px);
+  border-bottom-color: var(--border);
+  background: var(--panel);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+  backdrop-filter: none;
 }
 .vidora.dark .topbar {
   border-bottom-color: rgba(154, 171, 209, .13);
@@ -547,6 +599,16 @@ body { background: var(--bg); color: var(--text); }
 .theme-button:hover, .notification:hover {
   border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
   background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+}
+.vidora.light .theme-button, .vidora.light .notification {
+  border-color: #d4d4d8;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+  backdrop-filter: none;
+}
+.vidora.light .theme-button:hover, .vidora.light .notification:hover {
+  border-color: #a1a1aa;
+  background: #f4f4f5;
 }
 .avatar { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 15%, transparent), 0 8px 18px rgba(49, 42, 104, .12); }
 
@@ -564,20 +626,18 @@ body { background: var(--bg); color: var(--text); }
 .hero h2 { color: #fff; }
 .hero p { color: #c6cde0; }
 .vidora.light .hero {
-  border-color: rgba(112, 84, 220, .24);
-  background:
-    radial-gradient(ellipse at 80% 35%, rgba(120, 98, 225, .18), transparent 32rem),
-    radial-gradient(ellipse at 100% 100%, rgba(35, 170, 160, .13), transparent 28rem),
-    linear-gradient(120deg, #ffffff, #f1edff 58%, #eaf8f6);
+  border-color: var(--border);
+  background: #ffffff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
 }
-.vidora.light .hero h2 { color: #242043; }
-.vidora.light .hero p { color: #535f79; }
-.vidora.light .hero-tag { color: #147f7d; }
+.vidora.light .hero h2 { color: #18181b; }
+.vidora.light .hero p { color: #52525b; }
+.vidora.light .hero-tag { color: #0e7490; }
 .vidora.light .upgrade-card {
-  border-color: rgba(114, 87, 233, .19);
-  background: linear-gradient(145deg, #eeeaff, #fbfaff 72%, #eaf8f6);
+  border-color: var(--border);
+  background: #fafafa;
 }
-.vidora.light .upgrade-card p { color: #65718b; }
+.vidora.light .upgrade-card p { color: #52525b; }
 .vidora.dark .upgrade-card {
   border-color: rgba(164, 138, 255, .25);
   background: linear-gradient(145deg, #211c3a, #151b31 72%, #103036);
@@ -616,8 +676,8 @@ body { background: var(--bg); color: var(--text); }
 .vidora.light .page-content .quota-card,
 .vidora.light .page-content .security-section,
 .vidora.light .page-content .prejoin-card {
-  border-color: color-mix(in srgb, var(--accent) 12%, var(--border));
-  background: linear-gradient(145deg, rgba(255,255,255,.97), rgba(250,250,255,.96) 67%, rgba(241,251,250,.92));
+  border-color: var(--border);
+  background: #ffffff;
   box-shadow: var(--surface-shadow);
 }
 .vidora.dark .page-content .panel,
@@ -635,10 +695,10 @@ body { background: var(--bg); color: var(--text); }
   background: linear-gradient(145deg, rgba(22, 31, 53, .97), rgba(17, 25, 43, .97) 68%, rgba(14, 38, 43, .94));
   box-shadow: var(--surface-shadow);
 }
-.vidora.light .page-content .stat-card:nth-child(4n + 1) { background: linear-gradient(140deg, #fff, #f1edff); }
-.vidora.light .page-content .stat-card:nth-child(4n + 2) { background: linear-gradient(140deg, #fff, #eaf8f7); }
-.vidora.light .page-content .stat-card:nth-child(4n + 3) { background: linear-gradient(140deg, #fff, #fff4e8); }
-.vidora.light .page-content .stat-card:nth-child(4n) { background: linear-gradient(140deg, #fff, #eff4ff); }
+.vidora.light .page-content .stat-card:nth-child(4n + 1),
+.vidora.light .page-content .stat-card:nth-child(4n + 2),
+.vidora.light .page-content .stat-card:nth-child(4n + 3),
+.vidora.light .page-content .stat-card:nth-child(4n) { background: #ffffff; }
 .stat-icon.purple { color: #6d52dd; background: #ebe6ff; }
 .stat-icon.cyan { color: #087e80; background: #dff7f4; }
 .stat-icon.orange { color: #aa5f20; background: #fff0df; }
@@ -652,6 +712,11 @@ body { background: var(--bg); color: var(--text); }
   border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
   box-shadow: 0 24px 50px rgba(38, 45, 100, .16);
 }
+.vidora.light .course-card:hover, .vidora.light .plan-card:hover, .vidora.light .download-history-item:hover,
+.vidora.light .subscription-record-card:hover, .vidora.light .stat-card:hover {
+  border-color: #d4d4d8;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.08);
+}
 .course-card .continue-button, .plan-card .plan-primary-button {
   min-height: 44px;
   border-color: transparent;
@@ -664,7 +729,7 @@ body { background: var(--bg); color: var(--text); }
   filter: brightness(1.07);
 }
 .text-button { color: var(--accent-strong); }
-.vidora.light .text-button:hover { background: rgba(116, 86, 229, .09); }
+.vidora.light .text-button:hover { background: #f4f4f5; }
 
 .vidora .page-content input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
 .vidora .page-content select,
@@ -674,7 +739,10 @@ body { background: var(--bg); color: var(--text); }
 }
 .vidora.light .page-content input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
 .vidora.light .page-content select,
-.vidora.light .page-content textarea { background-color: rgba(255,255,255,.92); }
+.vidora.light .page-content textarea {
+  border-color: #d4d4d8;
+  background-color: #ffffff;
+}
 .vidora .page-content :is(input, select, textarea):focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 14%, transparent);
@@ -688,8 +756,8 @@ body { background: var(--bg); color: var(--text); }
 .vidora.light .page-content .subscription-toolbar,
 .vidora.light .page-content .download-quota-bar,
 .vidora.light .page-content .watch-quota-bar {
-  border-color: rgba(22, 143, 145, .2);
-  background: linear-gradient(110deg, rgba(116, 87, 233, .08), rgba(22, 143, 145, .08));
+  border-color: var(--border);
+  background: var(--panel2);
 }
 .vidora.dark .page-content .comments-toolbar,
 .vidora.dark .page-content .subscription-toolbar,
@@ -707,10 +775,8 @@ body { background: var(--bg); color: var(--text); }
     linear-gradient(145deg, color-mix(in srgb, var(--panel) 88%, var(--accent)), var(--panel) 74%, color-mix(in srgb, var(--panel) 91%, var(--accent-cool)));
 }
 .vidora.light .page-content .plan-card-featured {
-  border-color: rgba(114, 87, 233, .3);
-  background:
-    radial-gradient(ellipse at 100% 0%, rgba(114, 87, 233, .14), transparent 24rem),
-    linear-gradient(145deg, #fff, #f5f1ff 74%, #eef9f7);
+  border-color: rgba(109, 40, 217, .35);
+  background: #ffffff;
 }
 .vidora.dark .page-content .plan-card-featured {
   background:
@@ -741,10 +807,7 @@ body { background: var(--bg); color: var(--text); }
     var(--panel);
 }
 .vidora.light .page-content .call-lobby {
-  background:
-    radial-gradient(ellipse at 0% 0%, rgba(114, 87, 233, .1), transparent 27rem),
-    radial-gradient(ellipse at 100% 100%, rgba(22, 143, 145, .1), transparent 25rem),
-    #fff;
+  background: #ffffff;
 }
 .vidora.dark .page-content .call-lobby {
   background:
@@ -756,6 +819,10 @@ body { background: var(--bg); color: var(--text); }
 .call-lobby-start, .call-lobby-join, .call-control-group {
   border-color: color-mix(in srgb, var(--accent) 13%, var(--border));
   background: color-mix(in srgb, var(--panel2) 75%, transparent);
+}
+.vidora.light .call-lobby-start, .vidora.light .call-lobby-join, .vidora.light .call-control-group {
+  border-color: var(--border);
+  background: #fafafa;
 }
 .calls-page .call-controls button:hover:not(:disabled),
 .calls-page .call-secondary-button:hover:not(:disabled),
@@ -785,15 +852,12 @@ body { background: var(--bg); color: var(--text); }
 .auth-brand > span:first-child { box-shadow: 0 10px 24px rgba(111, 82, 220, .3); }
 .auth-submit { background: linear-gradient(110deg, var(--action-start), var(--action-mid) 55%, var(--action-end)); color: #fff; }
 html[data-theme="light"] .auth-page {
-  background:
-    radial-gradient(ellipse at 10% 5%, rgba(125, 97, 230, .2), transparent 34rem),
-    radial-gradient(ellipse at 90% 92%, rgba(38, 173, 162, .16), transparent 34rem),
-    linear-gradient(135deg, #f4f1ff, #f5f8ff 56%, #eaf8f6);
+  background: #f7f7f8;
 }
 html[data-theme="light"] .auth-card {
-  border-color: rgba(116, 87, 220, .2);
-  background: linear-gradient(145deg, rgba(255,255,255,.98), rgba(250,249,255,.97) 68%, rgba(238,250,248,.96));
-  box-shadow: 0 28px 78px rgba(61, 65, 132, .16);
+  border-color: #e4e4e7;
+  background: #ffffff;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.06);
 }
 
 .project-tracker {
@@ -822,23 +886,18 @@ html[data-theme="light"] .auth-card {
 :root[data-theme="light"] {
   --accent: #7c3aed;
   --accent-strong: #6d28d9;
-  --accent-cool: #0891b2;
+  --accent-cool: #0e7490;
   --accent-warm: #c2410c;
 }
 .vidora.light {
   --accent: #7c3aed;
   --accent-strong: #6d28d9;
-  --accent-cool: #0891b2;
+  --accent-cool: #0e7490;
   --accent-warm: #c2410c;
   --action-start: #6d28d9;
   --action-mid: #c026d3;
   --action-end: #0f766e;
-  background:
-    radial-gradient(ellipse at 8% 2%, rgba(124, 58, 237, .24), transparent 34rem),
-    radial-gradient(ellipse at 98% 13%, rgba(6, 182, 212, .2), transparent 37rem),
-    radial-gradient(ellipse at 57% 100%, rgba(236, 72, 153, .13), transparent 36rem),
-    radial-gradient(ellipse at 35% 54%, rgba(245, 158, 11, .07), transparent 30rem),
-    linear-gradient(135deg, #f6f0ff 0%, #f2f7ff 52%, #ebfbf8 100%);
+  background: var(--bg);
 }
 .vidora.dark {
   --accent: #c084fc;
@@ -856,8 +915,10 @@ html[data-theme="light"] .auth-card {
 }
 
 .vidora.light .sidebar {
-  background: linear-gradient(180deg, #fff 0%, #f3edff 48%, #e8fbfa 100%);
-  border-right-color: rgba(124, 58, 237, .18);
+  background: #ffffff;
+  border-right-color: var(--border);
+  box-shadow: 1px 0 4px rgba(0, 0, 0, 0.03);
+  backdrop-filter: none;
 }
 .vidora.dark .sidebar {
   background: linear-gradient(180deg, #17132c 0%, #11172c 52%, #0c2930 100%);
@@ -865,9 +926,9 @@ html[data-theme="light"] .auth-card {
 }
 .vidora.light .nav-item:hover,
 .vidora.light .nav-item.active {
-  border-color: rgba(124, 58, 237, .24);
-  background: linear-gradient(105deg, rgba(124, 58, 237, .2), rgba(6, 182, 212, .13));
-  color: #5123ac;
+  border-color: #ddd6fe;
+  background: #f5f3ff;
+  color: #4c1d95;
 }
 .vidora.dark .nav-item:hover,
 .vidora.dark .nav-item.active {
@@ -886,11 +947,8 @@ html[data-theme="light"] .auth-card {
   box-shadow: 0 28px 68px rgba(91, 33, 182, .26);
 }
 .vidora.light .hero {
-  border-color: rgba(124, 58, 237, .3);
-  background:
-    radial-gradient(ellipse at 82% 24%, rgba(192, 38, 211, .19), transparent 30rem),
-    radial-gradient(ellipse at 100% 100%, rgba(6, 182, 212, .19), transparent 30rem),
-    linear-gradient(120deg, #fff 0%, #f0e8ff 51%, #e4fbf7 100%);
+  border-color: var(--border);
+  background: #ffffff;
 }
 .vidora.light .hero-tag { color: #0e7490; }
 
@@ -928,9 +986,10 @@ html[data-theme="light"] .auth-card {
 .vidora.light .page-content .quota-card,
 .vidora.light .page-content .security-section,
 .vidora.light .page-content .prejoin-card {
-  border-color: rgba(124, 58, 237, .17);
-  background: linear-gradient(145deg, rgba(255,255,255,.98), rgba(247,242,255,.96) 68%, rgba(233,251,249,.94));
-  box-shadow: 0 18px 46px rgba(81, 50, 148, .11);
+  border-color: var(--border);
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.045);
+  backdrop-filter: none;
 }
 .vidora.dark .page-content .panel,
 .vidora.dark .page-content .stat-card,
@@ -947,10 +1006,10 @@ html[data-theme="light"] .auth-card {
   background: linear-gradient(145deg, rgba(35, 24, 60, .97), rgba(19, 27, 49, .97) 67%, rgba(11, 48, 55, .95));
   box-shadow: 0 24px 58px rgba(0, 0, 0, .24);
 }
-.vidora.light .page-content .stat-card:nth-child(4n + 1) { background: linear-gradient(145deg, #fff, #eee5ff); }
-.vidora.light .page-content .stat-card:nth-child(4n + 2) { background: linear-gradient(145deg, #fff, #e1f8f7); }
-.vidora.light .page-content .stat-card:nth-child(4n + 3) { background: linear-gradient(145deg, #fff, #fff0e2); }
-.vidora.light .page-content .stat-card:nth-child(4n) { background: linear-gradient(145deg, #fff, #e8f0ff); }
+.vidora.light .page-content .stat-card:nth-child(4n + 1),
+.vidora.light .page-content .stat-card:nth-child(4n + 2),
+.vidora.light .page-content .stat-card:nth-child(4n + 3),
+.vidora.light .page-content .stat-card:nth-child(4n) { background: #ffffff; }
 .vidora.light .course-card:nth-child(4n + 1) { border-top: 3px solid #8b5cf6; }
 .vidora.light .course-card:nth-child(4n + 2) { border-top: 3px solid #06b6d4; }
 .vidora.light .course-card:nth-child(4n + 3) { border-top: 3px solid #f97316; }
@@ -979,8 +1038,15 @@ html[data-theme="light"] .auth-card {
 .vidora.light .page-content .subscription-toolbar,
 .vidora.light .page-content .download-quota-bar,
 .vidora.light .page-content .watch-quota-bar {
-  border-color: rgba(8, 145, 178, .28);
-  background: linear-gradient(110deg, rgba(124, 58, 237, .13), rgba(6, 182, 212, .13));
+  border-color: var(--border);
+  background: var(--panel2);
+}
+.vidora.light .page-content .watch-quota-bar.watch-quota-exhausted {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+.vidora.light .page-content .watch-quota-bar.watch-quota-exhausted .watch-quota-copy strong {
+  color: #b91c1c;
 }
 .vidora.dark .page-content .comments-toolbar,
 .vidora.dark .page-content .subscription-toolbar,
@@ -990,8 +1056,8 @@ html[data-theme="light"] .auth-card {
   background: linear-gradient(110deg, rgba(168, 85, 247, .19), rgba(6, 182, 212, .13));
 }
 .vidora.light .page-content .plan-card-featured {
-  border-color: rgba(124, 58, 237, .4);
-  background: radial-gradient(ellipse at 100% 0%, rgba(192, 38, 211, .2), transparent 24rem), linear-gradient(145deg, #fff, #f0e7ff 70%, #e4fbf7);
+  border-color: rgba(109, 40, 217, .35);
+  background: #ffffff;
 }
 .vidora.dark .page-content .plan-card-featured {
   border-color: rgba(192, 132, 252, .48);
@@ -1003,7 +1069,7 @@ html[data-theme="light"] .auth-card {
 .plan-card:nth-child(4)::before { background: linear-gradient(90deg, #06b6d4, #34d399); }
 
 .vidora.light .page-content .call-lobby {
-  background: radial-gradient(ellipse at 0% 0%, rgba(124, 58, 237, .13), transparent 27rem), radial-gradient(ellipse at 100% 100%, rgba(6, 182, 212, .15), transparent 27rem), #fff;
+  background: #ffffff;
 }
 .vidora.dark .page-content .call-lobby {
   background: radial-gradient(ellipse at 0% 0%, rgba(168, 85, 247, .21), transparent 27rem), radial-gradient(ellipse at 100% 100%, rgba(6, 182, 212, .17), transparent 27rem), var(--panel);
@@ -1013,12 +1079,57 @@ html[data-theme="light"] .auth-card {
 .lesson-comments > h3::before { background: linear-gradient(180deg, #a855f7, #06b6d4, #f97316); }
 .vidora .vidora-player-timeline-played { background: linear-gradient(90deg, #a855f7, #ec4899 55%, #22d3ee); }
 .vidora .vidora-player-actions button:hover:not(:disabled) { border-color: #22d3ee; color: #67e8f9; }
-.vidora.light .vidora-player-actions button:hover:not(:disabled) { color: #fff; }
+.vidora.light .vidora-player-controls {
+  background: #16171b;
+}
+.vidora.light .vidora-player-actions button,
+.vidora.light .vidora-player .vidora-player-actions select {
+  background: #232429;
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.28);
+  color-scheme: dark;
+}
+.vidora.light .vidora-player .vidora-player-actions select option {
+  background: #1c1d22;
+  color: #ffffff;
+}
+.vidora.light .vidora-player .vidora-player-actions select:focus-visible {
+  border-color: #c4b5fd;
+  outline: 2px solid #a78bfa;
+  outline-offset: 2px;
+}
+.vidora.light .vidora-player-actions button:hover:not(:disabled) {
+  background: #2e3038;
+  border-color: rgba(255, 255, 255, 0.55);
+  color: #ffffff;
+}
+.vidora.light .vidora-player-subtitles-menu {
+  background: #18191e;
+  border-color: rgba(255, 255, 255, 0.24);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.vidora.light .vidora-player-actions .vidora-player-subtitles-menu button {
+  border: 0;
+  background: transparent;
+  color: #ffffff;
+}
+.vidora.light .vidora-player-actions .vidora-player-subtitles-menu button[aria-checked="true"] {
+  background: rgba(167, 139, 250, 0.25);
+}
+.vidora.light .vidora-player-actions .vidora-player-subtitles-menu button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+.vidora.light .vidora-player-subtitles-menu p {
+  color: #d4d4d8;
+}
+.vidora.light .vidora-player-preview-card {
+  background: rgba(24, 24, 27, 0.96);
+}
 
 .vidora.light .auth-card {
-  border-color: rgba(124, 58, 237, .28);
-  background: linear-gradient(145deg, #fff, #f3edff 68%, #e7fbf8);
-  box-shadow: 0 28px 78px rgba(81, 50, 148, .2);
+  border-color: #e4e4e7;
+  background: #ffffff;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.06);
 }
-html[data-theme="light"] .auth-card { border-color: rgba(124, 58, 237, .28); background: linear-gradient(145deg, #fff, #f3edff 68%, #e7fbf8); }
-.vidora.light .project-tracker { box-shadow: 0 24px 60px rgba(81, 50, 148, .17); }
+html[data-theme="light"] .auth-card { border-color: #e4e4e7; background: #ffffff; }
+.vidora.light .project-tracker { box-shadow: 0 12px 32px rgba(0, 0, 0, .14); }

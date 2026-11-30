@@ -344,6 +344,7 @@ describe("authentication", () => {
     const verified = await verifyLoginOtp({ challengeId: login.challengeId, code, trustDevice: false });
     expect(verified.themePreference).toBe("LIGHT");
     expect(verified.theme).toBe("LIGHT");
+    expect(verified.user.role).toBe("USER");
     expect(jwt.verify(verified.token, TEST_SECRET)).toMatchObject({ sub: user.id });
     await expect(verifyLoginOtp({ challengeId: login.challengeId, code, trustDevice: false })).rejects.toThrow("OTP_CHALLENGE_INVALID");
 
@@ -583,5 +584,54 @@ describe("authentication", () => {
       .set("Authorization", `Bearer ${token}`);
     expect(authenticated.status).toBe(200);
     expect(authenticated.body.userId).toBe("user-1");
+  });
+
+  it("includes the database user role in verifyLoginOtp and trusted-device loginUser responses", async () => {
+    const adminUser = {
+      id: "admin-role-user",
+      name: "Admin User",
+      username: "admin_role",
+      email: "admin-role@example.test",
+      passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+      plan: "PRO",
+      theme: "DARK",
+      role: "ADMIN",
+    };
+    prismaMock.user.findUnique.mockResolvedValue(adminUser);
+    prismaMock.loginChallenge.create.mockResolvedValue({ id: "admin-role-challenge" });
+
+    const otpLogin = await loginUser({ email: adminUser.email, password: TEST_PASSWORD });
+    if (!otpLogin.verificationRequired) throw new Error("Expected a verification challenge.");
+    const otpCode = sendLoginOtpMock.mock.calls[0][2] as string;
+    const challengeData = prismaMock.loginChallenge.create.mock.calls[0][0].data as Record<string, unknown>;
+    prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+      ...challengeData,
+      id: "admin-role-challenge",
+      attempts: 0,
+      verifiedAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      user: adminUser,
+    });
+    prismaMock.loginChallenge.updateMany.mockResolvedValueOnce({ count: 1 });
+
+    const verified = await verifyLoginOtp({ challengeId: otpLogin.challengeId, code: otpCode, trustDevice: true });
+    expect(verified.user.role).toBe("ADMIN");
+
+    prismaMock.trustedDevice.findFirst.mockResolvedValueOnce({
+      id: "td-1",
+      userId: adminUser.id,
+      tokenHash: "hash",
+      trustedUntil: new Date(Date.now() + 60_000),
+      revokedAt: null,
+    });
+    prismaMock.loginRecord.findFirst.mockResolvedValueOnce(null);
+    const trustedLogin = await loginUser(
+      { email: adminUser.email, password: TEST_PASSWORD },
+      { deviceToken: "trusted-device-token" },
+    );
+    expect(trustedLogin.verificationRequired).toBe(false);
+    if (!trustedLogin.verificationRequired) {
+      expect(trustedLogin.user.role).toBe("ADMIN");
+    }
   });
 });

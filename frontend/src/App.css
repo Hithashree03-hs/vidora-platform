@@ -1,11 +1,11 @@
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap');
 
 :root { font-family: 'DM Sans', sans-serif; font-synthesis: none; text-rendering: optimizeLegibility; background: #090d19; color-scheme: dark; --bg: #090d19; --panel: #111827; --panel2: #151e30; --border: #263044; --text: #f3f5fb; --muted: #909bb0; --accent: #a78bfa; }
-:root[data-theme="light"] { background: #f5f7fc; color-scheme: light; --bg: #f8fafc; --panel: #ffffff; --panel2: #f1f5f9; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; }
+:root[data-theme="light"] { background: var(--bg); color-scheme: light; --bg: #f7f7f8; --panel: #ffffff; --panel2: #f4f4f5; --border: #e4e4e7; --text: #18181b; --muted: #52525b; --accent: #6366f1; }
 * { box-sizing: border-box; }
 html, body, #root { min-height: 100%; }
 body { margin: 0; background: #090d19; color: #f3f5fb; }
-:root[data-theme="light"] body { background: #f5f7fc; color: #182035; }
+:root[data-theme="light"] body { background: var(--bg); color: var(--text); }
 button, input { font: inherit; }
 button { cursor: pointer; }
 .vidora { min-height: 100vh; display: flex; color-scheme: dark; background: var(--bg); color: var(--text); }
@@ -51,7 +51,9 @@ button { cursor: pointer; }
 .vidora-player-retry-btn:hover:not(:disabled) { background: #4f46e5; border-color: #a78bfa; }
 .vidora-player-retry-btn:focus-visible { outline: 2px solid #c4b5fd; outline-offset: 2px; }
 .vidora-player-retry-btn:disabled { opacity: 0.6; cursor: not-allowed; }
-.vidora.light .vidora-player-recovery-overlay, [data-theme="light"] .vidora-player-recovery-overlay { background: rgba(248, 250, 252, 0.92); color: #0f172a; }
+.vidora.light .vidora-player, [data-theme="light"] .vidora-player { color-scheme: dark; }
+.vidora.light .vidora-player-countdown button, [data-theme="light"] .vidora-player-countdown button { border: 1px solid rgba(255, 255, 255, 0.28); border-radius: 7px; background: #232429; color: #fff; }
+.vidora.light .vidora-player-recovery-overlay, [data-theme="light"] .vidora-player-recovery-overlay { background: rgba(255, 255, 255, 0.94); color: #18181b; }
 .vidora.light .vidora-player-retry-btn, [data-theme="light"] .vidora-player-retry-btn { background: #4f46e5; color: #fff; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .vidora-player-countdown { left: auto; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; background: #111e; }
@@ -106,39 +108,39 @@ button { cursor: pointer; }
   .vidora-player-countdown { left: 8px; right: 8px; top: 8px; font-size: 12px; }
 }
 @media (prefers-reduced-motion: reduce) { .vidora-player-spinner { animation-duration: 1.8s; } }
-.vidora.light, [data-theme="light"] .vidora { color-scheme: light; --bg: #f8fafc; --panel: #ffffff; --panel2: #f1f5f9; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #6366f1; }
-.vidora.light, [data-theme="light"] body { background: #f8fafc; color: #0f172a; }
-.vidora.light .panel, [data-theme="light"] .panel { background: #ffffff; border-color: #e2e8f0; box-shadow: 0 2px 8px rgba(0,0,0,0.03); }
-.vidora.light .plan-card, [data-theme="light"] .plan-card { background: #ffffff; border-color: #e2e8f0; box-shadow: 0 4px 12px rgba(0,0,0,0.04); }
-.vidora.light .plan-card h2, .vidora.light .plan-card h3, [data-theme="light"] .plan-card h2, [data-theme="light"] .plan-card h3 { color: #0f172a; }
-.vidora.light .course-card, [data-theme="light"] .course-card { background: #ffffff; border-color: #e2e8f0; box-shadow: 0 4px 12px rgba(0,0,0,0.04); }
-.vidora.light .course-body h3, [data-theme="light"] .course-body h3 { color: #0f172a; }
-.vidora.light .course-body p, [data-theme="light"] .course-body p { color: #475569; }
-.vidora.light .course-art, [data-theme="light"] .course-art { background: radial-gradient(circle at 50% 60%,color-mix(in srgb,var(--course-color) 20%,transparent),transparent 65%),#f1f5f9; }
-.vidora.light .course-category, .vidora.light .course-lessons, [data-theme="light"] .course-category, [data-theme="light"] .course-lessons { background: rgba(255,255,255,0.9); border: 1px solid #e2e8f0; color: #475569; }
-.vidora.light .continue-button, [data-theme="light"] .continue-button { border-color: #cbd5e1; background: #ffffff; color: #0f172a; }
-.vidora.light .continue-button:hover:not(:disabled), [data-theme="light"] .continue-button:hover:not(:disabled) { background: #f1f5f9; border-color: #94a3b8; }
-.vidora.light .theme-button, .vidora.light .notification, [data-theme="light"] .theme-button, [data-theme="light"] .notification { background: #ffffff; border-color: #cbd5e1; color: #0f172a; }
-.vidora.light .theme-button:hover, .vidora.light .notification:hover, [data-theme="light"] .theme-button:hover, [data-theme="light"] .notification:hover { background: #f1f5f9; }
-.vidora.light .search-input, [data-theme="light"] .search-input { background: #ffffff; border-color: #cbd5e1; color: #0f172a; }
-.vidora.light .stat-card, [data-theme="light"] .stat-card { background: #ffffff; border-color: #e2e8f0; box-shadow: 0 2px 6px rgba(0,0,0,0.02); }
-.vidora.light .lesson-row, [data-theme="light"] .lesson-row { border-color: #e2e8f0; }
-.vidora.light .lesson-title, [data-theme="light"] .lesson-title { color: #0f172a; font-weight: 500; }
-.vidora.light .download-course-group, [data-theme="light"] .download-course-group { border-color: #e2e8f0; }
+.vidora.light, [data-theme="light"] .vidora { color-scheme: light; --bg: #f7f7f8; --panel: #ffffff; --panel2: #f4f4f5; --border: #e4e4e7; --text: #18181b; --muted: #52525b; --accent: #6366f1; }
+.vidora.light, [data-theme="light"] body { background: #f7f7f8; color: #18181b; }
+.vidora.light .panel, [data-theme="light"] .panel { background: #ffffff; border-color: #e4e4e7; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04); }
+.vidora.light .plan-card, [data-theme="light"] .plan-card { background: #ffffff; border-color: #e4e4e7; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04); }
+.vidora.light .plan-card h2, .vidora.light .plan-card h3, [data-theme="light"] .plan-card h2, [data-theme="light"] .plan-card h3 { color: #18181b; }
+.vidora.light .course-card, [data-theme="light"] .course-card { background: #ffffff; border-color: #e4e4e7; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04); }
+.vidora.light .course-body h3, [data-theme="light"] .course-body h3 { color: #18181b; }
+.vidora.light .course-body p, [data-theme="light"] .course-body p { color: #52525b; }
+.vidora.light .course-art, [data-theme="light"] .course-art { background: radial-gradient(circle at 50% 60%,color-mix(in srgb,var(--course-color) 16%,transparent),transparent 65%),#f4f4f5; }
+.vidora.light .course-category, .vidora.light .course-lessons, [data-theme="light"] .course-category, [data-theme="light"] .course-lessons { background: #ffffff; border: 1px solid #e4e4e7; color: #3f3f46; }
+.vidora.light .continue-button, [data-theme="light"] .continue-button { border-color: #d4d4d8; background: #ffffff; color: #18181b; }
+.vidora.light .continue-button:hover:not(:disabled), [data-theme="light"] .continue-button:hover:not(:disabled) { background: #f4f4f5; border-color: #a1a1aa; }
+.vidora.light .theme-button, .vidora.light .notification, [data-theme="light"] .theme-button, [data-theme="light"] .notification { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
+.vidora.light .theme-button:hover, .vidora.light .notification:hover, [data-theme="light"] .theme-button:hover, [data-theme="light"] .notification:hover { background: #f4f4f5; }
+.vidora.light .search-input, [data-theme="light"] .search-input { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
+.vidora.light .stat-card, [data-theme="light"] .stat-card { background: #ffffff; border-color: #e4e4e7; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.03); }
+.vidora.light .lesson-row, [data-theme="light"] .lesson-row { border-color: #e4e4e7; }
+.vidora.light .lesson-title, [data-theme="light"] .lesson-title { color: #18181b; font-weight: 500; }
+.vidora.light .download-course-group, [data-theme="light"] .download-course-group { border-color: #e4e4e7; }
 .vidora.light .lesson-download-btn.available, [data-theme="light"] .lesson-download-btn.available { background: #4f46e5; color: #ffffff; border-color: #4338ca; }
 .vidora.light .lesson-download-btn.available:hover:not(:disabled), [data-theme="light"] .lesson-download-btn.available:hover:not(:disabled) { background: #4338ca; }
-.vidora.light .lesson-download-btn.unavailable, [data-theme="light"] .lesson-download-btn.unavailable { background: #f1f5f9; border-color: #e2e8f0; color: #94a3b8; }
-.vidora.light .lesson-comment, [data-theme="light"] .lesson-comment { background: #ffffff; border-color: #e2e8f0; box-shadow: 0 2px 8px rgba(0,0,0,0.03); }
-.vidora.light .comment-author, [data-theme="light"] .comment-author { color: #0f172a; font-weight: 600; }
-.vidora.light .comment-content, [data-theme="light"] .comment-content { color: #334155; }
-.vidora.light .comment-avatar, [data-theme="light"] .comment-avatar { background: #e0e7ff; color: #3730a3; }
-.vidora.light .security-section, [data-theme="light"] .security-section { border-color: #e2e8f0; }
-.vidora.light .security-record, [data-theme="light"] .security-record { border-color: #e2e8f0; color: #334155; }
-.vidora.light .security-record strong, [data-theme="light"] .security-record strong { color: #0f172a; }
-.vidora.light .security-dashboard input, .vidora.light .security-dashboard select, [data-theme="light"] .security-dashboard input, [data-theme="light"] .security-dashboard select { background: #ffffff; border-color: #cbd5e1; color: #0f172a; }
-.vidora.light .comments-toolbar select, .vidora.light .comments-form input, .vidora.light .comments-form select, .vidora.light .comments-form textarea, [data-theme="light"] .comments-toolbar select, [data-theme="light"] .comments-form input, [data-theme="light"] .comments-form select, [data-theme="light"] .comments-form textarea { background: #ffffff; border-color: #cbd5e1; color: #0f172a; }
-.vidora.light .calls-page .call-controls button, .vidora.light .calls-page .call-secondary-button, [data-theme="light"] .calls-page .call-controls button, [data-theme="light"] .calls-page .call-secondary-button { background: #ffffff; border-color: #cbd5e1; color: #0f172a; }
-.vidora.light .calls-page .call-chat-form input, [data-theme="light"] .calls-page .call-chat-form input { background: #ffffff; border-color: #cbd5e1; color: #0f172a; }
+.vidora.light .lesson-download-btn.unavailable, [data-theme="light"] .lesson-download-btn.unavailable { background: #f4f4f5; border-color: #e4e4e7; color: #52525b; }
+.vidora.light .lesson-comment, [data-theme="light"] .lesson-comment { background: #ffffff; border-color: #e4e4e7; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04); }
+.vidora.light .comment-author, [data-theme="light"] .comment-author { color: #18181b; font-weight: 600; }
+.vidora.light .comment-content, [data-theme="light"] .comment-content { color: #27272a; }
+.vidora.light .comment-avatar, [data-theme="light"] .comment-avatar { background: #ede9fe; color: #4c1d95; }
+.vidora.light .security-section, [data-theme="light"] .security-section { border-color: #e4e4e7; }
+.vidora.light .security-record, [data-theme="light"] .security-record { border-color: #e4e4e7; color: #27272a; }
+.vidora.light .security-record strong, [data-theme="light"] .security-record strong { color: #18181b; }
+.vidora.light .security-dashboard input, .vidora.light .security-dashboard select, [data-theme="light"] .security-dashboard input, [data-theme="light"] .security-dashboard select { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
+.vidora.light .comments-toolbar select, .vidora.light .comments-form input, .vidora.light .comments-form select, .vidora.light .comments-form textarea, [data-theme="light"] .comments-toolbar select, [data-theme="light"] .comments-form input, [data-theme="light"] .comments-form select, [data-theme="light"] .comments-form textarea { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
+.vidora.light .calls-page .call-controls button, .vidora.light .calls-page .call-secondary-button, [data-theme="light"] .calls-page .call-controls button, [data-theme="light"] .calls-page .call-secondary-button { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
+.vidora.light .calls-page .call-chat-form input, [data-theme="light"] .calls-page .call-chat-form input { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
 .vidora.light .session-badge-current, [data-theme="light"] .session-badge-current { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; border-radius: 4px; padding: 2px 6px; font-size: 11px; font-weight: 600; }
 .session-badge-current { background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.4); border-radius: 4px; padding: 2px 6px; font-size: 11px; font-weight: 600; display: inline-block; margin-left: 8px; }
 .security-section-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
@@ -149,9 +151,11 @@ button { cursor: pointer; }
 .password-strength-checklist { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; margin: 8px 0 14px; font-size: 12px; }
 .password-strength-checklist .valid { color: #10b981; }
 .password-strength-checklist .invalid { color: var(--muted); }
-.vidora.light .password-strength-checklist .invalid, [data-theme="light"] .password-strength-checklist .invalid { color: #64748b; }
+.vidora.light .password-strength-checklist .invalid, [data-theme="light"] .password-strength-checklist .invalid { color: #52525b; }
 .text-valid { color: #10b981; font-size: 11px; margin-top: 4px; display: block; }
 .text-invalid { color: #ef4444; font-size: 11px; margin-top: 4px; display: block; }
+.vidora.light .text-valid, [data-theme="light"] .text-valid { color: #15803d; }
+.vidora.light .text-invalid, [data-theme="light"] .text-invalid { color: #b91c1c; }
 .form-error { color: #ef4444; background: rgba(239, 68, 68, 0.1); padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; font-size: 13px; border: 1px solid rgba(239, 68, 68, 0.3); }
 .form-success { color: #10b981; background: rgba(16, 185, 129, 0.1); padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; font-size: 13px; border: 1px solid rgba(16, 185, 129, 0.3); }
 .vidora.light .form-error, [data-theme="light"] .form-error { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
@@ -161,14 +165,14 @@ button { cursor: pointer; }
 .theme-auto-btn:hover { background: var(--panel2); }
 .vidora.light .nav-item:hover, .vidora.light .nav-item.active { background: #eee9ff; color: #49308e; }
 .vidora.light .nav-badge { background: #e8e1ff; color: #49308e; }
-.vidora.light .upgrade-card { border-color: #ded4ff; background: linear-gradient(145deg,#f4f0ff,#fff); }
-.vidora.light .upgrade-card p, .vidora.light .floating-card small { color: #596579; }
+.vidora.light .upgrade-card { border-color: #e4e4e7; background: #fafafa; }
+.vidora.light .upgrade-card p, .vidora.light .floating-card small { color: #52525b; }
 .vidora.light .upgrade-card button { background: #6045c6; color: #fff; }
 .vidora.light .avatar { background: #e8e1ff; color: #49308e; }
-.vidora.light .hero { border-color: #d9d0f5; background: radial-gradient(ellipse at 76% 50%,#ebe6ff 0%,#f8f6ff 42%,#fff 82%); }
-.vidora.light .hero h2 { color: #24203a; }
-.vidora.light .hero p { color: #515a6c; }
-.vidora.light .floating-card { border-color: #dfe3ee; background: #fff; }
+.vidora.light .hero { border-color: #e4e4e7; background: #ffffff; }
+.vidora.light .hero h2 { color: #18181b; }
+.vidora.light .hero p { color: #52525b; }
+.vidora.light .floating-card { border-color: #e4e4e7; background: #ffffff; backdrop-filter: none; }
 .vidora.light .floating-card > span { background: #eee9ff; color: #49308e; }
 .vidora.light .purple, .vidora.light .goal-icon { color: #49308e; background: #eee9ff; }
 .vidora.light .cyan { color: #075b6b; background: #dff6fa; }
@@ -204,7 +208,8 @@ button { cursor: pointer; }
 .breadcrumb { color: var(--muted); font-size: 12px; }
 .breadcrumb strong { color: var(--text); font-weight: 600; }
 .top-actions { gap: 18px; }
-.theme-button, .notification { border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; color: var(--text); background: var(--panel); font-size: 11px; }
+.theme-button, .notification, .mobile-logout-button { border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; color: var(--text); background: var(--panel); font-size: 11px; }
+.mobile-logout-button { display: none; }
 .notification { position: relative; font-size: 18px; border: 0; }
 .notification i { position: absolute; width: 6px; height: 6px; top: 5px; right: 7px; border-radius: 50%; background: #f87171; }
 .page-content { max-width: 1450px; padding: 35px 4.2% 20px; margin: 0 auto; }
@@ -378,7 +383,7 @@ h1, h2 { font-family: 'Space Grotesk', sans-serif; }
 .subpage-courses { margin-top: 25px; }
 footer { display: flex; justify-content: space-between; gap: 15px; margin-top: 40px; padding: 18px 0 5px; border-top: 1px solid var(--border); color: var(--muted); font-size: 10px; }
 @media (max-width: 1050px) { .sidebar { width: 205px; } .stats-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .hero-art { right: 1%; width: 42%; opacity: .8; } .course-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .plans-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } }
-@media (max-width: 700px) { .sidebar { width: 64px; padding: 20px 7px; } .brand { margin: 0 auto 35px; } .brand > span:last-child, .workspace-label, .nav-item:not(.active), .nav-item.active { font-size: 0; } .nav-item { justify-content: center; padding: 12px 0; } .nav-icon { font-size: 20px; } .nav-badge, .sidebar-bottom { display: none; } .topbar { padding: 0 15px; } .page-content { padding: 25px 15px; } .welcome-row { align-items: flex-start; } .date-chip { display: none; } .hero { padding: 28px 22px; } .hero-art { opacity: .16; width: 100%; right: -15%; } .hero-content { max-width: 100%; } .stats-grid, .course-grid, .bottom-grid, .plans-grid { grid-template-columns: 1fr; } .course-art { height: 145px; } .top-actions { gap: 7px; } .theme-button { font-size: 10px; padding: 8px; } footer { font-size: 9px; } }
+@media (max-width: 700px) { .sidebar { width: 64px; padding: 20px 7px; } .brand { margin: 0 auto 35px; } .brand > span:last-child, .workspace-label, .nav-item:not(.active), .nav-item.active { font-size: 0; } .nav-item { justify-content: center; padding: 12px 0; } .nav-icon { font-size: 20px; } .nav-badge, .sidebar-bottom { display: none; } .topbar { padding: 0 15px; } .page-content { padding: 25px 15px; } .welcome-row { align-items: flex-start; } .date-chip { display: none; } .hero { padding: 28px 22px; } .hero-art { opacity: .16; width: 100%; right: -15%; } .hero-content { max-width: 100%; } .stats-grid, .course-grid, .bottom-grid, .plans-grid { grid-template-columns: 1fr; } .course-art { height: 145px; } .top-actions { gap: 7px; } .theme-button, .mobile-logout-button { font-size: 10px; padding: 8px; } .mobile-logout-button { display: inline-flex; align-items: center; } footer { font-size: 9px; } }
 @media (max-width: 560px) { .comments-toolbar { grid-template-columns: 1fr; } .lesson-comment-reply { margin-left: 10px; } .security-dashboard { padding: 15px; } .security-fields { grid-template-columns: 1fr; } }
 
 .auth-page {
@@ -608,19 +613,21 @@ html[data-theme="light"] .auth-back-link {
 }
 
 html[data-theme="light"] .auth-page {
-  color: #182035;
-  background: radial-gradient(ellipse at top left, #ebe5ff 0%, transparent 48%), #f5f7fc;
+  color: #18181b;
+  background: #f7f7f8;
 }
-html[data-theme="light"] .auth-card { border-color: #ddd5f4; background: rgba(255,255,255,.97); }
-html[data-theme="light"] .auth-form input { border-color: #c9d1df; background: #fff; color: #182035; }
+html[data-theme="light"] .auth-card { border-color: #e4e4e7; background: #ffffff; backdrop-filter: none; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.06); }
+html[data-theme="light"] .auth-form input { border-color: #d4d4d8; background: #fff; color: #18181b; }
 html[data-theme="light"] .auth-form input:focus { border-color: #6045c6; }
-html[data-theme="light"] .auth-error { color: #a32118; }
-html[data-theme="light"] .auth-switch { color: #596579; }
+html[data-theme="light"] .auth-error { color: #b91c1c; }
+html[data-theme="light"] .auth-req-item.valid, html[data-theme="light"] .auth-notice { color: #15803d; }
+html[data-theme="light"] .auth-req-item.invalid { color: #52525b; }
+html[data-theme="light"] .auth-switch { color: #52525b; }
 html[data-theme="light"] .auth-switch button { color: #49308e; }
-html[data-theme="light"] .auth-footer { color: #596579; }
-html[data-theme="light"] .auth-secondary { border-color: #b9acd9; color: #32265d; }
-.vidora.light .logout-button { border-color: #cdd4e2; background: #fff; color: #49308e; }
-.vidora.light .logout-button:hover { background: #eee9ff; border-color: #8062e7; }
+html[data-theme="light"] .auth-footer { color: #52525b; }
+html[data-theme="light"] .auth-secondary { border-color: #d4d4d8; color: #18181b; background: #ffffff; }
+.vidora.light .logout-button, .vidora.light .mobile-logout-button { border-color: #d4d4d8; background: #fff; color: #49308e; }
+.vidora.light .logout-button:hover, .vidora.light .mobile-logout-button:hover { background: #f4f4f5; border-color: #8062e7; }
 
 
 /* Security Notifications */
@@ -778,20 +785,20 @@ html[data-theme="light"] .badge-all-read,
 
 html[data-theme="light"] .notification-record,
 .vidora.light .notification-record {
-  border-color: #e2e8f0;
+  border-color: #e4e4e7;
   background: #ffffff;
 }
 
 html[data-theme="light"] .notification-record.unread,
 .vidora.light .notification-record.unread {
   border-left: 4px solid #6366f1;
-  background: #f8fafc;
+  background: #f4f4f5;
 }
 
 html[data-theme="light"] .notification-type-tag,
 .vidora.light .notification-type-tag {
-  background: #e2e8f0;
-  color: #334155;
+  background: #e4e4e7;
+  color: #27272a;
 }
 
 /* Vidora Video Player - Quality & Timeline Preview */
@@ -955,18 +962,15 @@ html[data-theme="light"] .notification-type-tag,
     linear-gradient(145deg, #0a1220 0%, #0b1020 48%, #101324 100%);
 }
 .vidora.light {
-  --bg: #f4f6fc;
-  --panel: rgba(255, 255, 255, 0.88);
-  --panel2: rgba(246, 248, 253, 0.92);
-  --border: rgba(83, 95, 128, 0.15);
-  --text: #182238;
-  --muted: #65718a;
-  --accent: #7057d9;
-  --accent-cool: #168d89;
-  background:
-    radial-gradient(ellipse at 92% 2%, rgba(45, 212, 191, 0.12), transparent 32rem),
-    radial-gradient(ellipse at 7% 20%, rgba(167, 139, 250, 0.15), transparent 34rem),
-    linear-gradient(145deg, #f7f8fd 0%, #f1f4fb 52%, #f9f7ff 100%);
+  --bg: #f7f7f8;
+  --panel: #ffffff;
+  --panel2: #f4f4f5;
+  --border: #e4e4e7;
+  --text: #18181b;
+  --muted: #52525b;
+  --accent: #6d28d9;
+  --accent-cool: #0e7490;
+  background: #f7f7f8;
 }
 .vidora { isolation: isolate; align-items: flex-start; }
 .main-content { position: relative; min-height: 100vh; }
@@ -981,7 +985,7 @@ html[data-theme="light"] .notification-type-tag,
   border-right-color: rgba(159, 174, 204, 0.14);
   backdrop-filter: blur(24px);
 }
-.vidora.light .sidebar { background: rgba(250, 251, 255, 0.82); border-right-color: rgba(83, 95, 128, 0.13); }
+.vidora.light .sidebar { background: #ffffff; border-right-color: #e4e4e7; backdrop-filter: none; }
 .brand { margin-bottom: 34px; padding: 0 8px; }
 .brand-mark { background: linear-gradient(135deg, #b59aff, #7057d9 64%, #4c7cda); box-shadow: 0 8px 24px rgba(112, 87, 217, 0.36); }
 .workspace-label { margin: 0 0 10px 12px; color: var(--accent-cool); font-size: 9px; letter-spacing: 2px; }
@@ -1005,16 +1009,16 @@ html[data-theme="light"] .notification-type-tag,
 }
 .nav-icon { display: grid; place-items: center; width: 21px; min-width: 21px; height: 21px; color: var(--accent-cool); font-size: 17px; }
 .nav-item.active .nav-icon { color: #d5c5ff; }
-.vidora.light .nav-item { color: #596680; }
-.vidora.light .nav-item:hover { color: #382b70; background: rgba(112, 87, 217, 0.08); }
-.vidora.light .nav-item.active { color: #382b70; background: linear-gradient(100deg, rgba(112, 87, 217, 0.14), rgba(45, 212, 191, 0.08)); }
+.vidora.light .nav-item { color: #52525b; }
+.vidora.light .nav-item:hover { color: #3b237a; background: #f4f4f5; }
+.vidora.light .nav-item.active { color: #4c1d95; background: #f5f3ff; }
 .sidebar-bottom { padding-top: 20px; }
 .upgrade-card {
   border-color: rgba(167, 139, 250, 0.25);
   background: radial-gradient(ellipse at 100% 0%, rgba(94, 234, 212, 0.1), transparent 72%), linear-gradient(145deg, rgba(91, 68, 154, 0.25), rgba(17, 26, 44, 0.92));
   box-shadow: 0 18px 36px rgba(0, 0, 0, 0.14);
 }
-.vidora.light .upgrade-card { background: linear-gradient(145deg, #f0eaff, #ffffff 72%); border-color: #ded5fb; }
+.vidora.light .upgrade-card { background: #fafafa; border-color: #e4e4e7; box-shadow: none; }
 .upgrade-card button, .primary-button {
   background: linear-gradient(115deg, #b39aff, #8f7bf1 58%, #698ce9);
   color: #fff;
@@ -1031,7 +1035,7 @@ html[data-theme="light"] .notification-type-tag,
   backdrop-filter: blur(22px);
   border-bottom-color: rgba(159, 174, 204, 0.13);
 }
-.vidora.light .topbar { background: rgba(249, 250, 255, 0.72); border-bottom-color: rgba(83, 95, 128, 0.12); }
+.vidora.light .topbar { background: #ffffff; border-bottom-color: #e4e4e7; backdrop-filter: none; }
 .page-content { max-width: 1580px; padding: 40px clamp(22px, 4vw, 58px) 34px; }
 .welcome-row h1, .subpage h1 { letter-spacing: -1.5px; font-size: clamp(30px, 3vw, 40px); }
 .eyebrow { color: var(--accent-cool); font-size: 10px; letter-spacing: 1.55px; }
@@ -1045,9 +1049,9 @@ html[data-theme="light"] .notification-type-tag,
     linear-gradient(120deg, rgba(35, 31, 64, 0.98), rgba(18, 27, 46, 0.98) 74%);
   box-shadow: 0 24px 60px rgba(5, 9, 21, 0.2);
 }
-.vidora.light .hero { background: radial-gradient(ellipse at 82% 50%, #dff8f3 0%, transparent 30%), radial-gradient(ellipse at 77% 48%, #eee9ff 0%, transparent 56%), linear-gradient(120deg, #fff 4%, #f5f2ff 70%, #f3fbfa); border-color: #ddd5fb; }
+.vidora.light .hero { background: #ffffff; border-color: #e4e4e7; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04); }
 .hero-tag { color: #a7f3e8; }
-.vidora.light .hero-tag { color: #168d89; }
+.vidora.light .hero-tag { color: #0e7490; }
 .hero h2 { max-width: 540px; }
 .hero p { font-size: 14px; }
 .learning-orb { background: linear-gradient(145deg, #c4b5fd, #8063dc 60%, #4d84d6); box-shadow: 0 0 90px rgba(142, 105, 230, 0.42), inset 0 1px #ffffff99; }
@@ -1059,9 +1063,10 @@ html[data-theme="light"] .notification-type-tag,
   box-shadow: 0 14px 34px rgba(4, 8, 20, 0.12);
   backdrop-filter: blur(16px);
 }
-.vidora.light .stat-card, .vidora.light .panel, .vidora.light .plan-card, .vidora.light .course-card, .vidora.light .download-history-card, .vidora.light .prejoin-card { box-shadow: 0 12px 32px rgba(39, 53, 90, 0.055); }
+.vidora.light .stat-card, .vidora.light .panel, .vidora.light .plan-card, .vidora.light .course-card, .vidora.light .download-history-card, .vidora.light .prejoin-card { background: #ffffff; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04); backdrop-filter: none; }
 .stat-card { gap: 12px; padding: 19px; transition: transform 170ms ease, border-color 170ms ease, box-shadow 170ms ease; }
 .stat-card:hover, .course-card:hover { transform: translateY(-3px); border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); box-shadow: 0 18px 38px rgba(7, 11, 25, 0.18); }
+.vidora.light .stat-card:hover, .vidora.light .course-card:hover { box-shadow: 0 6px 18px rgba(0, 0, 0, 0.07); }
 .stat-icon { border-radius: 12px; width: 40px; height: 40px; }
 .stat-card > span { font-size: 12px; }
 .stat-card > strong { font-size: 30px; }
@@ -1159,8 +1164,8 @@ html[data-theme="light"] .notification-type-tag,
 .auth-form input { min-height: 47px; border-radius: 11px; }
 .auth-submit { justify-content: center; min-height: 48px; }
 .auth-secondary { border-radius: 10px; }
-html[data-theme="light"] .auth-page { background: radial-gradient(ellipse at 12% 6%, rgba(167, 139, 250, 0.22), transparent 36rem), radial-gradient(ellipse at 90% 86%, rgba(45, 212, 191, 0.14), transparent 30rem), #f4f6fc; }
-html[data-theme="light"] .auth-card { background: rgba(255, 255, 255, 0.92); box-shadow: 0 24px 70px rgba(49, 55, 92, 0.14); }
+html[data-theme="light"] .auth-page { background: #f7f7f8; }
+html[data-theme="light"] .auth-card { background: #ffffff; border-color: #e4e4e7; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.06); backdrop-filter: none; }
 @media (max-width: 700px) {
   .vidora { display: block; }
   .sidebar { position: sticky; top: 0; width: 100%; height: auto; min-height: 0; display: grid; grid-template-columns: 1fr; gap: 0; padding: 11px 14px 9px; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); }
@@ -1318,9 +1323,9 @@ html[data-theme="light"] .auth-card { background: rgba(255, 255, 255, 0.92); box
 .call-lobby-start, .call-lobby-join { display: grid; align-content: start; gap: 8px; min-width: 0; padding: 17px; border: 1px solid var(--border); border-radius: 14px; background: color-mix(in srgb, var(--panel2) 56%, transparent); }
 .call-option-label { color: var(--text); font-size: 12px; font-weight: 700; }
 .call-lobby-start .primary-button { justify-self: start; margin-top: 8px; padding: 10px 16px; border-radius: 10px; }
-.call-join-input-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-.call-join-input-row input { width: 100%; min-width: 0; min-height: 43px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); text-transform: uppercase; }
-.call-join-input-row .continue-button { flex: 0 0 auto; }
+.call-join-input-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.call-join-input-row input { flex: 1 1 200px; width: auto; min-width: 0; min-height: 43px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text); text-transform: uppercase; }
+.call-join-input-row .continue-button { flex: 0 0 auto; width: auto; margin-top: 0; }
 .calls-page > h2 { margin: 22px 0 7px; font: 600 22px 'Space Grotesk', sans-serif; }
 .calls-page > p { color: var(--muted); font-size: 12px; line-height: 1.6; }
 .calls-page .call-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
@@ -1373,6 +1378,7 @@ html[data-theme="light"] .auth-card { background: rgba(255, 255, 255, 0.92); box
 .video-page-header { margin-bottom: 16px; }
 .video-page-header h2 { margin: 4px 0 0; font: 600 clamp(23px, 2.6vw, 34px) 'Space Grotesk', sans-serif; letter-spacing: -.9px; }
 .video-player-wrapper { overflow: hidden; border: 1px solid var(--border); border-radius: 17px; background: #000; box-shadow: 0 24px 54px rgba(2, 5, 15, .28); }
+.vidora.light .video-player-wrapper { border-color: var(--border); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08); }
 .video-page-actions { display: grid; gap: 13px; margin-top: 15px; }
 .download-quota-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
 .plan-badge, .quota-badge { padding: 6px 10px; border: 1px solid var(--border); border-radius: 999px; background: color-mix(in srgb, var(--panel2) 80%, transparent); color: var(--text); font-size: 10px; font-weight: 600; }
@@ -1387,11 +1393,63 @@ html[data-theme="light"] .auth-card { background: rgba(255, 255, 255, 0.92); box
 .security-dashboard button { border-radius: 9px; }
 .checkout-progress { padding: 12px 14px; border: 1px solid rgba(167, 139, 250, .2); border-radius: 11px; background: rgba(139, 92, 246, .08); color: var(--text); }
 
-.vidora.light .downloads-overview { background: radial-gradient(ellipse at 100% 0%, rgba(45, 212, 191, .1), transparent 26rem), radial-gradient(ellipse at 0% 100%, rgba(167, 139, 250, .12), transparent 28rem), linear-gradient(135deg, #fff, #f8f7ff); }
-.vidora.light .quota-card, .vidora.light .download-history-item, .vidora.light .subscription-record-card, .vidora.light .call-lobby-start, .vidora.light .call-lobby-join, .vidora.light .call-control-group { background: rgba(255, 255, 255, .67); }
-.vidora.light .plan-card-featured { background: radial-gradient(ellipse at 100% 0%, rgba(139, 92, 246, .1), transparent 22rem), linear-gradient(145deg, #fff, #faf8ff); }
-.vidora.light .plan-selected-label { color: #168d89; }
-.vidora.light .call-lobby { background: radial-gradient(ellipse at 0% 0%, rgba(139, 92, 246, .08), transparent 25rem), radial-gradient(ellipse at 100% 100%, rgba(45, 212, 191, .08), transparent 23rem), #fff; }
+.vidora.light .theme-button, .vidora.light .notification { backdrop-filter: none; background: #ffffff; border-color: #d4d4d8; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04); }
+.vidora.light .continue-button:hover:not(:disabled) { background: #f4f4f5; border-color: #a1a1aa; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06); }
+.vidora.light .lesson-download-btn.available:hover:not(:disabled) { box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12); }
+.vidora.light .downloads-overview,
+.vidora.light .downloads-empty-state,
+.vidora.light .call-lobby,
+.vidora.light .security-section { background: #ffffff; }
+.vidora.light .quota-card,
+.vidora.light .comments-form,
+.vidora.light .call-lobby-start,
+.vidora.light .call-lobby-join,
+.vidora.light .call-control-group,
+.vidora.light .call-chat-panel [aria-label="Chat messages"] { background: #fafafa; }
+.vidora.light .download-history-item,
+.vidora.light .subscription-record-card,
+.vidora.light .comment-location-sharing,
+.vidora.light .comment-actions button { background: #ffffff; border-color: #d4d4d8; }
+.vidora.light .comment-actions button:hover:not(:disabled) { background: #f4f4f5; border-color: #a1a1aa; color: #18181b; }
+.vidora.light .comment-actions button[aria-pressed="true"] { border-color: #a5f3fc; background: #ecfeff; color: #0e7490; }
+.vidora.light .comment-actions .comment-report-button { border-color: #fecaca; color: #b91c1c; }
+.vidora.light .comment-actions .comment-report-button:hover:not(:disabled) { border-color: #f87171; background: #fef2f2; color: #b91c1c; }
+.vidora.light .comments-toolbar,
+.vidora.light .download-quota-bar,
+.vidora.light .current-plan,
+.vidora.light .plan-badge,
+.vidora.light .quota-badge,
+.vidora.light .call-signaling-status,
+.vidora.light .plan-comparison thead th { background: #f4f4f5; border-color: #e4e4e7; }
+.vidora.light .quota-badge { color: #0e7490; }
+.vidora.light .subscription-current-card { background: #ffffff; border-color: #d4d4d8; }
+.vidora.light .mention-suggestions { background: #ffffff; backdrop-filter: none; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.1); }
+.vidora.light .replying-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid #e4e4e7; border-radius: 10px; background: #f4f4f5; color: #18181b; }
+.vidora.light .replying-banner button { min-height: 34px; padding: 6px 10px; border: 1px solid #d4d4d8; border-radius: 8px; background: #ffffff; color: #18181b; font-size: 12px; font-weight: 600; }
+.vidora.light .plan-card-featured { border-color: rgba(109, 40, 217, 0.35); background: #ffffff; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.06); }
+.vidora.light .plan-selected-label { color: #0e7490; background: #ecfeff; border-color: #a5f3fc; }
+.vidora.light .plan-recommendation { color: #6d28d9; background: #f5f3ff; border-color: #ddd6fe; }
+.vidora.light .plan-feature-check, .vidora.light .comparison-check { color: #047857; }
+.vidora.light .plan-card-title-row .plan-spark,
+.vidora.light .downloads-empty-icon,
+.vidora.light .call-lobby-icon { color: #6d28d9; background: #f5f3ff; border-color: #e9d5ff; }
+.vidora.light .plan-card-bronze .plan-spark { color: #9a3412; background: #fff7ed; border-color: #fed7aa; }
+.vidora.light .plan-card-silver .plan-spark { color: #3f3f46; background: #f4f4f5; border-color: #d4d4d8; }
+.vidora.light .plan-card-gold .plan-spark { color: #92400e; background: #fefce8; border-color: #fde68a; }
+.vidora.light .quota-limit-note,
+.vidora.light .calls-page .call-controls .call-leave-button { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
+.vidora.light .plan-status-bronze { color: #9a3412; border-color: #fed7aa; background: #fff7ed; }
+.vidora.light .plan-status-silver { color: #3f3f46; border-color: #d4d4d8; background: #f4f4f5; }
+.vidora.light .plan-status-gold { color: #92400e; border-color: #fde68a; background: #fefce8; }
+.vidora.light .download-status-completed, .vidora.light .subscription-status-active { color: #15803d; border-color: #bbf7d0; background: #f0fdf4; }
+.vidora.light .download-status-streaming { color: #0369a1; border-color: #bae6fd; background: #f0f9ff; }
+.vidora.light .download-status-authorized { color: #6d28d9; border-color: #ddd6fe; background: #f5f3ff; }
+.vidora.light .download-status-failed, .vidora.light .subscription-status-failed, .vidora.light .subscription-status-expired { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
+.vidora.light .download-status-expired { color: #52525b; border-color: #d4d4d8; background: #f4f4f5; }
+.vidora.light .subscription-status-cancelled, .vidora.light .subscription-status-pending { color: #a16207; border-color: #fde68a; background: #fefce8; }
+.vidora.light .download-history-thumbnail { background: #f4f4f5; }
+.vidora.light .download-history-placeholder { color: #6d28d9; }
+.vidora.light .checkout-progress { background: #f5f3ff; border-color: #ddd6fe; color: #4c1d95; }
 
 @media (max-width: 760px) {
   .call-lobby-actions { grid-template-columns: 1fr; }
