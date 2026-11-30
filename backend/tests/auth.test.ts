@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import express from "express";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
@@ -52,13 +53,38 @@ vi.mock("../src/services/geolocation.service.js", async (importOriginal) => ({
   lookupIpLocation: lookupIpLocationMock,
 }));
 
-import { getLoginTheme, loginUser, registerUser, verifyLoginOtp } from "../src/services/auth.service.js";
+import {
+  getLoginTheme,
+  loginUser as loginUserService,
+  registerUser as registerUserService,
+  verifyLoginOtp as verifyLoginOtpService,
+  type LoginMetadata,
+} from "../src/services/auth.service.js";
+import { resolveTrustProxySetting } from "../src/app.js";
+import { getEquivalentIpRepresentations, isPrivateOrLocalIp, normalizeIpAddress } from "../src/services/geolocation.service.js";
 import { requireAuth } from "../src/middleware/auth.js";
 import authRoutes from "../src/routes/auth.routes.js";
 import { OtpEmailDeliveryError } from "../src/services/email.service.js";
 
 const TEST_SECRET = "test-secret-for-authentication-tests-only-32";
 const TEST_PASSWORD = "correct horse battery staple";
+const TEST_CLIENT_IP = "203.0.113.200";
+
+function withTestClientIp(metadata: LoginMetadata = {}): LoginMetadata {
+  return { ipAddress: TEST_CLIENT_IP, ...metadata };
+}
+
+function loginUser(input: unknown, metadata?: LoginMetadata) {
+  return loginUserService(input, withTestClientIp(metadata));
+}
+
+function registerUser(input: unknown, metadata?: LoginMetadata) {
+  return registerUserService(input, withTestClientIp(metadata));
+}
+
+function verifyLoginOtp(input: unknown, metadata?: LoginMetadata) {
+  return verifyLoginOtpService(input, withTestClientIp(metadata));
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -633,5 +659,608 @@ describe("authentication", () => {
     if (!trustedLogin.verificationRequired) {
       expect(trustedLogin.user.role).toBe("ADMIN");
     }
+  });
+
+  describe("IP normalization, OTP context binding, and proxy behavior", () => {
+    it("normalizes IPv4, IPv4-mapped IPv6, and RFC 5952 IPv6 addresses consistently", () => {
+      expect(normalizeIpAddress("::ffff:203.0.113.10")).toBe("203.0.113.10");
+      expect(normalizeIpAddress(" ::FFFF:203.0.113.10 ")).toBe("203.0.113.10");
+      expect(normalizeIpAddress("0:0:0:0:0:ffff:203.0.113.10")).toBe("203.0.113.10");
+      expect(normalizeIpAddress("::ffff:cb00:710a")).toBe("203.0.113.10");
+      expect(normalizeIpAddress("203.0.113.10:54321")).toBe("203.0.113.10");
+      expect(normalizeIpAddress("[::ffff:203.0.113.10]:443")).toBe("203.0.113.10");
+      expect(normalizeIpAddress("2001:0DB8:0000:0000:0000:0000:0000:0001")).toBe("2001:db8::1");
+      expect(normalizeIpAddress("::ffff:127.0.0.1")).toBe("127.0.0.1");
+      expect(normalizeIpAddress("unknown")).toBeNull();
+      expect(normalizeIpAddress("   ")).toBeNull();
+      expect(isPrivateOrLocalIp("::FFFF:127.0.0.1")).toBe(true);
+      expect(isPrivateOrLocalIp("0:0:0:0:0:ffff:10.0.0.5")).toBe(true);
+    });
+
+    it("rejects OTP requests and registration when the client IP is missing", async () => {
+      const user = {
+        id: "missing-ip-user",
+        name: "Missing IP Learner",
+        username: "missing_ip",
+        email: "missing-ip@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "FREE",
+        theme: "AUTO",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+
+      await expect(loginUserService(
+        { email: user.email, password: TEST_PASSWORD },
+        { userAgent: "Chrome/131.0.0.0" },
+      )).rejects.toThrow("CLIENT_IP_UNAVAILABLE");
+      await expect(registerUserService({
+        name: "Missing IP Learner",
+        email: "new-missing-ip@example.test",
+        password: TEST_PASSWORD,
+      }, { userAgent: "Chrome/131.0.0.0" })).rejects.toThrow("CLIENT_IP_UNAVAILABLE");
+
+      expect(prismaMock.loginChallenge.create).not.toHaveBeenCalled();
+      expect(prismaMock.user.create).not.toHaveBeenCalled();
+      expect(sendLoginOtpMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects OTP requests when the client IP is malformed", async () => {
+      const user = {
+        id: "malformed-ip-user",
+        name: "Malformed IP Learner",
+        username: "malformed_ip",
+        email: "malformed-ip@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "FREE",
+        theme: "AUTO",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+
+      await expect(loginUserService(
+        { email: user.email, password: TEST_PASSWORD },
+        { ipAddress: "not-an-ip", userAgent: "Chrome/131.0.0.0" },
+      )).rejects.toThrow("CLIENT_IP_UNAVAILABLE");
+
+      expect(prismaMock.loginChallenge.create).not.toHaveBeenCalled();
+      expect(sendLoginOtpMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects OTP verification without a valid client IP, including two different malformed IPs for the same User-Agent", async () => {
+      const input = { challengeId: "no-ip-challenge", code: "123456", trustDevice: false };
+      const userAgent = "Chrome/131.0.0.0";
+      const challenge = {
+        id: "no-ip-challenge",
+        userId: "no-ip-user",
+        ipAddress: "203.0.113.10",
+        deviceHash: "unused-device-hash",
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user: { id: "no-ip-user" },
+      };
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      prismaMock.loginChallenge.findUnique.mockResolvedValue(challenge);
+      const invalidMetadata: LoginMetadata[] = [
+        { userAgent },
+        { ipAddress: "not-an-ip", userAgent },
+        { ipAddress: "also-not-an-ip", userAgent },
+      ];
+
+      for (const metadata of invalidMetadata) {
+        await expect(verifyLoginOtpService(input, metadata)).rejects.toThrow("CLIENT_IP_UNAVAILABLE");
+      }
+
+      expect(prismaMock.loginChallenge.findUnique).toHaveBeenCalledTimes(invalidMetadata.length);
+      expect(prismaMock.loginChallenge.updateMany).not.toHaveBeenCalled();
+      expect(prismaMock.loginRecord.create).toHaveBeenCalledTimes(invalidMetadata.length);
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("not-an-ip");
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("also-not-an-ip");
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(userAgent);
+      warnSpy.mockRestore();
+    });
+
+    it("rejects malformed legacy challenge IPs without logging address or User-Agent values", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const userAgent = "Chrome/131.0.0.0";
+      const code = "123456";
+      const malformedIp = "not-an-ip";
+      const challengeId = "malformed-legacy-ip-challenge";
+      const malformedChallenge = {
+        id: challengeId,
+        userId: "legacy-ip-user",
+        codeHash: crypto.createHmac("sha256", TEST_SECRET).update(code).digest("hex"),
+        deviceHash: crypto.createHash("sha256").update(`${userAgent}|${malformedIp}`).digest("hex"),
+        ipAddress: malformedIp,
+        browser: "Chrome 131.0.0.0",
+        operatingSystem: "Unknown",
+        deviceType: "Desktop",
+        deviceModel: null,
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user: { id: "legacy-ip-user" },
+      };
+
+      for (const metadata of [{ userAgent }, { ipAddress: "also-not-an-ip", userAgent }]) {
+        prismaMock.loginChallenge.findUnique.mockResolvedValueOnce(malformedChallenge);
+        await expect(verifyLoginOtpService(
+          { challengeId, code, trustDevice: false },
+          metadata,
+        )).rejects.toThrow("CLIENT_IP_UNAVAILABLE");
+      }
+
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce(malformedChallenge);
+      await expect(verifyLoginOtpService(
+        { challengeId, code, trustDevice: false },
+        { ipAddress: "203.0.113.10", userAgent },
+      )).rejects.toThrow("OTP_DEVICE_MISMATCH");
+
+      expect(prismaMock.loginChallenge.updateMany).not.toHaveBeenCalled();
+      expect(prismaMock.loginRecord.create).toHaveBeenCalledTimes(3);
+      expect(prismaMock.loginRecord.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ userId: "legacy-ip-user", event: "OTP_DEVICE_MISMATCH", successful: false }),
+      }));
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(malformedIp);
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("203.0.113.10");
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(userAgent);
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(code);
+      warnSpy.mockRestore();
+    });
+
+    it("accepts OTP verification across equivalent IPv4-mapped IPv6 and canonical IPv6 representations with same User-Agent", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const user = {
+        id: "ip-norm-user",
+        name: "IP Norm Learner",
+        username: "ip_norm",
+        email: "ip-norm@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "FREE",
+        theme: "DARK",
+        role: "USER",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+      const userAgent = "Mozilla/5.0 Chrome/131.0.0.0";
+
+      // Case 1: Login via ::ffff:203.0.113.10, verify via 203.0.113.10
+      prismaMock.loginChallenge.create.mockResolvedValueOnce({ id: "norm-challenge-1" });
+      const login1 = await loginUser(
+        { email: user.email, password: TEST_PASSWORD },
+        { ipAddress: "::ffff:203.0.113.10", userAgent },
+      );
+      if (!login1.verificationRequired) throw new Error("Expected OTP challenge");
+      const code1 = sendLoginOtpMock.mock.calls[0][2] as string;
+      const challengeData1 = prismaMock.loginChallenge.create.mock.calls[0][0].data as Record<string, unknown>;
+      expect(challengeData1.ipAddress).toBe("203.0.113.10");
+
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+        ...challengeData1,
+        id: "norm-challenge-1",
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      });
+      prismaMock.loginChallenge.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      const verified1 = await verifyLoginOtp(
+        { challengeId: login1.challengeId, code: code1, trustDevice: true },
+        { ipAddress: "203.0.113.10", userAgent },
+      );
+      expect(verified1.token).toBeTruthy();
+
+      // Case 2: Legacy in-flight challenge created with unnormalized ::ffff:203.0.113.10 deviceHash
+      const legacyHash = crypto.createHash("sha256").update(`${userAgent}|::ffff:203.0.113.10`).digest("hex");
+      const legacyCode = "654321";
+      const legacyCodeHash = crypto.createHmac("sha256", TEST_SECRET).update(legacyCode).digest("hex");
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+        id: "norm-challenge-legacy",
+        userId: user.id,
+        codeHash: legacyCodeHash,
+        deviceHash: legacyHash,
+        ipAddress: "::ffff:203.0.113.10",
+        browser: "Chrome 131.0.0.0",
+        operatingSystem: "Unknown",
+        deviceType: "Desktop",
+        deviceModel: null,
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      });
+      prismaMock.loginChallenge.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      const verifiedLegacy = await verifyLoginOtp(
+        { challengeId: "norm-challenge-legacy", code: legacyCode, trustDevice: false },
+        { ipAddress: "203.0.113.10", userAgent },
+      );
+      expect(verifiedLegacy.token).toBeTruthy();
+
+      // Case 3: Login via expanded uppercase IPv6, verify via RFC 5952 compressed IPv6
+      prismaMock.loginChallenge.create.mockResolvedValueOnce({ id: "norm-challenge-v6" });
+      const loginV6 = await loginUser(
+        { email: user.email, password: TEST_PASSWORD },
+        { ipAddress: "2001:0DB8:0000:0000:0000:0000:0000:0001", userAgent },
+      );
+      if (!loginV6.verificationRequired) throw new Error("Expected OTP challenge");
+      const codeV6 = sendLoginOtpMock.mock.calls[1][2] as string;
+      const challengeDataV6 = prismaMock.loginChallenge.create.mock.calls[1][0].data as Record<string, unknown>;
+      expect(challengeDataV6.ipAddress).toBe("2001:db8::1");
+
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+        ...challengeDataV6,
+        id: "norm-challenge-v6",
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      });
+      prismaMock.loginChallenge.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      const verifiedV6 = await verifyLoginOtp(
+        { challengeId: loginV6.challengeId, code: codeV6, trustDevice: false },
+        { ipAddress: "2001:db8::1", userAgent },
+      );
+      expect(verifiedV6.token).toBeTruthy();
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it("rejects different User-Agent and unrelated or neighboring network IPs with 409 OTP_DEVICE_MISMATCH and audit logs", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const user = {
+        id: "mismatch-user",
+        name: "Mismatch Learner",
+        username: "mismatch_user",
+        email: "mismatch@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "FREE",
+        theme: "AUTO",
+        role: "USER",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+      prismaMock.loginChallenge.create.mockResolvedValue({ id: "mismatch-challenge" });
+
+      const app = express();
+      app.set("trust proxy", 1);
+      app.use(express.json());
+      app.use("/auth", authRoutes);
+
+      const loginRes = await request(app)
+        .post("/auth/login")
+        .set("X-Forwarded-For", "203.0.113.10")
+        .set("User-Agent", "Chrome/131.0.0.0")
+        .send({ email: user.email, password: TEST_PASSWORD });
+      expect(loginRes.status).toBe(202);
+      const code = sendLoginOtpMock.mock.calls[0][2] as string;
+      const challengeData = prismaMock.loginChallenge.create.mock.calls[0][0].data as Record<string, unknown>;
+      const storedChallenge = {
+        ...challengeData,
+        id: "mismatch-challenge",
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      };
+
+      // Same IP, different User-Agent -> 409
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce(storedChallenge);
+      const diffUaRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "203.0.113.10")
+        .set("User-Agent", "Firefox/133.0")
+        .send({ challengeId: "mismatch-challenge", code, trustDevice: false });
+      expect(diffUaRes.status).toBe(409);
+      expect(diffUaRes.body.message).toBe("Verify from the same browser and network that requested the code.");
+
+      // Same User-Agent, unrelated network IP -> 409
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce(storedChallenge);
+      const diffNetRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "198.51.100.77")
+        .set("User-Agent", "Chrome/131.0.0.0")
+        .send({ challengeId: "mismatch-challenge", code, trustDevice: false });
+      expect(diffNetRes.status).toBe(409);
+
+      // Same User-Agent, neighboring /24 IP (must NOT broaden subnets automatically) -> 409
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce(storedChallenge);
+      const neighborIpRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "203.0.113.42")
+        .set("User-Agent", "Chrome/131.0.0.0")
+        .send({ challengeId: "mismatch-challenge", code, trustDevice: false });
+      expect(neighborIpRes.status).toBe(409);
+
+      // Audit logs created without exposing IPs/OTPs/tokens in console warnings
+      expect(prismaMock.loginRecord.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ userId: user.id, event: "OTP_DEVICE_MISMATCH", successful: false }),
+      }));
+      expect(warnSpy).toHaveBeenCalled();
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("203.0.113.10");
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(code);
+
+      // Same browser and same network (IPv4-mapped form) -> 200
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce(storedChallenge);
+      prismaMock.loginChallenge.updateMany.mockResolvedValueOnce({ count: 1 });
+      const successRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "::ffff:203.0.113.10")
+        .set("User-Agent", "Chrome/131.0.0.0")
+        .send({ challengeId: "mismatch-challenge", code, trustDevice: true });
+      expect(successRes.status).toBe(200);
+      expect(successRes.body.data.token).toBeTruthy();
+      warnSpy.mockRestore();
+    });
+
+    it("enforces OTP challenge expiration, invalid codes, and max 5 attempts via HTTP", async () => {
+      const user = {
+        id: "bounds-user",
+        name: "Bounds Learner",
+        username: "bounds_user",
+        email: "bounds@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "FREE",
+        theme: "AUTO",
+        role: "USER",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+      prismaMock.loginChallenge.create.mockResolvedValue({ id: "bounds-challenge" });
+
+      const app = express();
+      app.set("trust proxy", 1);
+      app.use(express.json());
+      app.use("/auth", authRoutes);
+
+      await request(app)
+        .post("/auth/login")
+        .set("X-Forwarded-For", "203.0.113.20")
+        .set("User-Agent", "Chrome/131.0.0.0")
+        .send({ email: user.email, password: TEST_PASSWORD });
+      const code = sendLoginOtpMock.mock.calls[0][2] as string;
+      const challengeData = prismaMock.loginChallenge.create.mock.calls[0][0].data as Record<string, unknown>;
+      const wrongCode = code === "000000" ? "000001" : "000000";
+
+      // Wrong code -> 400 + attempt increment
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+        ...challengeData,
+        id: "bounds-challenge",
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      });
+      const wrongRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "203.0.113.20")
+        .set("User-Agent", "Chrome/131.0.0.0")
+        .send({ challengeId: "bounds-challenge", code: wrongCode, trustDevice: false });
+      expect(wrongRes.status).toBe(400);
+      expect(prismaMock.loginChallenge.update).toHaveBeenCalledWith({
+        where: { id: "bounds-challenge" },
+        data: { attempts: { increment: 1 } },
+      });
+
+      // Expired challenge -> 410
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+        ...challengeData,
+        id: "bounds-challenge",
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() - 1000),
+        user,
+      });
+      const expiredRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "203.0.113.20")
+        .set("User-Agent", "Chrome/131.0.0.0")
+        .send({ challengeId: "bounds-challenge", code, trustDevice: false });
+      expect(expiredRes.status).toBe(410);
+
+      // Maximum attempts reached (attempts === 5) -> 410
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+        ...challengeData,
+        id: "bounds-challenge",
+        attempts: 5,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      });
+      const maxedRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "203.0.113.20")
+        .set("User-Agent", "Chrome/131.0.0.0")
+        .send({ challengeId: "bounds-challenge", code, trustDevice: false });
+      expect(maxedRes.status).toBe(410);
+    });
+
+    it("keeps pre-existing ::ffff: trusted-device records compatible across IPv4 and IPv4-mapped logins", async () => {
+      const userAgent = "Mozilla/5.0 Chrome/131.0.0.0";
+      const legacyHash = crypto.createHash("sha256").update(`${userAgent}|::ffff:203.0.113.50`).digest("hex");
+      const user = {
+        id: "legacy-td-user",
+        name: "Trusted Legacy",
+        username: "trusted_legacy",
+        email: "trusted-legacy@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "PRO",
+        theme: "LIGHT",
+        role: "USER",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+      prismaMock.trustedDevice.findFirst.mockResolvedValueOnce({
+        id: "td-legacy-1",
+        userId: user.id,
+        deviceHash: legacyHash,
+        ipAddress: "::ffff:203.0.113.50",
+        trustedUntil: new Date(Date.now() + 60_000),
+      });
+
+      const result = await loginUser(
+        { email: user.email, password: TEST_PASSWORD },
+        { ipAddress: "203.0.113.50", userAgent },
+      );
+
+      expect(result.verificationRequired).toBe(false);
+      expect(prismaMock.trustedDevice.findFirst).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          userId: user.id,
+          deviceHash: { in: expect.arrayContaining([legacyHash]) },
+          ipAddress: { in: ["203.0.113.50", "::ffff:203.0.113.50"] },
+        }),
+      });
+      expect(prismaMock.trustedDevice.update).toHaveBeenCalledWith({
+        where: { id: "td-legacy-1" },
+        data: { lastSeenAt: expect.any(Date) },
+      });
+    });
+
+    it("resolves TRUST_PROXY safely and ignores spoofed forwarded headers beyond trusted hops", async () => {
+      expect(resolveTrustProxySetting(undefined)).toBe(false);
+      expect(resolveTrustProxySetting("   ")).toBe(false);
+      expect(resolveTrustProxySetting("false")).toBe(false);
+      expect(resolveTrustProxySetting("0")).toBe(false);
+      expect(resolveTrustProxySetting("1")).toBe(1);
+      expect(resolveTrustProxySetting("2")).toBe(2);
+      expect(resolveTrustProxySetting("true")).toBe(true);
+      expect(resolveTrustProxySetting("loopback, linklocal")).toBe("loopback, linklocal");
+
+      // With trust proxy disabled, both X-Forwarded-For and CF-Connecting-IP are ignored
+      const untrustedApp = express();
+      untrustedApp.set("trust proxy", resolveTrustProxySetting(undefined));
+      untrustedApp.get("/ip", (req, res) => {
+        res.json({ ip: normalizeIpAddress(req.ip) });
+      });
+      const untrustedRes = await request(untrustedApp)
+        .get("/ip")
+        .set("X-Forwarded-For", "198.51.100.200")
+        .set("CF-Connecting-IP", "192.0.2.99");
+      expect(untrustedRes.body.ip).toBe("127.0.0.1");
+
+      // With trust proxy = 1, only the 1 rightmost X-Forwarded-For hop is trusted (spoofed leftmost & CF-Connecting-IP ignored)
+      const singleHopApp = express();
+      singleHopApp.set("trust proxy", resolveTrustProxySetting("1"));
+      singleHopApp.get("/ip", (req, res) => {
+        res.json({ ip: normalizeIpAddress(req.ip) });
+      });
+      const singleHopRes = await request(singleHopApp)
+        .get("/ip")
+        .set("X-Forwarded-For", "198.51.100.200, 203.0.113.77")
+        .set("CF-Connecting-IP", "192.0.2.99");
+      expect(singleHopRes.body.ip).toBe("203.0.113.77");
+    });
+
+    it("rejects malformed non-IP strings and IPv6 zone identifiers in normalization and OTP verification", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      const rejectedInputs = [
+        "not-an-ip",
+        "999.999.999.999",
+        "[203.0.113.10]:443",
+        "[not-an-ip]:443",
+        "localhost",
+        "203.0.113.10/24",
+        "203.0.113.10, 198.51.100.1",
+        "203.0.113.10\n198.51.100.1",
+        "2001:db8::1%eth0",
+        "::ffff:203.0.113.10%spoof",
+        "[2001:db8::1%eth0]:443",
+        "fe80::1%eth0",
+      ];
+      for (const value of rejectedInputs) {
+        expect(normalizeIpAddress(value)).toBeNull();
+        expect(getEquivalentIpRepresentations(value)).toEqual([]);
+        expect(isPrivateOrLocalIp(value)).toBe(true);
+      }
+
+      // Valid IPv6 addresses without zone identifiers remain normalized as before
+      expect(normalizeIpAddress("[2001:0DB8::1]:443")).toBe("2001:db8::1");
+      expect(getEquivalentIpRepresentations("203.0.113.10")).toEqual(["203.0.113.10", "::ffff:203.0.113.10"]);
+
+      const user = {
+        id: "zone-malformed-user",
+        name: "Hardened Learner",
+        username: "hardened_learner",
+        email: "hardened@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "FREE",
+        theme: "DARK",
+        role: "USER",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+      const userAgent = "Mozilla/5.0 Chrome/131.0.0.0";
+
+      // Zone-suffixed IPv4-mapped IPv6 or malformed IP cannot verify a valid IPv4 OTP challenge
+      prismaMock.loginChallenge.create.mockResolvedValueOnce({ id: "hardened-challenge-v4" });
+      const loginV4 = await loginUser(
+        { email: user.email, password: TEST_PASSWORD },
+        { ipAddress: "203.0.113.10", userAgent },
+      );
+      if (!loginV4.verificationRequired) throw new Error("Expected OTP challenge");
+      const codeV4 = sendLoginOtpMock.mock.calls[0][2] as string;
+      const challengeV4 = prismaMock.loginChallenge.create.mock.calls[0][0].data as Record<string, unknown>;
+
+      for (const badIp of ["::ffff:203.0.113.10%spoof", "203.0.113.10%eth0", "not-an-ip"]) {
+        prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+          ...challengeV4,
+          id: "hardened-challenge-v4",
+          attempts: 0,
+          verifiedAt: null,
+          expiresAt: new Date(Date.now() + 60_000),
+          user,
+        });
+        await expect(verifyLoginOtp(
+          { challengeId: "hardened-challenge-v4", code: codeV4, trustDevice: false },
+          { ipAddress: badIp, userAgent },
+        )).rejects.toThrow("CLIENT_IP_UNAVAILABLE");
+      }
+
+      // Zone-suffixed public IPv6 cannot verify an un-zoned IPv6 OTP challenge
+      prismaMock.loginChallenge.create.mockResolvedValueOnce({ id: "hardened-challenge-v6" });
+      const loginV6 = await loginUser(
+        { email: user.email, password: TEST_PASSWORD },
+        { ipAddress: "2001:db8::1", userAgent },
+      );
+      if (!loginV6.verificationRequired) throw new Error("Expected OTP challenge");
+      const codeV6 = sendLoginOtpMock.mock.calls[1][2] as string;
+      const challengeV6 = prismaMock.loginChallenge.create.mock.calls[1][0].data as Record<string, unknown>;
+
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+        ...challengeV6,
+        id: "hardened-challenge-v6",
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      });
+      await expect(verifyLoginOtp(
+        { challengeId: "hardened-challenge-v6", code: codeV6, trustDevice: false },
+        { ipAddress: "2001:db8::1%eth0", userAgent },
+      )).rejects.toThrow("CLIENT_IP_UNAVAILABLE");
+
+      // A legacy malformed challenge IP must not spuriously match a missing/malformed request via null === null
+      const malformedLegacyCode = "123456";
+      const malformedLegacyCodeHash = crypto.createHmac("sha256", TEST_SECRET).update(malformedLegacyCode).digest("hex");
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+        id: "malformed-legacy-challenge",
+        userId: user.id,
+        codeHash: malformedLegacyCodeHash,
+        deviceHash: crypto.createHash("sha256").update(`${userAgent}|not-an-ip`).digest("hex"),
+        ipAddress: "not-an-ip",
+        browser: "Chrome 131.0.0.0",
+        operatingSystem: "Unknown",
+        deviceType: "Desktop",
+        deviceModel: null,
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      });
+      await expect(verifyLoginOtp(
+        { challengeId: "malformed-legacy-challenge", code: malformedLegacyCode, trustDevice: false },
+        { ipAddress: undefined, userAgent },
+      )).rejects.toThrow("CLIENT_IP_UNAVAILABLE");
+
+      warnSpy.mockRestore();
+    });
   });
 });

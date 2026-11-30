@@ -3,7 +3,16 @@ import type { Request, Response } from "express";
 import { ZodError } from "zod";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { OtpEmailDeliveryError } from "../services/email.service.js";
-import { getAuthenticatedUserProfile, loginUser, registerUser, requestPasswordReset, resetPasswordWithToken, terminateCurrentSession, verifyLoginOtp, verifyPasswordResetOtp } from "../services/auth.service.js";
+import { normalizeIpAddress } from "../services/geolocation.service.js";
+import { getAuthenticatedUserProfile, loginUser, registerUser, requestPasswordReset, resetPasswordWithToken, terminateCurrentSession, verifyLoginOtp, verifyPasswordResetOtp, type LoginMetadata } from "../services/auth.service.js";
+
+function extractLoginMetadata(req: Request): LoginMetadata {
+  return {
+    ipAddress: normalizeIpAddress(req.ip) ?? undefined,
+    userAgent: req.get("user-agent"),
+    deviceModel: req.get("sec-ch-ua-model"),
+  };
+}
 
 function respondWithOtpDeliveryError(res: Response, error: unknown): boolean {
   if (!(error instanceof OtpEmailDeliveryError)) return false;
@@ -49,7 +58,7 @@ export async function register(
   res: Response,
 ): Promise<void> {
   try {
-    const result = await registerUser(req.body, { ipAddress: req.ip, userAgent: req.get("user-agent"), deviceModel: req.get("sec-ch-ua-model") });
+    const result = await registerUser(req.body, extractLoginMetadata(req));
 
     res.status(201).json({
       success: true,
@@ -70,6 +79,11 @@ export async function register(
         success: false,
         message: "An account with this email already exists.",
       });
+      return;
+    }
+
+    if (error instanceof Error && error.message === "CLIENT_IP_UNAVAILABLE") {
+      res.status(503).json({ success: false, message: "Could not determine the network for secure authentication. Please try again." });
       return;
     }
 
@@ -96,7 +110,7 @@ export async function login(
   res: Response,
 ): Promise<void> {
   try {
-    const result = await loginUser(req.body, { ipAddress: req.ip, userAgent: req.get("user-agent"), deviceModel: req.get("sec-ch-ua-model") });
+    const result = await loginUser(req.body, extractLoginMetadata(req));
 
     res.status(result.verificationRequired ? 202 : 200).json({
       success: true,
@@ -117,6 +131,11 @@ export async function login(
         success: false,
         message: "Invalid email or password.",
       });
+      return;
+    }
+
+    if (error instanceof Error && error.message === "CLIENT_IP_UNAVAILABLE") {
+      res.status(503).json({ success: false, message: "Could not determine the network for secure authentication. Please try again." });
       return;
     }
 
@@ -153,7 +172,7 @@ export async function verifyLogin(
   res: Response,
 ): Promise<void> {
   try {
-    const result = await verifyLoginOtp(req.body, { ipAddress: req.ip, userAgent: req.get("user-agent"), deviceModel: req.get("sec-ch-ua-model") });
+    const result = await verifyLoginOtp(req.body, extractLoginMetadata(req));
     res.status(200).json({ success: true, message: "Device verified. Login successful.", data: result });
   } catch (error) {
     if (error instanceof ZodError) {
@@ -161,6 +180,7 @@ export async function verifyLogin(
       return;
     }
     const messages: Record<string, { status: number; message: string }> = {
+      CLIENT_IP_UNAVAILABLE: { status: 503, message: "Could not determine the network for secure authentication. Please try again." },
       OTP_INVALID: { status: 400, message: "The verification code is incorrect." },
       OTP_CHALLENGE_INVALID: { status: 410, message: "The verification code expired or has too many attempts." },
       OTP_DEVICE_MISMATCH: { status: 409, message: "Verify from the same browser and network that requested the code." },
@@ -218,7 +238,7 @@ export async function forgotPassword(
 ): Promise<void> {
   try {
     const result = await requestPasswordReset(req.body, {
-      ipAddress: req.ip,
+      ipAddress: normalizeIpAddress(req.ip) ?? undefined,
       userAgent: req.get("user-agent"),
       deviceModel: req.get("sec-ch-ua-model"),
     });
@@ -254,7 +274,7 @@ export async function verifyResetOtp(
 ): Promise<void> {
   try {
     const result = await verifyPasswordResetOtp(req.body, {
-      ipAddress: req.ip,
+      ipAddress: normalizeIpAddress(req.ip) ?? undefined,
       userAgent: req.get("user-agent"),
       deviceModel: req.get("sec-ch-ua-model"),
     });
@@ -297,7 +317,7 @@ export async function resetPassword(
 ): Promise<void> {
   try {
     await resetPasswordWithToken(req.body, {
-      ipAddress: req.ip,
+      ipAddress: normalizeIpAddress(req.ip) ?? undefined,
       userAgent: req.get("user-agent"),
       deviceModel: req.get("sec-ch-ua-model"),
     });

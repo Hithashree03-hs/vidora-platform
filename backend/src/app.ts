@@ -14,21 +14,34 @@ import videoRoutes from "./routes/video.routes.js";
 import { resolveCorsOrigins } from "./config/cors.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 
+/**
+ * Resolves Express's `trust proxy` configuration from `TRUST_PROXY`.
+ * Defaults strictly to `false` so arbitrary `X-Forwarded-For` headers are
+ * never trusted unless the deployment environment explicitly configures them.
+ */
+export function resolveTrustProxySetting(rawValue: string | undefined): boolean | number | string {
+  const trimmed = rawValue?.trim();
+  if (!trimmed) return false;
+  const lowered = trimmed.toLowerCase();
+  if (lowered === "true") return true;
+  if (lowered === "false") return false;
+  if (/^\d+$/.test(lowered)) {
+    const hops = Number(lowered);
+    return hops === 0 ? false : hops;
+  }
+  return trimmed;
+}
+
 const app = express();
 
-if (process.env.TRUST_PROXY) {
-  const proxySetting = process.env.TRUST_PROXY.trim().toLowerCase();
-  if (proxySetting === "true") {
-    app.set("trust proxy", true);
-  } else if (proxySetting === "false") {
-    app.set("trust proxy", false);
-  } else if (/^\d+$/.test(proxySetting)) {
-    app.set("trust proxy", Number(proxySetting));
-  } else {
-    app.set("trust proxy", process.env.TRUST_PROXY.trim());
+const trustProxySetting = resolveTrustProxySetting(process.env.TRUST_PROXY);
+app.set("trust proxy", trustProxySetting);
+if (process.env.NODE_ENV === "production") {
+  if (trustProxySetting === false) {
+    console.warn("[app] TRUST_PROXY is disabled in production; req.ip will reflect the immediate socket peer instead of forwarded client headers.");
+  } else if (trustProxySetting === true) {
+    console.warn("[app] TRUST_PROXY=true trusts all X-Forwarded-For hops; prefer an explicit hop count or trusted proxy CIDR.");
   }
-} else {
-  app.set("trust proxy", false);
 }
 
 app.use(helmet({

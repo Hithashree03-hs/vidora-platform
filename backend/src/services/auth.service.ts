@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import prisma from "../config/prisma.js";
 import { sendLoginOtp, sendPasswordResetOtp } from "./email.service.js";
-import { lookupIpLocation, type LocationResult } from "./geolocation.service.js";
+import { getEquivalentIpRepresentations, lookupIpLocation, normalizeIpAddress, type LocationResult } from "./geolocation.service.js";
 import { createSecurityAlert, SecurityEventTypes } from "./security-notification.service.js";
 
 const otpDeliveryErrors = new WeakSet<object>();
@@ -45,8 +45,9 @@ export function createToken(userId: string, sessionId?: string): string {
   });
 }
 
-export async function createUserSession(userId: string, metadata: LoginMetadata = {}, expiresInMs = 60 * 60_000) {
-  const agent = parseLoginMetadata(metadata);
+export async function createUserSession(userId: string, rawMetadata: LoginMetadata = {}, expiresInMs = 60 * 60_000) {
+  const metadata = normalizeMetadata(rawMetadata);
+  const agent = parseLoginMetadata(rawMetadata);
   const location = await lookupIpLocation(metadata.ipAddress);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + expiresInMs);
@@ -73,6 +74,8 @@ export async function createUserSession(userId: string, metadata: LoginMetadata 
 
 export async function registerUser(input: unknown, metadata: LoginMetadata = {}) {
   const data = registerSchema.parse(input);
+  const clientIp = requireNormalizedClientIp(metadata.ipAddress);
+  const clientMetadata = { ...metadata, ipAddress: clientIp };
   const email = data.email.toLowerCase();
 
   const existingUser = await prisma.user.findUnique({
@@ -95,7 +98,7 @@ export async function registerUser(input: unknown, metadata: LoginMetadata = {})
     // A prior delivery attempt may have failed after the account row was
     // created. Let its owner retry the normal OTP flow without creating or
     // replacing account data. OTP verification is still required to proceed.
-    return loginUser({ email, password: data.password }, metadata);
+    return loginUser({ email, password: data.password }, clientMetadata);
   }
 
   const passwordHash = await bcrypt.hash(data.password, 12);
@@ -118,7 +121,7 @@ export async function registerUser(input: unknown, metadata: LoginMetadata = {})
   });
 
   try {
-    return await loginUser({ email, password: data.password }, metadata);
+    return await loginUser({ email, password: data.password }, clientMetadata);
   } catch (error) {
     if (error !== null && (typeof error === "object" || typeof error === "function") && otpDeliveryErrors.has(error)) {
       try {
@@ -137,6 +140,35 @@ export type LoginMetadata = {
   deviceModel?: string;
 };
 
+function createDeviceHash(userAgent: string, ipAddress: string): string {
+  return crypto.createHash("sha256")
+    .update(`${userAgent}|${ipAddress}`)
+    .digest("hex");
+}
+
+function requireNormalizedClientIp(ipAddress?: string): string {
+  const normalizedIp = normalizeIpAddress(ipAddress);
+  if (!normalizedIp) throw new Error("CLIENT_IP_UNAVAILABLE");
+  return normalizedIp;
+}
+
+function createDeviceHashCandidates(userAgent: string, ipAddress: string): string[] {
+  const normalizedIp = requireNormalizedClientIp(ipAddress);
+  const equivalentIps = getEquivalentIpRepresentations(ipAddress);
+  return Array.from(new Set([
+    normalizedIp,
+    ...equivalentIps,
+  ].map((ip) => createDeviceHash(userAgent, ip))));
+}
+
+function normalizeMetadata(metadata: LoginMetadata = {}): LoginMetadata {
+  const normalizedIp = normalizeIpAddress(metadata.ipAddress);
+  return {
+    ...metadata,
+    ipAddress: normalizedIp ?? undefined,
+  };
+}
+
 function parseLoginMetadata(metadata: LoginMetadata) {
   const userAgent = metadata.userAgent ?? "";
   const match = userAgent.match(/(Edg|Edge|Firefox|Chrome|CriOS|Safari)\/([\d.]+)/i);
@@ -151,10 +183,7 @@ function parseLoginMetadata(metadata: LoginMetadata) {
   const userAgentModel = userAgent.match(/Android\s+[^;]+;\s*([^;)]+?)(?:\s+Build\/[^;)]+)?[;)]/iu)?.[1]?.trim();
   const hintedModel = metadata.deviceModel?.replace(/^"|"$/gu, "").trim();
   const deviceModel = (hintedModel || userAgentModel || "").slice(0, 100) || null;
-  const deviceHash = crypto.createHash("sha256")
-    .update(`${userAgent}|${metadata.ipAddress ?? "unknown"}`)
-    .digest("hex");
-  return { browser, operatingSystem, deviceType, deviceModel, deviceHash };
+  return { browser, operatingSystem, deviceType, deviceModel };
 }
 
 function getLoginOtpHash(code: string) {
@@ -167,8 +196,9 @@ export function getLoginTheme(preference: "AUTO" | "LIGHT" | "DARK"): "LIGHT" | 
   return preference === "LIGHT" ? "LIGHT" : "DARK";
 }
 
-async function createLoginRecord(userId: string, metadata: LoginMetadata, event: string, successful: boolean, verified: boolean, knownLocation?: LocationResult) {
-  const agent = parseLoginMetadata(metadata);
+async function createLoginRecord(userId: string, rawMetadata: LoginMetadata, event: string, successful: boolean, verified: boolean, knownLocation?: LocationResult) {
+  const metadata = normalizeMetadata(rawMetadata);
+  const agent = parseLoginMetadata(rawMetadata);
   const location = knownLocation ?? await lookupIpLocation(metadata.ipAddress);
   await prisma.loginRecord.create({
     data: {
@@ -186,7 +216,8 @@ async function createLoginRecord(userId: string, metadata: LoginMetadata, event:
   });
 }
 
-export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
+export async function loginUser(input: unknown, rawMetadata: LoginMetadata = {}) {
+  const normalizedMetadata = normalizeMetadata(rawMetadata);
   const data = loginSchema.parse(input);
   const email = data.email.toLowerCase();
 
@@ -196,7 +227,7 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
 
   if (!user || !(await bcrypt.compare(data.password, user.passwordHash))) {
     if (user) {
-      await createLoginRecord(user.id, metadata, "INVALID_PASSWORD", false, false);
+      await createLoginRecord(user.id, normalizedMetadata, "INVALID_PASSWORD", false, false);
       const failedAttempts = await prisma.loginRecord.count({
         where: {
           userId: user.id,
@@ -205,14 +236,14 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
         },
       });
       if (failedAttempts >= 3) {
-        const loc = await lookupIpLocation(metadata.ipAddress);
-        const agentInfo = parseLoginMetadata(metadata);
+        const loc = await lookupIpLocation(normalizedMetadata.ipAddress);
+        const agentInfo = parseLoginMetadata(normalizedMetadata);
         await createSecurityAlert({
           userId: user.id,
           type: SecurityEventTypes.FAILED_LOGIN_THRESHOLD,
           title: "Multiple failed sign-in attempts",
           message: `There have been ${failedAttempts} failed sign-in attempts on your account in the last 15 minutes.`,
-          ipAddress: metadata.ipAddress,
+          ipAddress: normalizedMetadata.ipAddress,
           browser: agentInfo.browser,
           operatingSystem: agentInfo.operatingSystem,
           deviceType: agentInfo.deviceType,
@@ -226,7 +257,11 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
     throw new Error("INVALID_CREDENTIALS");
   }
 
-  const agent = parseLoginMetadata(metadata);
+  const clientIp = requireNormalizedClientIp(rawMetadata.ipAddress);
+  const metadata = { ...normalizedMetadata, ipAddress: clientIp };
+  const agent = parseLoginMetadata(rawMetadata);
+  const deviceHashCandidates = createDeviceHashCandidates(rawMetadata.userAgent ?? "", rawMetadata.ipAddress ?? clientIp);
+
   const now = new Date();
   const recentOtpCount = await prisma.loginRecord.count({
     where: { userId: user.id, event: "OTP_SENT", createdAt: { gte: new Date(now.getTime() - 15 * 60_000) } },
@@ -241,8 +276,8 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
   let trusted = await prisma.trustedDevice.findFirst({
     where: {
       userId: user.id,
-      deviceHash: agent.deviceHash,
-      ipAddress: metadata.ipAddress,
+      deviceHash: { in: deviceHashCandidates },
+      ipAddress: { in: getEquivalentIpRepresentations(rawMetadata.ipAddress ?? clientIp) },
       trustedUntil: { gt: now },
     },
   });
@@ -308,7 +343,7 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
     data: {
       userId: user.id,
       codeHash: getLoginOtpHash(code),
-      deviceHash: agent.deviceHash,
+      deviceHash: createDeviceHash(rawMetadata.userAgent ?? "", clientIp),
       ipAddress: metadata.ipAddress,
       browser: agent.browser,
       operatingSystem: agent.operatingSystem,
@@ -353,9 +388,12 @@ export async function loginUser(input: unknown, metadata: LoginMetadata = {}) {
   };
 }
 
-export async function verifyLoginOtp(input: unknown, metadata: LoginMetadata = {}) {
+export async function verifyLoginOtp(input: unknown, rawMetadata: LoginMetadata = {}) {
   const schema = z.object({ challengeId: z.string().min(1).max(100), code: z.string().regex(/^\d{6}$/), trustDevice: z.boolean().default(true) });
   const data = schema.parse(input);
+  const clientIp = normalizeIpAddress(rawMetadata.ipAddress);
+  const metadata = { ...normalizeMetadata(rawMetadata), ipAddress: clientIp ?? undefined };
+  const agent = parseLoginMetadata(rawMetadata);
   const challenge = await prisma.loginChallenge.findUnique({
     where: { id: data.challengeId },
     include: { user: true },
@@ -364,7 +402,28 @@ export async function verifyLoginOtp(input: unknown, metadata: LoginMetadata = {
   if (!challenge || challenge.expiresAt <= now || challenge.verifiedAt || challenge.attempts >= 5) {
     throw new Error("OTP_CHALLENGE_INVALID");
   }
-  if (parseLoginMetadata(metadata).deviceHash !== challenge.deviceHash) {
+  const normalizedChallengeIp = normalizeIpAddress(challenge.ipAddress);
+  if (!clientIp) {
+    console.warn("[auth] OTP device context mismatch", {
+      challengeId: challenge.id,
+      ipChanged: true,
+      storedIpMissing: !normalizedChallengeIp,
+      currentIpMissing: true,
+    });
+    await createLoginRecord(challenge.userId, metadata, "OTP_DEVICE_MISMATCH", false, false);
+    throw new Error("CLIENT_IP_UNAVAILABLE");
+  }
+  const deviceHashCandidates = createDeviceHashCandidates(rawMetadata.userAgent ?? "", rawMetadata.ipAddress ?? clientIp);
+  const matchingHashes = new Set(deviceHashCandidates);
+  if (challenge.ipAddress && normalizedChallengeIp === clientIp) {
+    matchingHashes.add(createDeviceHash(rawMetadata.userAgent ?? "", challenge.ipAddress));
+  }
+  if (normalizedChallengeIp !== clientIp || !matchingHashes.has(challenge.deviceHash)) {
+    console.warn("[auth] OTP device context mismatch", {
+      challengeId: challenge.id,
+      ipChanged: normalizedChallengeIp !== clientIp,
+      storedIpMissing: !normalizedChallengeIp,
+    });
     await createLoginRecord(challenge.userId, metadata, "OTP_DEVICE_MISMATCH", false, false);
     throw new Error("OTP_DEVICE_MISMATCH");
   }
@@ -382,16 +441,15 @@ export async function verifyLoginOtp(input: unknown, metadata: LoginMetadata = {
     });
     if (failedOtpCount >= 3) {
       const loc = await lookupIpLocation(metadata.ipAddress);
-      const agentInfo = parseLoginMetadata(metadata);
       await createSecurityAlert({
         userId: challenge.userId,
         type: SecurityEventTypes.FAILED_LOGIN_THRESHOLD,
         title: "Multiple failed sign-in attempts",
         message: `There have been ${failedOtpCount} failed sign-in verification attempts on your account in the last 15 minutes.`,
         ipAddress: metadata.ipAddress,
-        browser: agentInfo.browser,
-        operatingSystem: agentInfo.operatingSystem,
-        deviceType: agentInfo.deviceType,
+        browser: agent.browser,
+        operatingSystem: agent.operatingSystem,
+        deviceType: agent.deviceType,
         city: loc.city,
         state: loc.state,
         country: loc.country,
@@ -408,23 +466,25 @@ export async function verifyLoginOtp(input: unknown, metadata: LoginMetadata = {
   if (update.count !== 1) throw new Error("OTP_CHALLENGE_INVALID");
 
   const priorTrusted = await prisma.trustedDevice.findFirst({
-    where: { userId: challenge.userId, deviceHash: challenge.deviceHash },
+    where: { userId: challenge.userId, deviceHash: { in: Array.from(matchingHashes) } },
   });
 
-  const agent = parseLoginMetadata(metadata);
   const loc = await lookupIpLocation(metadata.ipAddress);
+  const canonicalIp = clientIp;
+  const canonicalDeviceHash = createDeviceHash(rawMetadata.userAgent ?? "", canonicalIp);
 
   if (data.trustDevice) {
     const days = Math.min(90, Math.max(1, Number(process.env.TRUSTED_DEVICE_DAYS) || 30));
     const trustedUntil = new Date(now.getTime() + days * 86_400_000);
+    const trustedDeviceKey = priorTrusted?.deviceHash ?? canonicalDeviceHash;
     await prisma.trustedDevice.upsert({
-      where: { userId_deviceHash: { userId: challenge.userId, deviceHash: challenge.deviceHash } },
+      where: { userId_deviceHash: { userId: challenge.userId, deviceHash: trustedDeviceKey } },
       create: {
-        userId: challenge.userId, deviceHash: challenge.deviceHash, ipAddress: challenge.ipAddress,
+        userId: challenge.userId, deviceHash: trustedDeviceKey, ipAddress: canonicalIp ?? undefined,
         browser: challenge.browser, operatingSystem: challenge.operatingSystem,
         deviceType: challenge.deviceType, deviceModel: challenge.deviceModel, trustedUntil,
       },
-      update: { ipAddress: challenge.ipAddress, trustedUntil, lastSeenAt: now, deviceModel: challenge.deviceModel },
+      update: { ipAddress: canonicalIp ?? undefined, trustedUntil, lastSeenAt: now, deviceModel: challenge.deviceModel },
     });
 
     await createSecurityAlert({
@@ -697,10 +757,11 @@ export const changePasswordSchema = z
 export async function changeUserPassword(
   userId: string,
   input: unknown,
-  metadata: LoginMetadata = {},
+  rawMetadata: LoginMetadata = {},
   currentSessionId?: string,
 ) {
   const data = changePasswordSchema.parse(input);
+  const metadata = normalizeMetadata(rawMetadata);
 
   const user = await prisma.user.findUnique({
     where: { id: userId },
@@ -849,7 +910,8 @@ export function verifyPasswordResetToken(token: string): { userId: string; chall
   }
 }
 
-export async function requestPasswordReset(input: unknown, metadata: LoginMetadata = {}) {
+export async function requestPasswordReset(input: unknown, rawMetadata: LoginMetadata = {}) {
+  const metadata = normalizeMetadata(rawMetadata);
   const data = forgotPasswordSchema.parse(input);
   const email = data.email.toLowerCase();
 
@@ -907,7 +969,7 @@ export async function requestPasswordReset(input: unknown, metadata: LoginMetada
     data: {
       userId: user.id,
       codeHash: getLoginOtpHash(code),
-      deviceHash: `RESET_PASSWORD:${agent.deviceHash}`,
+      deviceHash: `RESET_PASSWORD:${crypto.randomUUID()}`,
       ipAddress: metadata.ipAddress,
       browser: agent.browser,
       operatingSystem: agent.operatingSystem,
@@ -955,7 +1017,8 @@ export async function requestPasswordReset(input: unknown, metadata: LoginMetada
   return genericResult;
 }
 
-export async function verifyPasswordResetOtp(input: unknown, metadata: LoginMetadata = {}) {
+export async function verifyPasswordResetOtp(input: unknown, rawMetadata: LoginMetadata = {}) {
+  const metadata = normalizeMetadata(rawMetadata);
   const data = verifyResetOtpSchema.parse(input);
   const email = data.email.toLowerCase();
 
@@ -1046,7 +1109,8 @@ export async function verifyPasswordResetOtp(input: unknown, metadata: LoginMeta
   };
 }
 
-export async function resetPasswordWithToken(input: unknown, metadata: LoginMetadata = {}) {
+export async function resetPasswordWithToken(input: unknown, rawMetadata: LoginMetadata = {}) {
+  const metadata = normalizeMetadata(rawMetadata);
   const data = resetPasswordWithTokenSchema.parse(input);
   const { userId, challengeId } = verifyPasswordResetToken(data.resetToken);
 
