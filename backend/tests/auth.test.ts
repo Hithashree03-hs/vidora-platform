@@ -61,8 +61,21 @@ import {
   type LoginMetadata,
 } from "../src/services/auth.service.js";
 import { resolveTrustProxySetting } from "../src/app.js";
-import { getEquivalentIpRepresentations, isPrivateOrLocalIp, normalizeIpAddress } from "../src/services/geolocation.service.js";
+import {
+  classifyProxyDiagnosticIp,
+  CLOUDFLARE_PROXY_CIDRS,
+  getEquivalentIpRepresentations,
+  isCloudflareProxyIp,
+  isPrivateOrLocalIp,
+  normalizeIpAddress,
+} from "../src/services/geolocation.service.js";
 import { requireAuth } from "../src/middleware/auth.js";
+import {
+  authRateLimiter,
+  forgotPasswordRateLimiter,
+  passwordResetVerifyRateLimiter,
+  resolveRateLimitIp,
+} from "../src/middleware/rateLimiter.js";
 import authRoutes from "../src/routes/auth.routes.js";
 import { OtpEmailDeliveryError } from "../src/services/email.service.js";
 
@@ -1260,6 +1273,383 @@ describe("authentication", () => {
         { ipAddress: undefined, userAgent },
       )).rejects.toThrow("CLIENT_IP_UNAVAILABLE");
 
+      warnSpy.mockRestore();
+    });
+
+    it("resolves verified Cloudflare + internal proxy CIDRs across rotating proxy hops while rejecting spoofed headers", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      expect(isCloudflareProxyIp("172.70.11.10")).toBe(true);
+      expect(isCloudflareProxyIp("::ffff:162.158.78.20")).toBe(true);
+      expect(isCloudflareProxyIp("2400:cb00:1::5")).toBe(true);
+      expect(isCloudflareProxyIp("2a06:98c0:3600::103")).toBe(true);
+      expect(isCloudflareProxyIp("203.0.113.55")).toBe(false);
+      expect(isCloudflareProxyIp("104.28.1.10")).toBe(false);
+
+      expect(classifyProxyDiagnosticIp("127.0.0.1")).toBe("loopback");
+      expect(classifyProxyDiagnosticIp("10.10.1.4")).toBe("private");
+      expect(classifyProxyDiagnosticIp("100.64.12.8")).toBe("cgnat");
+      expect(classifyProxyDiagnosticIp("172.70.11.10")).toBe("cloudflare");
+      expect(classifyProxyDiagnosticIp("203.0.113.55")).toBe("public");
+      expect(classifyProxyDiagnosticIp("not-an-ip")).toBe("invalid");
+      expect(classifyProxyDiagnosticIp("")).toBe("missing");
+
+      const expandedTrustProxy = resolveTrustProxySetting("loopback, linklocal, uniquelocal, cloudflare");
+      expect(typeof expandedTrustProxy).toBe("string");
+      for (const cidr of CLOUDFLARE_PROXY_CIDRS) {
+        expect(String(expandedTrustProxy)).toContain(cidr);
+      }
+
+      const user = {
+        id: "proxy-cidr-user",
+        name: "Proxy CIDR Learner",
+        username: "proxy_cidr",
+        email: "proxy-cidr@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "PRO",
+        theme: "DARK",
+        role: "USER",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+      prismaMock.loginChallenge.create.mockResolvedValue({ id: "proxy-cidr-challenge" });
+
+      const app = express();
+      app.set("trust proxy", expandedTrustProxy);
+      app.use(express.json());
+      app.use("/auth", authRoutes);
+
+      // Login traverses client (203.0.113.55) -> Render internal proxy (10.10.1.4) -> Cloudflare edge 1 (172.70.11.10) -> local socket
+      const loginRes = await request(app)
+        .post("/auth/login")
+        .set("X-Forwarded-For", "203.0.113.55, 10.10.1.4, 172.70.11.10")
+        .set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+        .send({ email: user.email, password: TEST_PASSWORD });
+      expect(loginRes.status).toBe(202);
+
+      const code = sendLoginOtpMock.mock.calls[0][2] as string;
+      const challengeData = prismaMock.loginChallenge.create.mock.calls[0][0].data as Record<string, unknown>;
+      expect(challengeData.ipAddress).toBe("203.0.113.55");
+      const storedChallenge = {
+        ...challengeData,
+        id: "proxy-cidr-challenge",
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      };
+
+      // Spoofed XFF with fake Cloudflare IP injected left of a different attacker IP (198.51.100.99) -> stops at 198.51.100.99 -> 409
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce(storedChallenge);
+      const spoofedRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "203.0.113.55, 172.70.99.99, 198.51.100.99, 162.158.78.20")
+        .set("CF-Connecting-IP", "203.0.113.55")
+        .set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+        .send({ challengeId: "proxy-cidr-challenge", code, trustDevice: false });
+      expect(spoofedRes.status).toBe(409);
+
+      // Shorter 1-hop chain with spoofed left IP -> stops at 198.51.100.99 (cannot spoof 203.0.113.55) -> 409
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce(storedChallenge);
+      const shortChainSpoofRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "203.0.113.55, 198.51.100.99")
+        .set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+        .send({ challengeId: "proxy-cidr-challenge", code, trustDevice: false });
+      expect(shortChainSpoofRes.status).toBe(409);
+
+      // Same client (IPv4-mapped) through DIFFERENT Cloudflare edge IPv6 & internal proxy -> resolves 203.0.113.55 -> 200
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce(storedChallenge);
+      prismaMock.loginChallenge.updateMany.mockResolvedValueOnce({ count: 1 });
+      const verifyRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "::ffff:203.0.113.55, 10.10.2.9, 2400:cb00:1::5")
+        .set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+        .send({ challengeId: "proxy-cidr-challenge", code, trustDevice: true });
+      expect(verifyRes.status).toBe(200);
+      expect(verifyRes.body.data.token).toBeTruthy();
+
+      // Trusted device established on 203.0.113.55 succeeds across a third rotating Cloudflare edge hop
+      const storedTrustedDevice = prismaMock.trustedDevice.upsert.mock.calls[0][0].create as Record<string, unknown>;
+      prismaMock.trustedDevice.findFirst.mockResolvedValueOnce({
+        id: "td-proxy-cidr-1",
+        ...storedTrustedDevice,
+      });
+      const trustedLoginRes = await request(app)
+        .post("/auth/login")
+        .set("X-Forwarded-For", "203.0.113.55, 2606:4700::9")
+        .set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+        .send({ email: user.email, password: TEST_PASSWORD });
+      expect(trustedLoginRes.status).toBe(200);
+      expect(trustedLoginRes.body.data.verificationRequired).toBe(false);
+      expect(trustedLoginRes.body.data.token).toBeTruthy();
+
+      // Malformed X-Forwarded-For client IP under trusted proxy returns 503 CLIENT_IP_UNAVAILABLE
+      const malformedHttpRes = await request(app)
+        .post("/auth/login")
+        .set("X-Forwarded-For", "not-an-ip, 172.70.11.10")
+        .set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+        .send({ email: user.email, password: TEST_PASSWORD });
+      expect(malformedHttpRes.status).toBe(503);
+      warnSpy.mockRestore();
+    });
+
+    it("logs privacy-safe proxy diagnostics on OTP mismatch without exposing IPs, User-Agent, OTPs, or tokens", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const user = {
+        id: "diag-user",
+        name: "Diagnostic Learner",
+        username: "diag_user",
+        email: "diag@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "FREE",
+        theme: "DARK",
+        role: "USER",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+      prismaMock.loginChallenge.create.mockResolvedValue({ id: "diag-challenge" });
+
+      // Simulate Render with TRUST_PROXY=1 receiving Cloudflare -> Render chain (causes proxy hop IP to rotate)
+      const app = express();
+      app.set("trust proxy", resolveTrustProxySetting("1"));
+      app.use(express.json());
+      app.use("/auth", authRoutes);
+
+      const secretUa = "SecretBrowserAgent/99.1 (DiagnosticTest)";
+      const loginRes = await request(app)
+        .post("/auth/login")
+        .set("X-Forwarded-For", "203.0.113.88, 172.70.11.10")
+        .set("CF-Connecting-IP", "203.0.113.88")
+        .set("User-Agent", secretUa)
+        .send({ email: user.email, password: TEST_PASSWORD });
+      expect(loginRes.status).toBe(202);
+      const code = sendLoginOtpMock.mock.calls[0][2] as string;
+      const challengeData = prismaMock.loginChallenge.create.mock.calls[0][0].data as Record<string, unknown>;
+
+      prismaMock.loginChallenge.findUnique.mockResolvedValueOnce({
+        ...challengeData,
+        id: "diag-challenge",
+        attempts: 0,
+        verifiedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user,
+      });
+
+      const verifyRes = await request(app)
+        .post("/auth/verify-otp")
+        .set("X-Forwarded-For", "203.0.113.88, 162.158.78.20")
+        .set("CF-Connecting-IP", "203.0.113.88")
+        .set("User-Agent", secretUa)
+        .send({ challengeId: "diag-challenge", code, trustDevice: false });
+      expect(verifyRes.status).toBe(409);
+
+      const proxyDiagCall = warnSpy.mock.calls.find(
+        (call) => call[0] === "[auth] OTP proxy context diagnostics",
+      );
+      expect(proxyDiagCall).toBeTruthy();
+      expect(proxyDiagCall?.[1]).toMatchObject({
+        event: "OTP_DEVICE_MISMATCH",
+        challengeId: "diag-challenge",
+        trustProxyMode: "hops:1",
+        xffCount: 2,
+        resolvedIpClass: "cloudflare",
+        cfHeaderPresent: true,
+        cfHeaderClass: "public",
+        cfMatchesResolvedIp: false,
+        userAgentPresent: true,
+      });
+      expect(proxyDiagCall?.[1]?.xffRightmost).toEqual([
+        expect.objectContaining({ indexFromRight: 0, class: "cloudflare", matchesResolvedIp: true, matchesCfHeader: false }),
+        expect.objectContaining({ indexFromRight: 1, class: "public", matchesResolvedIp: false, matchesCfHeader: true }),
+      ]);
+
+      const serializedWarns = JSON.stringify(warnSpy.mock.calls);
+      expect(serializedWarns).not.toContain("203.0.113.88");
+      expect(serializedWarns).not.toContain("162.158.78.20");
+      expect(serializedWarns).not.toContain("172.70.11.10");
+      expect(serializedWarns).not.toContain("SecretBrowserAgent");
+      expect(serializedWarns).not.toContain(code);
+      expect(serializedWarns).not.toContain("diag@example.test");
+      warnSpy.mockRestore();
+    });
+
+    it("keys rate limiting on normalized verified client IPs without sharing buckets across Cloudflare proxies", async () => {
+      const app = express();
+      app.set("trust proxy", resolveTrustProxySetting("loopback, linklocal, uniquelocal, cloudflare"));
+      app.get("/limited", authRateLimiter, (req, res) => {
+        res.status(200).json({ keyIp: resolveRateLimitIp(req) });
+      });
+
+      // Two distinct clients behind the SAME Cloudflare proxy IP get separate buckets (no shared-proxy false 429)
+      for (let i = 0; i < 8; i += 1) {
+        const resA = await request(app)
+          .get("/limited")
+          .set("X-Forwarded-For", "203.0.113.61, 172.70.11.10");
+        expect(resA.status).toBe(200);
+        expect(resA.body.keyIp).toBe("203.0.113.61");
+
+        const resB = await request(app)
+          .get("/limited")
+          .set("X-Forwarded-For", "203.0.113.62, 172.70.11.10");
+        expect(resB.status).toBe(200);
+        expect(resB.body.keyIp).toBe("203.0.113.62");
+      }
+
+      // Same client alternating IPv4 and ::ffff: IPv4 across rotating Cloudflare proxies shares one canonical bucket and enforces limit 12
+      for (let i = 0; i < 12; i += 1) {
+        const xff = i % 2 === 0
+          ? "203.0.113.63, 172.70.11.10"
+          : "::ffff:203.0.113.63, 162.158.78.20";
+        const okRes = await request(app).get("/limited").set("X-Forwarded-For", xff);
+        expect(okRes.status).toBe(200);
+        expect(okRes.body.keyIp).toBe("203.0.113.63");
+      }
+      const blockedRes = await request(app)
+        .get("/limited")
+        .set("X-Forwarded-For", "203.0.113.63, 108.162.192.15")
+        .set("CF-Connecting-IP", "198.51.100.250");
+      expect(blockedRes.status).toBe(429);
+
+      // Rotating spoofed left-hand X-Forwarded-For entries behind Cloudflare + real client still counts against the real client IP
+      for (let i = 0; i < 12; i += 1) {
+        const res = await request(app)
+          .get("/limited")
+          .set("X-Forwarded-For", `198.51.100.${i + 1}, 203.0.113.64, 172.70.11.10`);
+        expect(res.status).toBe(200);
+        expect(res.body.keyIp).toBe("203.0.113.64");
+      }
+      const rotatingSpoofBlocked = await request(app)
+        .get("/limited")
+        .set("X-Forwarded-For", "198.51.100.250, 203.0.113.64, 162.158.78.20");
+      expect(rotatingSpoofBlocked.status).toBe(429);
+    });
+
+    it("fails closed with 503 instead of pooling missing/malformed IPs into a shared rate-limit bucket", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const app = express();
+      app.set("trust proxy", resolveTrustProxySetting("loopback, linklocal, uniquelocal, cloudflare"));
+      app.post("/auth/forgot-password", forgotPasswordRateLimiter, (_req, res) => {
+        res.status(200).json({ success: true });
+      });
+      app.post("/auth/verify-reset-otp", passwordResetVerifyRateLimiter, (_req, res) => {
+        res.status(200).json({ success: true });
+      });
+      app.post("/auth/login-limited", authRateLimiter, (_req, res) => {
+        res.status(200).json({ success: true });
+      });
+
+      // Exceeding previous limits (5/10/12) with malformed XFF must consistently fail closed with 503, never 200 or shared-bucket 429
+      for (let i = 0; i < 15; i += 1) {
+        const fpRes = await request(app)
+          .post("/auth/forgot-password")
+          .set("X-Forwarded-For", "not-an-ip, 172.70.11.10");
+        expect(fpRes.status).toBe(503);
+
+        const vrRes = await request(app)
+          .post("/auth/verify-reset-otp")
+          .set("X-Forwarded-For", "fe80::1%eth0, 172.70.11.10");
+        expect(vrRes.status).toBe(503);
+
+        const loginRes = await request(app)
+          .post("/auth/login-limited")
+          .set("X-Forwarded-For", "unknown, 172.70.11.10");
+        expect(loginRes.status).toBe(503);
+      }
+
+      const missingIpReq = { headers: {}, socket: {}, get: () => undefined } as unknown as express.Request;
+      expect(resolveRateLimitIp(missingIpReq)).toBeNull();
+      warnSpy.mockRestore();
+    });
+
+    it("enforces CIDR boundaries, full IPv6 ULA/link-local ranges, non-loopback socket peer trust, and opt-in issue diagnostics", async () => {
+      // Exact IPv4/IPv6 CIDR boundary & edge validation
+      expect(isCloudflareProxyIp("172.63.255.255")).toBe(false);
+      expect(isCloudflareProxyIp("172.64.0.0")).toBe(true);
+      expect(isCloudflareProxyIp("172.71.255.255")).toBe(true);
+      expect(isCloudflareProxyIp("172.72.0.0")).toBe(false);
+      expect(isCloudflareProxyIp("0:0:0:0:0:ffff:ac46:0b0a")).toBe(true);
+      expect(isCloudflareProxyIp("2a06:98bf:ffff:ffff:ffff:ffff:ffff:ffff")).toBe(false);
+      expect(isCloudflareProxyIp("2a06:98c0::")).toBe(true);
+      expect(isCloudflareProxyIp("2a06:98c7:ffff:ffff:ffff:ffff:ffff:ffff")).toBe(true);
+      expect(isCloudflareProxyIp("2a06:98c8::")).toBe(false);
+      expect(isCloudflareProxyIp("2400:cb00:1::5%eth0")).toBe(false);
+      expect(isCloudflareProxyIp("172.64.0.0/13")).toBe(false);
+      expect(isCloudflareProxyIp("0172.70.11.10")).toBe(false);
+
+      // Full fc00::/7 ULA and fe80::/10 link-local recognition
+      expect(isPrivateOrLocalIp("fd12:3456:789a::1")).toBe(true);
+      expect(isPrivateOrLocalIp("fc01::1")).toBe(true);
+      expect(isPrivateOrLocalIp("fe90::1")).toBe(true);
+      expect(classifyProxyDiagnosticIp("fd12:3456:789a::1")).toBe("private");
+      expect(classifyProxyDiagnosticIp("fe90::1")).toBe("private");
+
+      // Invalid TRUST_PROXY CIDR tokens fail fast at Express compilation
+      const invalidApp = express();
+      expect(() => invalidApp.set("trust proxy", resolveTrustProxySetting("cloudflare, not-a-cidr"))).toThrow();
+
+      // Exercise Express req.ip getter across realistic non-loopback socket.remoteAddress peers
+      const app = express();
+      app.set("trust proxy", resolveTrustProxySetting("loopback, linklocal, uniquelocal, cloudflare"));
+      const ipGetter = Object.getOwnPropertyDescriptor(express.request, "ip")?.get;
+      expect(ipGetter).toBeTypeOf("function");
+
+      const resolvePeerIp = (socketPeer: string, xff?: string, cfConnectingIp?: string) => {
+        const fakeReq = {
+          app,
+          headers: {
+            ...(xff ? { "x-forwarded-for": xff } : {}),
+            ...(cfConnectingIp ? { "cf-connecting-ip": cfConnectingIp } : {}),
+          },
+          socket: { remoteAddress: socketPeer },
+        };
+        return normalizeIpAddress(ipGetter!.call(fakeReq));
+      };
+
+      expect(resolvePeerIp("10.10.1.4", "203.0.113.55, 172.70.11.10", "198.51.100.1")).toBe("203.0.113.55");
+      expect(resolvePeerIp("::ffff:10.10.1.4", "203.0.113.55, 2400:cb00:1::5", "198.51.100.1")).toBe("203.0.113.55");
+      // Untrusted socket peers (CGNAT 100.64.0.0/10 or external IP) stop traversal at hop 0 and ignore spoofed headers
+      expect(resolvePeerIp("100.64.12.8", "203.0.113.55, 172.70.11.10", "203.0.113.55")).toBe("100.64.12.8");
+      expect(resolvePeerIp("198.51.100.99", "203.0.113.55, 10.10.1.4, 172.70.11.10", "203.0.113.55")).toBe("198.51.100.99");
+
+      // Normal OTP challenge issuance does not emit diagnostic warn logs unless AUTH_PROXY_DIAGNOSTICS=true
+      const prevDiag = process.env.AUTH_PROXY_DIAGNOSTICS;
+      delete process.env.AUTH_PROXY_DIAGNOSTICS;
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const user = {
+        id: "diag-opt-in-user",
+        name: "Diag OptIn",
+        username: "diag_opt_in",
+        email: "diag-optin@example.test",
+        passwordHash: await bcrypt.hash(TEST_PASSWORD, 12),
+        plan: "FREE",
+        theme: "DARK",
+        role: "USER",
+      };
+      prismaMock.user.findUnique.mockResolvedValue(user);
+      prismaMock.loginChallenge.create.mockResolvedValue({ id: "diag-optin-challenge" });
+      app.use(express.json());
+      app.use("/auth", authRoutes);
+
+      const defaultRes = await request(app)
+        .post("/auth/login")
+        .set("X-Forwarded-For", "203.0.113.71, 172.70.11.10")
+        .set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+        .send({ email: user.email, password: TEST_PASSWORD });
+      expect(defaultRes.status).toBe(202);
+      expect(warnSpy.mock.calls.some((call) => call[0] === "[auth] OTP proxy context diagnostics")).toBe(false);
+
+      process.env.AUTH_PROXY_DIAGNOSTICS = "true";
+      const enabledRes = await request(app)
+        .post("/auth/login")
+        .set("X-Forwarded-For", "203.0.113.72, 172.70.11.10")
+        .set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+        .send({ email: user.email, password: TEST_PASSWORD });
+      expect(enabledRes.status).toBe(202);
+      const issuedLog = warnSpy.mock.calls.find(
+        (call) => call[0] === "[auth] OTP proxy context diagnostics" && call[1]?.event === "OTP_CHALLENGE_ISSUED",
+      );
+      expect(issuedLog).toBeTruthy();
+      if (prevDiag === undefined) delete process.env.AUTH_PROXY_DIAGNOSTICS;
+      else process.env.AUTH_PROXY_DIAGNOSTICS = prevDiag;
       warnSpy.mockRestore();
     });
   });

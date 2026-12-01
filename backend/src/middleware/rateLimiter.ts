@@ -1,5 +1,10 @@
 import type { NextFunction, Request, Response } from "express";
 import type { AuthenticatedRequest } from "./auth.js";
+import { classifyProxyDiagnosticIp, normalizeIpAddress } from "../services/geolocation.service.js";
+
+export function resolveRateLimitIp(req: Request): string | null {
+  return normalizeIpAddress(req.ip);
+}
 
 type Entry = { count: number; resetAt: number };
 const buckets = new Map<string, Entry>();
@@ -7,14 +12,24 @@ const buckets = new Map<string, Entry>();
 export function createRateLimiter(options: {
   windowMs: number;
   limit: number;
-  key: (req: Request) => string;
+  key: (req: Request) => string | null;
   message: string;
+  unavailableMessage?: string;
+  onUnavailable?: (req: Request) => void;
   onAttempt?: (req: Request, count: number) => void;
 }) {
   return (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
     for (const [key, bucket] of buckets) if (bucket.resetAt <= now) buckets.delete(key);
     const key = options.key(req);
+    if (!key) {
+      options.onUnavailable?.(req);
+      res.status(503).json({
+        success: false,
+        message: options.unavailableMessage ?? "Could not determine the network for secure authentication. Please try again.",
+      });
+      return;
+    }
     const bucket = buckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       buckets.set(key, { count: 1, resetAt: now + options.windowMs });
@@ -38,8 +53,23 @@ export function createRateLimiter(options: {
 export const authRateLimiter = createRateLimiter({
   windowMs: 15 * 60_000,
   limit: 12,
-  key: (req) => `auth:${req.ip}`,
+  key: (req) => {
+    const ip = resolveRateLimitIp(req);
+    return ip ? `auth:${ip}` : null;
+  },
   message: "Too many authentication attempts. Try again in 15 minutes.",
+  onUnavailable: (req) => {
+    const rawXff = req.headers?.["x-forwarded-for"];
+    const xffHeader = Array.isArray(rawXff) ? rawXff.join(",") : (rawXff ?? "");
+    const xffCount = xffHeader.split(",").map((entry) => entry.trim()).filter(Boolean).length;
+    console.warn("[auth] Rate limiter blocked request: client IP unavailable", {
+      path: req.path,
+      xffCount,
+      socketClass: classifyProxyDiagnosticIp(req.socket?.remoteAddress),
+      resolvedIpClass: classifyProxyDiagnosticIp(req.ip),
+      cfHeaderClass: classifyProxyDiagnosticIp(req.get?.("cf-connecting-ip")),
+    });
+  },
 });
 
 export const commentRateLimiter = createRateLimiter({
@@ -47,7 +77,8 @@ export const commentRateLimiter = createRateLimiter({
   limit: 12,
   key: (req) => {
     const authenticated = req as AuthenticatedRequest;
-    return `comments:${authenticated.userId ?? req.ip}`;
+    const identity = authenticated.userId ?? resolveRateLimitIp(req);
+    return identity ? `comments:${identity}` : null;
   },
   message: "Too many comment attempts. Wait a minute before posting again.",
   onAttempt: (req, count) => {
@@ -60,7 +91,8 @@ export const commentCaptchaChallengeRateLimiter = createRateLimiter({
   limit: 12,
   key: (req) => {
     const authenticated = req as AuthenticatedRequest;
-    return `comment-captcha:${authenticated.userId ?? req.ip}`;
+    const identity = authenticated.userId ?? resolveRateLimitIp(req);
+    return identity ? `comment-captcha:${identity}` : null;
   },
   message: "Too many security checks requested. Wait a minute before trying again.",
 });
@@ -68,7 +100,10 @@ export const commentCaptchaChallengeRateLimiter = createRateLimiter({
 export const billingReceiptRateLimiter = createRateLimiter({
   windowMs: 60 * 60_000,
   limit: 3,
-  key: (req) => `billing-receipt:${(req as AuthenticatedRequest).userId ?? req.ip}`,
+  key: (req) => {
+    const identity = (req as AuthenticatedRequest).userId ?? resolveRateLimitIp(req);
+    return identity ? `billing-receipt:${identity}` : null;
+  },
   message: "Too many receipt requests. Try again in an hour.",
 });
 
@@ -77,7 +112,8 @@ export const passwordChangeRateLimiter = createRateLimiter({
   limit: 5,
   key: (req) => {
     const authenticated = req as AuthenticatedRequest;
-    return `password-change:${authenticated.userId ?? req.ip}`;
+    const identity = authenticated.userId ?? resolveRateLimitIp(req);
+    return identity ? `password-change:${identity}` : null;
   },
   message: "Too many password change attempts. Please wait 15 minutes before trying again.",
 });
@@ -87,7 +123,8 @@ export const commentReactionRateLimiter = createRateLimiter({
   limit: 60,
   key: (req) => {
     const authenticated = req as AuthenticatedRequest;
-    return `reaction:${authenticated.userId ?? req.ip}`;
+    const identity = authenticated.userId ?? resolveRateLimitIp(req);
+    return identity ? `reaction:${identity}` : null;
   },
   message: "Too many reaction requests. Please wait a minute before reacting again.",
 });
@@ -97,7 +134,8 @@ export const commentReportRateLimiter = createRateLimiter({
   limit: 10,
   key: (req) => {
     const authenticated = req as AuthenticatedRequest;
-    return `report:${authenticated.userId ?? req.ip}`;
+    const identity = authenticated.userId ?? resolveRateLimitIp(req);
+    return identity ? `report:${identity}` : null;
   },
   message: "Too many comment reports submitted. Please wait before submitting another report.",
 });
@@ -107,7 +145,8 @@ export const callCreateRateLimiter = createRateLimiter({
   limit: 30,
   key: (req) => {
     const authenticated = req as AuthenticatedRequest;
-    return `call-create:${authenticated.userId ?? req.ip}`;
+    const identity = authenticated.userId ?? resolveRateLimitIp(req);
+    return identity ? `call-create:${identity}` : null;
   },
   message: "Too many meetings created. Please wait before creating another meeting.",
 });
@@ -117,7 +156,8 @@ export const callControlRateLimiter = createRateLimiter({
   limit: 60,
   key: (req) => {
     const authenticated = req as AuthenticatedRequest;
-    return `call-control:${authenticated.userId ?? req.ip}`;
+    const identity = authenticated.userId ?? resolveRateLimitIp(req);
+    return identity ? `call-control:${identity}` : null;
   },
   message: "Too many call control requests. Please wait a moment.",
 });
@@ -125,13 +165,19 @@ export const callControlRateLimiter = createRateLimiter({
 export const forgotPasswordRateLimiter = createRateLimiter({
   windowMs: 15 * 60_000,
   limit: 5,
-  key: (req) => `forgot-password:${req.ip}`,
+  key: (req) => {
+    const ip = resolveRateLimitIp(req);
+    return ip ? `forgot-password:${ip}` : null;
+  },
   message: "Too many password reset requests. Try again in 15 minutes.",
 });
 
 export const passwordResetVerifyRateLimiter = createRateLimiter({
   windowMs: 15 * 60_000,
   limit: 10,
-  key: (req) => `reset-verify:${req.ip}`,
+  key: (req) => {
+    const ip = resolveRateLimitIp(req);
+    return ip ? `reset-verify:${ip}` : null;
+  },
   message: "Too many verification attempts. Try again in 15 minutes.",
 });

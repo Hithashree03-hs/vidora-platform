@@ -13,11 +13,15 @@ import notificationRoutes from "./routes/notification.routes.js";
 import videoRoutes from "./routes/video.routes.js";
 import { resolveCorsOrigins } from "./config/cors.js";
 import { errorHandler } from "./middleware/errorHandler.js";
+import { CLOUDFLARE_PROXY_CIDRS } from "./services/geolocation.service.js";
+
+const TRUSTED_PROXY_PRESETS = new Set(["loopback", "linklocal", "uniquelocal"]);
 
 /**
  * Resolves Express's `trust proxy` configuration from `TRUST_PROXY`.
  * Defaults strictly to `false` so arbitrary `X-Forwarded-For` headers are
  * never trusted unless the deployment environment explicitly configures them.
+ * Supports expanding the `cloudflare` token into verified Cloudflare edge CIDRs.
  */
 export function resolveTrustProxySetting(rawValue: string | undefined): boolean | number | string {
   const trimmed = rawValue?.trim();
@@ -29,18 +33,42 @@ export function resolveTrustProxySetting(rawValue: string | undefined): boolean 
     const hops = Number(lowered);
     return hops === 0 ? false : hops;
   }
-  return trimmed;
+  const tokens = trimmed.split(",").map((part) => part.trim()).filter(Boolean);
+  if (tokens.length === 0) return false;
+
+  const expanded: string[] = [];
+  for (const token of tokens) {
+    const normalizedToken = token.toLowerCase();
+    if (normalizedToken === "cloudflare") {
+      expanded.push(...CLOUDFLARE_PROXY_CIDRS);
+    } else if (TRUSTED_PROXY_PRESETS.has(normalizedToken)) {
+      expanded.push(normalizedToken);
+    } else {
+      expanded.push(token);
+    }
+  }
+  return expanded.join(", ");
 }
 
 const app = express();
 
-const trustProxySetting = resolveTrustProxySetting(process.env.TRUST_PROXY);
+const rawTrustProxy = process.env.TRUST_PROXY;
+const trustProxySetting = resolveTrustProxySetting(rawTrustProxy);
 app.set("trust proxy", trustProxySetting);
 if (process.env.NODE_ENV === "production") {
   if (trustProxySetting === false) {
     console.warn("[app] TRUST_PROXY is disabled in production; req.ip will reflect the immediate socket peer instead of forwarded client headers.");
   } else if (trustProxySetting === true) {
     console.warn("[app] TRUST_PROXY=true trusts all X-Forwarded-For hops; prefer an explicit hop count or trusted proxy CIDR.");
+  } else if (typeof rawTrustProxy === "string") {
+    const configuredTokens = rawTrustProxy.split(",").map((part) => part.trim().toLowerCase()).filter(Boolean);
+    const hasCloudflare = configuredTokens.includes("cloudflare");
+    const hasInternalPeer = configuredTokens.some((token) =>
+      token === "loopback" || token === "linklocal" || token === "uniquelocal"
+      || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|::1|fc|fd|fe80)/iu.test(token));
+    if (hasCloudflare && !hasInternalPeer) {
+      console.warn("[app] TRUST_PROXY includes cloudflare without internal proxy ranges (uniquelocal/loopback); internal reverse-proxy socket peers may stop forwarded-IP traversal.");
+    }
   }
 }
 

@@ -3,8 +3,88 @@ import type { Request, Response } from "express";
 import { ZodError } from "zod";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { OtpEmailDeliveryError } from "../services/email.service.js";
-import { normalizeIpAddress } from "../services/geolocation.service.js";
+import crypto from "node:crypto";
+import { classifyProxyDiagnosticIp, normalizeIpAddress } from "../services/geolocation.service.js";
 import { getAuthenticatedUserProfile, loginUser, registerUser, requestPasswordReset, resetPasswordWithToken, terminateCurrentSession, verifyLoginOtp, verifyPasswordResetOtp, type LoginMetadata } from "../services/auth.service.js";
+
+const DIAGNOSTIC_HMAC_KEY = crypto.randomBytes(32);
+
+function createDiagnosticTag(value?: string | null): string | null {
+  if (!value) return null;
+  return crypto.createHmac("sha256", DIAGNOSTIC_HMAC_KEY).update(value).digest("hex").slice(0, 12);
+}
+
+function summarizeTrustProxyMode(req: Request): string {
+  const setting = req.app?.get?.("trust proxy");
+  if (setting === false || setting === undefined) return "disabled";
+  if (setting === true) return "true";
+  if (typeof setting === "number") return `hops:${setting}`;
+  if (typeof setting === "string") {
+    const count = setting.split(",").map((entry) => entry.trim()).filter(Boolean).length;
+    return `cidr:${count}`;
+  }
+  return typeof setting;
+}
+
+function logPrivacySafeOtpProxyDiagnostics(
+  req: Request,
+  event: "OTP_CHALLENGE_ISSUED" | "OTP_DEVICE_MISMATCH" | "CLIENT_IP_UNAVAILABLE",
+  rawChallengeId?: unknown,
+): void {
+  try {
+    const socketPeer = req.socket?.remoteAddress;
+    const normalizedSocket = normalizeIpAddress(socketPeer);
+    const normalizedResolvedIp = normalizeIpAddress(req.ip);
+    const rawCfIp = req.get("cf-connecting-ip");
+    const normalizedCfIp = normalizeIpAddress(rawCfIp);
+    const normalizedTrueClientIp = normalizeIpAddress(req.get("true-client-ip"));
+
+    const rawXff = req.headers?.["x-forwarded-for"];
+    const xffEntries = (Array.isArray(rawXff) ? rawXff.join(",") : (rawXff ?? ""))
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+
+    const xffRightmost = xffEntries.slice(-6).reverse().map((entry, indexFromRight) => {
+      const normalizedEntry = normalizeIpAddress(entry);
+      return {
+        indexFromRight,
+        class: classifyProxyDiagnosticIp(entry),
+        matchesResolvedIp: Boolean(normalizedEntry && normalizedResolvedIp && normalizedEntry === normalizedResolvedIp),
+        matchesCfHeader: Boolean(normalizedEntry && normalizedCfIp && normalizedEntry === normalizedCfIp),
+        tag: createDiagnosticTag(normalizedEntry ?? entry),
+      };
+    });
+
+    const userAgent = req.get("user-agent");
+    const challengeId = typeof rawChallengeId === "string" && /^[a-z0-9_-]{1,100}$/iu.test(rawChallengeId)
+      ? rawChallengeId
+      : undefined;
+
+    console.warn("[auth] OTP proxy context diagnostics", {
+      event,
+      ...(challengeId ? { challengeId } : {}),
+      trustProxyMode: summarizeTrustProxyMode(req),
+      xffCount: xffEntries.length,
+      reqIpsCount: Array.isArray(req.ips) ? req.ips.length : 0,
+      socketClass: classifyProxyDiagnosticIp(socketPeer),
+      socketTag: createDiagnosticTag(normalizedSocket ?? socketPeer ?? null),
+      resolvedIpClass: classifyProxyDiagnosticIp(req.ip),
+      resolvedIpTag: createDiagnosticTag(normalizedResolvedIp),
+      resolvedIpMatchesSocket: Boolean(normalizedResolvedIp && normalizedSocket && normalizedResolvedIp === normalizedSocket),
+      cfHeaderPresent: Boolean(rawCfIp),
+      cfHeaderClass: classifyProxyDiagnosticIp(rawCfIp),
+      cfMatchesResolvedIp: Boolean(normalizedCfIp && normalizedResolvedIp && normalizedCfIp === normalizedResolvedIp),
+      cfHeaderTag: createDiagnosticTag(normalizedCfIp),
+      trueClientMatchesCfHeader: Boolean(normalizedTrueClientIp && normalizedCfIp && normalizedTrueClientIp === normalizedCfIp),
+      xffRightmost,
+      userAgentPresent: Boolean(userAgent),
+      userAgentTag: createDiagnosticTag(userAgent),
+    });
+  } catch {
+    // Diagnostics must never affect authentication error handling or leak details.
+  }
+}
 
 function extractLoginMetadata(req: Request): LoginMetadata {
   return {
@@ -83,6 +163,7 @@ export async function register(
     }
 
     if (error instanceof Error && error.message === "CLIENT_IP_UNAVAILABLE") {
+      logPrivacySafeOtpProxyDiagnostics(req, "CLIENT_IP_UNAVAILABLE");
       res.status(503).json({ success: false, message: "Could not determine the network for secure authentication. Please try again." });
       return;
     }
@@ -111,6 +192,12 @@ export async function login(
 ): Promise<void> {
   try {
     const result = await loginUser(req.body, extractLoginMetadata(req));
+    if (
+      result.verificationRequired
+      && process.env.AUTH_PROXY_DIAGNOSTICS?.trim().toLowerCase() === "true"
+    ) {
+      logPrivacySafeOtpProxyDiagnostics(req, "OTP_CHALLENGE_ISSUED", result.challengeId);
+    }
 
     res.status(result.verificationRequired ? 202 : 200).json({
       success: true,
@@ -135,6 +222,7 @@ export async function login(
     }
 
     if (error instanceof Error && error.message === "CLIENT_IP_UNAVAILABLE") {
+      logPrivacySafeOtpProxyDiagnostics(req, "CLIENT_IP_UNAVAILABLE");
       res.status(503).json({ success: false, message: "Could not determine the network for secure authentication. Please try again." });
       return;
     }
@@ -187,6 +275,13 @@ export async function verifyLogin(
     };
     const known = error instanceof Error ? messages[error.message] : undefined;
     if (known) {
+      if (error instanceof Error && (error.message === "OTP_DEVICE_MISMATCH" || error.message === "CLIENT_IP_UNAVAILABLE")) {
+        logPrivacySafeOtpProxyDiagnostics(
+          req,
+          error.message,
+          (req.body as Record<string, unknown> | undefined)?.challengeId,
+        );
+      }
       res.status(known.status).json({ success: false, message: known.message });
       return;
     }
