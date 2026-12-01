@@ -1,6 +1,18 @@
 export const MAX_ICE_RESTART_ATTEMPTS = 2;
 export const ACTIVE_MEETING_STORAGE_KEY = "vidora_active_meeting";
 
+export type P2PCameraRecoveryAttemptLatch = { current: boolean };
+
+export function claimP2PCameraRecoveryAttempt(latch: P2PCameraRecoveryAttemptLatch): boolean {
+  if (latch.current) return false;
+  latch.current = true;
+  return true;
+}
+
+export function resetP2PCameraRecoveryAttempt(latch: P2PCameraRecoveryAttemptLatch): void {
+  latch.current = false;
+}
+
 export type StoredMeetingSession = {
   id: string;
   title: string;

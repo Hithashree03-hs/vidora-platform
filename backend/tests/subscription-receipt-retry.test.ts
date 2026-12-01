@@ -16,7 +16,7 @@ vi.mock("../src/services/billing-document.service.js", () => ({
 }));
 vi.mock("../src/services/subscription.service.js", () => ({
   getCurrentSubscription: vi.fn(), getSubscriptionHistory: vi.fn(), getSubscriptionPlans: vi.fn(),
-  createSubscriptionOrder: vi.fn(), verifySubscriptionPayment: vi.fn(), cancelSubscription: vi.fn(),
+  createSubscriptionOrder: vi.fn(), abandonPendingSubscriptionOrder: vi.fn(), verifySubscriptionPayment: vi.fn(), cancelSubscription: vi.fn(),
   applySubscriptionPlanChange: vi.fn(), getSubscriptionOffer: vi.fn(), recoverSubscriptionPayment: vi.fn(),
   addBillingMonths: vi.fn(),
 }));

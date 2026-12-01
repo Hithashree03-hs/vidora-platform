@@ -36,6 +36,7 @@ export class LiveKitCallSession {
   private room: Room | null = null;
   private encryptionWorker: Worker | null = null;
   private preferredCameraFacingMode: "user" | "environment" | null = null;
+  private preferredVideoDeviceId: string | undefined = undefined;
   private remoteStreams: LiveKitRemoteStreamMap = {};
   private callbacks: LiveKitClientCallbacks = {};
 
@@ -94,6 +95,7 @@ export class LiveKitCallSession {
     }
     this.room = room;
     this.remoteStreams = {};
+    this.preferredVideoDeviceId = options.videoDeviceId;
 
     this.bindRoomEvents(room, sdk);
 
@@ -251,11 +253,17 @@ export class LiveKitCallSession {
   public async setCameraEnabled(enabled: boolean, deviceId?: string): Promise<boolean> {
     if (!this.room) return false;
     try {
-      const options = deviceId
-        ? { deviceId }
-        : this.preferredCameraFacingMode
-          ? { facingMode: this.preferredCameraFacingMode }
-          : undefined;
+      if (deviceId) {
+        this.preferredVideoDeviceId = deviceId;
+        this.preferredCameraFacingMode = null;
+      }
+      const options = enabled
+        ? (deviceId ?? this.preferredVideoDeviceId)
+          ? { deviceId: (deviceId ?? this.preferredVideoDeviceId)! }
+          : this.preferredCameraFacingMode
+            ? { facingMode: this.preferredCameraFacingMode }
+            : undefined
+        : undefined;
       await this.room.localParticipant.setCameraEnabled(enabled, options);
       return this.isCameraEnabled() === enabled;
     } catch (err) {
@@ -266,6 +274,13 @@ export class LiveKitCallSession {
 
   public isCameraEnabled(): boolean {
     return Boolean(this.room?.localParticipant.isCameraEnabled);
+  }
+
+  public getActiveVideoTrack(): MediaStreamTrack | null {
+    if (!this.room) return null;
+    const cameraPub = this.room.localParticipant.getTrackPublications().find((publication) => publication.source === "camera");
+    const track = cameraPub?.track?.mediaStreamTrack;
+    return track && track.readyState !== "ended" ? track : null;
   }
 
   public async setMicrophoneEnabled(enabled: boolean, deviceId?: string): Promise<boolean> {
@@ -300,33 +315,76 @@ export class LiveKitCallSession {
     return tracks.length ? new MediaStream(tracks) : null;
   }
 
-  public async switchCamera(deviceId: string): Promise<boolean> {
+  public async switchCamera(deviceId: string, facingMode: "user" | "environment" | null = null): Promise<boolean> {
     if (!this.room) return false;
+    const prevDeviceId = this.preferredVideoDeviceId;
+    const prevFacing = this.preferredCameraFacingMode;
+    this.preferredVideoDeviceId = deviceId;
+    this.preferredCameraFacingMode = facingMode;
+    if (!this.isCameraEnabled()) {
+      return true;
+    }
     try {
-      await this.room.switchActiveDevice("videoinput", deviceId);
-      this.preferredCameraFacingMode = null;
+      const switched = await this.room.switchActiveDevice("videoinput", deviceId);
+      if (switched === false) {
+        this.preferredVideoDeviceId = prevDeviceId;
+        this.preferredCameraFacingMode = prevFacing;
+        this.callbacks.onError?.(new Error("Could not switch camera device"));
+        return false;
+      }
       return true;
     } catch (err) {
+      this.preferredVideoDeviceId = prevDeviceId;
+      this.preferredCameraFacingMode = prevFacing;
       this.callbacks.onError?.(err instanceof Error ? err : new Error("Could not switch camera device"));
       return false;
     }
   }
 
   /**
-   * Switches the current camera facing mode in place. If the camera is off and
-   * has no published track yet, remember the preference for the next enable.
+   * Switches the current camera facing mode in place. If the camera is off,
+   * remembers the preference without activating hardware until enabled.
    */
-  public async switchCameraFacingMode(facingMode: "user" | "environment"): Promise<boolean> {
+  public async switchCameraFacingMode(
+    facingMode: "user" | "environment",
+    targetDeviceId?: string,
+  ): Promise<boolean> {
     if (!this.room) return false;
+    const prevFacing = this.preferredCameraFacingMode;
+    const prevDeviceId = this.preferredVideoDeviceId;
     this.preferredCameraFacingMode = facingMode;
+    this.preferredVideoDeviceId = targetDeviceId;
+    if (!this.isCameraEnabled()) {
+      return true;
+    }
+
+    if (targetDeviceId) {
+      try {
+        const switched = await this.room.switchActiveDevice("videoinput", targetDeviceId);
+        if (switched !== false) {
+          return true;
+        }
+      } catch {
+        // Fall through to track restart with facingMode below.
+      }
+    }
+
     const camera = this.room.localParticipant.getTrackPublications().find((publication) => publication.source === "camera")?.track as
       | { restartTrack?: (options: { facingMode: "user" | "environment" }) => Promise<void> }
       | undefined;
-    if (!camera?.restartTrack) return true;
+    if (!camera?.restartTrack) {
+      this.preferredCameraFacingMode = prevFacing;
+      this.preferredVideoDeviceId = prevDeviceId;
+      this.callbacks.onError?.(new Error("Could not switch camera facing mode"));
+      return false;
+    }
     try {
       await camera.restartTrack({ facingMode });
+      this.preferredVideoDeviceId = undefined;
       return true;
     } catch (err) {
+      this.preferredCameraFacingMode = prevFacing;
+      this.preferredVideoDeviceId = prevDeviceId;
       this.callbacks.onError?.(err instanceof Error ? err : new Error("Could not switch camera facing mode"));
       return false;
     }
@@ -335,7 +393,11 @@ export class LiveKitCallSession {
   public async switchMicrophone(deviceId: string): Promise<boolean> {
     if (!this.room) return false;
     try {
-      await this.room.switchActiveDevice("audioinput", deviceId);
+      const switched = await this.room.switchActiveDevice("audioinput", deviceId);
+      if (switched === false) {
+        this.callbacks.onError?.(new Error("Could not switch microphone device"));
+        return false;
+      }
       return true;
     } catch (err) {
       this.callbacks.onError?.(err instanceof Error ? err : new Error("Could not switch microphone device"));
@@ -367,5 +429,6 @@ export class LiveKitCallSession {
     this.encryptionWorker = null;
     this.remoteStreams = {};
     this.preferredCameraFacingMode = null;
+    this.preferredVideoDeviceId = undefined;
   }
 }

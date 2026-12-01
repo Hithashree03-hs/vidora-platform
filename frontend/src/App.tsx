@@ -6,7 +6,7 @@ import { API_BASE_URL, apiFetch, checkBackendHealth, getCourses } from "./servic
 import { getAuthorizedDownloadUrl } from "./services/downloadUrl";
 import { downloadLesson, triggerBrowserDownload } from "./services/downloadService";
 import { getCurrentPlanAction, isCurrentSubscriptionSnapshot, persistSubscriptionPlan } from "./services/subscriptionState";
-import { createRazorpaySubscriptionCheckoutOptions, loadRazorpayCheckout, requestRazorpayTestOrder } from "./services/subscriptionCheckout";
+import { abandonRazorpayTestOrder, createRazorpaySubscriptionCheckoutOptions, createSubscriptionCheckoutLifecycle, loadRazorpayCheckout, requestRazorpayTestOrder } from "./services/subscriptionCheckout";
 import AuthScreen from "./AuthScreen";
 import LessonComments from "./components/LessonComments";
 import DownloadHistory from "./components/DownloadHistory";
@@ -401,6 +401,8 @@ export default function App() {
       setCurrentSubscriptionPlan("FREE");
       setSubscriptionSyncError("");
       setSubscriptionSyncing(false);
+      setCheckoutError("");
+      setCheckoutPlan(null);
       return;
     }
     let active = true;
@@ -544,6 +546,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
     setCurrentLesson(null);
     setIsEnrolled(false);
     setCourseError("");
+    setCheckoutError("");
     syncBrowserCourseRoute({ courseId: null, lessonId: null, section: "Explore Courses" }, window.history, window.location);
     saveCourseRouteToStorage(window.sessionStorage, { courseId: null, lessonId: null });
     if (typeof window !== "undefined") {
@@ -560,6 +563,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
     setSelectedCourse(null);
     setCurrentLesson(null);
     setIsEnrolled(false);
+    setCheckoutError("");
     syncBrowserCourseRoute({ courseId: null, lessonId: null, section: sectionName }, window.history, window.location);
     saveCourseRouteToStorage(window.sessionStorage, { courseId: null, lessonId: null });
     if (typeof window !== "undefined") {
@@ -576,6 +580,8 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
     setSelectedCourse(null);
     setCurrentLesson(null);
     setIsEnrolled(false);
+    setCheckoutError("");
+    setCheckoutPlan(null);
     saveCourseRouteToStorage(sessionStorage, { courseId: null, lessonId: null });
     sessionStorage.removeItem("vidora-section");
     syncBrowserCourseRoute({ courseId: null, lessonId: null }, window.history, window.location);
@@ -675,6 +681,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
         setSelectedCourse(null);
         setCurrentLesson(null);
         setIsEnrolled(false);
+        setCheckoutError("");
       }
     };
     window.addEventListener("popstate", handlePopState);
@@ -1031,7 +1038,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
 
     setCheckoutPlan(plan);
     setCheckoutError("");
-    let checkoutModalOpen = false;
+    let lifecycle: ReturnType<typeof createSubscriptionCheckoutLifecycle> | null = null;
     try {
       if (plan === "FREE") {
         if (!window.confirm("Switch to the Free plan?")) return;
@@ -1058,17 +1065,25 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
 
         // Razorpay is configured — open the payment sheet
         const Checkout = await loadRazorpayCheckout();
+        const checkoutLifecycle = createSubscriptionCheckoutLifecycle({
+          abandonOrder: () => abandonRazorpayTestOrder(`${API_BASE_URL}/subscriptions/orders`, auth.token, order.subscriptionId),
+          onError: setCheckoutError,
+          onRefresh: () => setSubscriptionRefreshKey((revision) => revision + 1),
+          onUnlock: () => setCheckoutPlan(null),
+          onAlert: (message) => window.alert(message),
+        });
+        lifecycle = checkoutLifecycle;
+
         const checkout = new Checkout(createRazorpaySubscriptionCheckoutOptions(
           order,
           plan,
           { name: auth.user.name, email: auth.user.email },
           {
             onDismiss: () => {
-            checkoutModalOpen = false;
-            setCheckoutPlan(null);
-            window.alert("Checkout was closed. Choose the same plan to retry.");
+              void checkoutLifecycle.onDismiss();
             },
             onPayment: (payment) => {
+            checkoutLifecycle.beginPaymentVerification();
             void (async () => {
               let verified: { data: { plan: string } } | null = null;
               for (let attempt = 0; attempt < 3 && !verified; attempt += 1) {
@@ -1103,25 +1118,22 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
             })()
               .catch(() => window.alert("Payment confirmation is pending. Do not pay again."))
               .finally(() => {
-                checkoutModalOpen = false;
-                setCheckoutPlan(null);
+                checkoutLifecycle.finishPaymentVerification();
               });
             },
           },
         ));
         checkout.on("payment.failed", () => {
-          checkoutModalOpen = false;
-          setCheckoutPlan(null);
-          window.alert("Payment was not confirmed. No subscription access was granted.");
+          checkoutLifecycle.onPaymentFailed();
         });
         checkout.open();
-        checkoutModalOpen = true;
+        checkoutLifecycle.markOpen();
         return;
 
     } catch (error) {
       setCheckoutError(error instanceof Error ? error.message : "Could not start checkout. Check that the backend is reachable.");
     } finally {
-      if (!checkoutModalOpen) setCheckoutPlan(null);
+      if (!lifecycle?.isModalOpen()) setCheckoutPlan(null);
     }
   }
 
@@ -2269,6 +2281,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                 <button type="button" onClick={() => {
                   setSubscriptionSyncing(true);
                   setSubscriptionSyncError("");
+                  setCheckoutError("");
                   setSubscriptionRefreshKey((revision) => revision + 1);
                 }}>Retry status check</button>
               </p>}
@@ -2282,7 +2295,10 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                 </p>
                 <label className="billing-period-control" htmlFor="billing-period">
                   <span>Billing period</span>
-                  <select id="billing-period" value={billingPeriod} onChange={(event) => setBillingPeriod(event.target.value as "MONTHLY" | "QUARTERLY" | "YEARLY")}>
+                  <select id="billing-period" value={billingPeriod} onChange={(event) => {
+                    setBillingPeriod(event.target.value as "MONTHLY" | "QUARTERLY" | "YEARLY");
+                    setCheckoutError("");
+                  }}>
                     <option value="MONTHLY">Monthly</option>
                     <option value="QUARTERLY">Quarterly · save 10%</option>
                     <option value="YEARLY">Yearly · save 20%</option>

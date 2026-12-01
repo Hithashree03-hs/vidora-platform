@@ -9,6 +9,7 @@ import {
   getSubscriptionHistory,
   getSubscriptionPlans,
   createSubscriptionOrder,
+  abandonPendingSubscriptionOrder,
   verifySubscriptionPayment,
   cancelSubscription,
   getSubscriptionOffer,
@@ -245,7 +246,11 @@ export async function createOrder(
     }
 
     if (error instanceof Error && error.message === "SUBSCRIPTION_PAYMENT_PENDING") {
-      res.status(409).json({ success: false, message: "A payment for this subscription is still pending. Retry the same plan or wait for payment confirmation." });
+      res.status(409).json({ success: false, message: "A prior payment attempt is still unresolved. Check your subscription status or wait for confirmation before paying again." });
+      return;
+    }
+    if (error instanceof Error && error.message === "SUBSCRIPTION_ORDER_RESERVATION_LOST") {
+      res.status(409).json({ success: false, message: "This payment attempt changed while checkout was starting. Refresh your subscription status before retrying." });
       return;
     }
     if (error instanceof Error && error.message === "SUBSCRIPTION_ORDERS_REQUIRE_REVIEW") {
@@ -268,6 +273,42 @@ export async function createOrder(
       message: details.includes("connect") || details.includes("network")
         ? "Payment gateway is currently unreachable. Check your network or retry in a few moments."
         : "Could not create payment order.",
+    });
+  }
+}
+
+export async function abandonOrder(
+  req: AuthenticatedRequest,
+  res: Response,
+): Promise<void> {
+  try {
+    if (!req.userId) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    const parsedId = z.string().trim().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/u).safeParse(req.params.subscriptionId);
+    if (!parsedId.success) {
+      res.status(400).json({
+        success: false,
+        message: "A valid subscription ID is required.",
+      });
+      return;
+    }
+
+    const result = await abandonPendingSubscriptionOrder(req.userId, parsedId.data);
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  } catch (error) {
+    console.error("Abandon subscription order failed:", error);
+    res.status(500).json({
+      success: false,
+      message: "Could not update cancelled payment attempt.",
     });
   }
 }
@@ -353,7 +394,7 @@ export async function verifyPayment(
       },
       PAYMENT_CAPTURED_ORDER_SUPERSEDED: {
         status: 409,
-        message: "Payment was captured, but a newer subscription is already active. Contact support to reconcile this payment; it was not used to change your access.",
+        message: "Payment was captured after this checkout was cancelled or superseded. Contact support to reconcile this payment; it was not used to change your access.",
       },
       SUBSCRIPTION_ORDER_HAS_DIFFERENT_PAYMENT: {
         status: 409,
@@ -447,6 +488,10 @@ export async function cancelMySubscription(
       data: result,
     });
   } catch (error) {
+    if (error instanceof Error && error.message === "PAYMENT_CONFIRMATION_PENDING") {
+      res.status(409).json({ success: false, message: "A recent payment is already paid and awaiting confirmation. Wait for it to settle before switching to Free." });
+      return;
+    }
     if (error instanceof Error && error.message === "SUBSCRIPTION_PAYMENT_PENDING") {
       res.status(409).json({ success: false, message: "A payment is still pending. Finish or wait for it to settle before switching to Free." });
       return;

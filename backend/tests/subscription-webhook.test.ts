@@ -16,7 +16,7 @@ vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
 vi.mock("../src/services/email.service.js", () => ({ sendSubscriptionReceipt: receiptMock, sendLoginOtp: vi.fn() }));
 vi.mock("../src/services/subscription.service.js", () => ({
   getCurrentSubscription: vi.fn(), getSubscriptionHistory: vi.fn(), getSubscriptionPlans: vi.fn(),
-  createSubscriptionOrder: vi.fn(), verifySubscriptionPayment: vi.fn(), cancelSubscription: vi.fn(),
+  createSubscriptionOrder: vi.fn(), abandonPendingSubscriptionOrder: vi.fn(), verifySubscriptionPayment: vi.fn(), cancelSubscription: vi.fn(),
   applySubscriptionPlanChange: vi.fn(), getSubscriptionOffer: vi.fn(), recoverSubscriptionPayment: recoverMock,
 }));
 
@@ -63,6 +63,22 @@ describe("Razorpay payment recovery webhook", () => {
       .send(payload);
     expect(response.status).toBe(200);
     expect(recoverMock).toHaveBeenCalledWith("order-1", "payment-1");
+  });
+
+  it("keeps duplicate superseded capture webhooks explicitly action-required", async () => {
+    recoverMock.mockRejectedValue(new Error("PAYMENT_CAPTURED_ORDER_SUPERSEDED"));
+    const app = makeApp();
+    for (let delivery = 0; delivery < 2; delivery += 1) {
+      const response = await request(app).post("/webhook")
+        .set("x-razorpay-signature", signature(payload))
+        .set("Content-Type", "application/json")
+        .send(payload);
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ success: true, acknowledged: true, actionRequired: true });
+      expect(response.body.recovered).not.toBe(true);
+    }
+    expect(recoverMock).toHaveBeenCalledTimes(2);
+    expect(receiptMock).not.toHaveBeenCalled();
   });
 
   it("acknowledges unrelated valid Razorpay events without payment activation", async () => {

@@ -101,3 +101,8 @@ export async function fetchRazorpayOrder(orderId: string) {
   const razorpay = getRazorpayClient();
   return razorpay.orders.fetch(orderId);
 }
+
+export async function fetchRazorpayOrderPayments(orderId: string) {
+  const razorpay = getRazorpayClient();
+  return razorpay.orders.fetchPayments(orderId);
+}

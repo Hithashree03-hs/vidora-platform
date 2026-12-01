@@ -274,8 +274,59 @@ describe("LiveKitCallSession", () => {
     const session = new LiveKitCallSession();
     await session.connect("wss://livekit.example.com", "mock-token", { cameraEnabled: false });
     await expect(session.switchCameraFacingMode("environment")).resolves.toBe(true);
+    expect(mockRoomInstance.switchActiveDevice).not.toHaveBeenCalled();
     await expect(session.setCameraEnabled(true)).resolves.toBe(true);
     expect(mockRoomInstance.localParticipant.setCameraEnabled).toHaveBeenLastCalledWith(true, { facingMode: "environment" });
+  });
+
+  it("switches to an explicit opposing deviceId on front/rear switch without reconnecting and remembers deviceId when camera is off", async () => {
+    const restartTrack = vi.fn().mockResolvedValue(undefined);
+    mockRoomInstance.localParticipant.getTrackPublications.mockReturnValue([
+      { source: "camera", track: { restartTrack, mediaStreamTrack: { kind: "video", id: "live-cam", readyState: "live" } } },
+    ]);
+    const session = new LiveKitCallSession();
+    await session.connect("wss://livekit.example.com", "mock-token", { cameraEnabled: true, videoDeviceId: "cam-front" });
+
+    await expect(session.switchCameraFacingMode("environment", "cam-back")).resolves.toBe(true);
+    expect(mockRoomInstance.switchActiveDevice).toHaveBeenCalledWith("videoinput", "cam-back");
+    expect(mockRoomInstance.disconnect).not.toHaveBeenCalled();
+    expect(session.getActiveVideoTrack()).toMatchObject({ id: "live-cam" });
+
+    // Falls back to restartTrack if explicit device switch resolves false OR rejects
+    mockRoomInstance.switchActiveDevice.mockResolvedValueOnce(false);
+    await expect(session.switchCameraFacingMode("user", "cam-front")).resolves.toBe(true);
+    expect(restartTrack).toHaveBeenLastCalledWith({ facingMode: "user" });
+
+    mockRoomInstance.switchActiveDevice.mockRejectedValueOnce(new Error("device unavailable"));
+    await expect(session.switchCameraFacingMode("environment", "cam-back")).resolves.toBe(true);
+    expect(restartTrack).toHaveBeenLastCalledWith({ facingMode: "environment" });
+
+    // switchCamera rolls back preference and reports error when switchActiveDevice resolves false
+    const onError = vi.fn();
+    const errSession = new LiveKitCallSession({ onError });
+    await errSession.connect("wss://livekit.example.com", "mock-token", { cameraEnabled: true, videoDeviceId: "cam-front" });
+    mockRoomInstance.switchActiveDevice.mockResolvedValueOnce(false);
+    await expect(errSession.switchCamera("cam-back", "environment")).resolves.toBe(false);
+    expect(onError).toHaveBeenCalled();
+    await errSession.setCameraEnabled(false);
+    await errSession.setCameraEnabled(true);
+    expect(mockRoomInstance.localParticipant.setCameraEnabled).toHaveBeenLastCalledWith(true, { deviceId: "cam-front" });
+
+    // switchCameraFacingMode rolls back preference if both switchActiveDevice and restartTrack fail
+    mockRoomInstance.switchActiveDevice.mockResolvedValueOnce(false);
+    restartTrack.mockRejectedValueOnce(new Error("camera busy"));
+    await expect(errSession.switchCameraFacingMode("environment", "cam-back")).resolves.toBe(false);
+    await errSession.setCameraEnabled(false);
+    await errSession.setCameraEnabled(true);
+    expect(mockRoomInstance.localParticipant.setCameraEnabled).toHaveBeenLastCalledWith(true, { deviceId: "cam-front" });
+
+    // While camera is off, switching stores target deviceId for the next enable without waking hardware
+    await session.setCameraEnabled(false);
+    mockRoomInstance.switchActiveDevice.mockClear();
+    await expect(session.switchCameraFacingMode("environment", "cam-back")).resolves.toBe(true);
+    expect(mockRoomInstance.switchActiveDevice).not.toHaveBeenCalled();
+    await expect(session.setCameraEnabled(true)).resolves.toBe(true);
+    expect(mockRoomInstance.localParticipant.setCameraEnabled).toHaveBeenLastCalledWith(true, { deviceId: "cam-back" });
   });
 
   it("disconnects cleanly", async () => {

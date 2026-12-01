@@ -1,5 +1,17 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { createAndSendOffer, getCallElapsedSeconds, MAX_ICE_RESTART_ATTEMPTS, shouldAttemptIceRestart, shouldAutoJoinMeeting } from "./callRecovery";
+import {
+  claimP2PCameraRecoveryAttempt,
+  createAndSendOffer,
+  getCallElapsedSeconds,
+  MAX_ICE_RESTART_ATTEMPTS,
+  resetP2PCameraRecoveryAttempt,
+  shouldAttemptIceRestart,
+  shouldAutoJoinMeeting,
+} from "./callRecovery";
+
+const callsPageSource = readFileSync(new URL("./CallsPage.tsx", import.meta.url), "utf8");
+const callRecoverySource = readFileSync(new URL("./callRecovery.ts", import.meta.url), "utf8");
 
 function mockPeer(overrides: Partial<RTCPeerConnection> = {}) {
   const peer = {
@@ -64,5 +76,57 @@ describe("call refresh recovery", () => {
     expect(shouldAttemptIceRestart("disconnected", 0)).toBe(true);
     expect(shouldAttemptIceRestart("failed", MAX_ICE_RESTART_ATTEMPTS - 1)).toBe(true);
     expect(shouldAttemptIceRestart("failed", MAX_ICE_RESTART_ATTEMPTS)).toBe(false);
+  });
+
+  it("allows one controlled P2P camera recovery attempt per episode", () => {
+    const latch = { current: false };
+
+    expect(claimP2PCameraRecoveryAttempt(latch)).toBe(true);
+    expect(latch.current).toBe(true);
+    expect(claimP2PCameraRecoveryAttempt(latch)).toBe(false);
+    expect(latch.current).toBe(true);
+  });
+
+  it("resets the recovery latch at new call connection setup without stopping retained tracks", () => {
+    const latch = { current: true };
+    resetP2PCameraRecoveryAttempt(latch);
+
+    expect(latch.current).toBe(false);
+    expect(claimP2PCameraRecoveryAttempt(latch)).toBe(true);
+
+    const resetStart = callRecoverySource.indexOf("export function resetP2PCameraRecoveryAttempt(");
+    const resetEnd = callRecoverySource.indexOf("\n}", resetStart) + 2;
+    const resetSource = callRecoverySource.slice(resetStart, resetEnd);
+    expect(resetSource).toContain("latch.current = false;");
+    expect(resetSource).not.toMatch(/track|stop\(/i);
+
+    const initializeStart = callsPageSource.indexOf("const initializeCallConnection =");
+    const startMeetingStart = callsPageSource.indexOf("const startMeeting =", initializeStart);
+    const joinMeetingStart = callsPageSource.indexOf("const joinMeeting =", startMeetingStart);
+    const initializeSource = callsPageSource.slice(initializeStart, startMeetingStart);
+    const startMeetingSource = callsPageSource.slice(startMeetingStart, joinMeetingStart);
+    const joinMeetingEnd = callsPageSource.indexOf("const handleSignal =", joinMeetingStart);
+    const joinMeetingSource = callsPageSource.slice(joinMeetingStart, joinMeetingEnd);
+
+    expect(initializeSource).toContain("resetP2PCameraRecoveryAttempt(p2pCameraRecoveryAttemptedRef);");
+    expect(startMeetingSource).toContain("initializeCallConnection(");
+    expect(joinMeetingSource).toContain("initializeCallConnection(");
+    expect(callsPageSource).toContain("await initializeCallConnection(response.data.id, undefined, encryptionKey);");
+  });
+
+  it("keeps the recovery button and leave-and-rejoin guard tied to the current attempt", () => {
+    const leaveStart = callsPageSource.indexOf("const leaveLocal = async");
+    const recoveryStart = callsPageSource.indexOf("const rejoinAfterP2PCameraRecovery =");
+    const shareFileStart = callsPageSource.indexOf("const shareFile =", recoveryStart);
+    const leaveSource = callsPageSource.slice(leaveStart, recoveryStart);
+    const recoverySource = callsPageSource.slice(recoveryStart, shareFileStart);
+
+    expect(leaveSource).not.toContain("resetP2PCameraRecoveryAttempt");
+    expect(recoverySource).toContain("claimP2PCameraRecoveryAttempt(p2pCameraRecoveryAttemptedRef)");
+    expect(recoverySource).toContain('callProviderRef.current !== "p2p"');
+    expect(recoverySource).toContain("await leaveLocalRef.current?.(true)");
+    expect(recoverySource).toContain("Camera recovery is ready. Review your devices to rejoin the call.");
+    expect(callsPageSource).toContain("disabled={busy || p2pCameraRecoveryAttemptedRef.current}");
+    expect(callsPageSource).toContain("{p2pCameraRecoveryRequired && meeting && (");
   });
 });

@@ -47,6 +47,67 @@ export type CheckoutConstructor = new (options: CheckoutOptions) => {
 };
 
 export const CHECKOUT_START_TIMEOUT_MS = 15_000;
+export const CHECKOUT_ABANDON_TIMEOUT_MS = 10_000;
+
+export type SubscriptionCheckoutLifecycleDeps = {
+  abandonOrder: () => Promise<boolean>;
+  onError: (message: string) => void;
+  onRefresh: () => void;
+  onUnlock: () => void;
+  onAlert: (message: string) => void;
+};
+
+export function createSubscriptionCheckoutLifecycle(deps: SubscriptionCheckoutLifecycleDeps) {
+  let modalOpen = false;
+  let paymentFailed = false;
+  let paymentSubmitted = false;
+  let dismissPromise: Promise<void> | null = null;
+
+  return {
+    markOpen: () => {
+      modalOpen = true;
+    },
+    isModalOpen: () => modalOpen,
+    onPaymentFailed: () => {
+      if (!modalOpen || paymentSubmitted || dismissPromise) return;
+      paymentFailed = true;
+      deps.onError("Payment was not confirmed. No subscription access was granted.");
+      deps.onAlert("Payment was not confirmed. No subscription access was granted.");
+    },
+    onDismiss: (): Promise<void> => {
+      if (paymentSubmitted) return Promise.resolve();
+      if (dismissPromise) return dismissPromise;
+      if (!paymentFailed) {
+        deps.onError("");
+      }
+      dismissPromise = (async () => {
+        try {
+          const abandoned = await deps.abandonOrder().catch(() => false);
+          deps.onRefresh();
+          deps.onAlert(
+            abandoned
+              ? paymentFailed
+                ? "Checkout was closed after an unsuccessful payment attempt. Check your subscription status before paying again."
+                : "Checkout was closed. Check your subscription status before starting another payment."
+              : "Checkout was closed. If a payment attempt is still processing or completed, check your subscription status before paying again.",
+          );
+        } finally {
+          modalOpen = false;
+          deps.onUnlock();
+        }
+      })();
+      return dismissPromise;
+    },
+    beginPaymentVerification: () => {
+      paymentSubmitted = true;
+      deps.onError("");
+    },
+    finishPaymentVerification: () => {
+      modalOpen = false;
+      deps.onUnlock();
+    },
+  };
+}
 
 export function getRazorpayCheckoutConfig(): RazorpayCheckoutConfig {
   return {
@@ -113,7 +174,41 @@ export function getCheckoutStartError(status: number | null, message?: string): 
   if (status === null) {
     return `Could not start checkout${message ? `: ${message}` : ". Check that the backend is reachable and retry."} No payment was started.`;
   }
-  return `${message?.trim() || "Could not create a valid payment order."} No payment was started.`;
+  const trimmed = message?.trim();
+  if (status === 409 && trimmed && /pending|unresolved|awaiting confirmation|already paid|review/iu.test(trimmed)) {
+    return trimmed;
+  }
+  return `${trimmed || "Could not create a valid payment order."} No payment was started.`;
+}
+
+export async function abandonRazorpayTestOrder(
+  endpointBase: string,
+  token: string,
+  subscriptionId: string,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
+  if (!subscriptionId) return false;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), CHECKOUT_ABANDON_TIMEOUT_MS);
+  try {
+    const response = await fetcher(
+      `${endpointBase}/${encodeURIComponent(subscriptionId)}/abandon`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+      },
+    );
+    if (!response.ok) return false;
+    const result = await response.json().catch(() => null) as { success?: boolean; data?: { abandoned?: boolean } } | null;
+    return Boolean(result?.success && result?.data?.abandoned);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 export async function requestRazorpayTestOrder(

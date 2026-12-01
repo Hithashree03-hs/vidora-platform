@@ -4,10 +4,12 @@ import { API_BASE_URL, apiFetch } from "../services/api";
 import { getExpiredIncomingFileIds, isCompleteIncomingFile, retainRecentSharedFiles, validateSharedFileMetadata } from "./callFileTransfer";
 import { attachVideoStream, getLocalTrackEnabled, getMediaAccessError, setLocalTrackEnabled, stopMediaStream } from "./callMedia";
 import {
+  claimP2PCameraRecoveryAttempt,
   createAndSendOffer,
   getCallElapsedSeconds,
   MAX_ICE_RESTART_ATTEMPTS,
   shouldAttemptIceRestart,
+  resetP2PCameraRecoveryAttempt,
   saveActiveMeetingSession,
   getActiveMeetingSession,
   clearActiveMeetingSession,
@@ -17,7 +19,17 @@ import {
 import { isParticipantFeatureBlocked } from "./callPermissions";
 import { createAudioActivityMonitor } from "./callSpeaking";
 import { getSafeIceServers, hasTurnRelay } from "./callIceConfiguration";
-import { enumerateCallDevices, type AvailableDevices } from "./callDeviceSelection";
+import {
+  acquireCameraTrackWithLockRecovery,
+  CameraSwitchError,
+  canSwitchCameraFacing,
+  enumerateCallDevices,
+  inferCameraFacingMode,
+  replaceOutgoingVideoTrackAcrossPeers,
+  selectNextCameraForFacing,
+  VideoTrackReplacementError,
+  type AvailableDevices,
+} from "./callDeviceSelection";
 import { LiveKitCallSession } from "./livekitCallClient";
 import {
   buildMeetingInviteUrl,
@@ -87,6 +99,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const [turnRelayAvailable, setTurnRelayAvailable] = useState(false);
   const [iceConfigLoaded, setIceConfigLoaded] = useState(false);
   const [sharing, setSharing] = useState(false);
+  const [p2pCameraRecoveryRequired, setP2PCameraRecoveryRequired] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [cameraFacing, setCameraFacing] = useState<"user" | "environment">("user");
   const [connectionStates, setConnectionStates] = useState<Record<string, string>>({});
@@ -138,11 +151,33 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const linkCopiedTimer = useRef<number | null>(null);
   const leaveLocalRef = useRef<((notify?: boolean, exitMessage?: string) => Promise<void>) | null>(null);
   const stopScreenShareRef = useRef<((screen: MediaStream) => Promise<void>) | null>(null);
+  const pendingP2pCameraSwitchRef = useRef(false);
+  const pendingP2pDisallowDeviceIdRef = useRef<string | undefined>(undefined);
+  const pendingP2pSourceFacingRef = useRef<"user" | "environment" | null>(null);
+  const cameraSwitchBusyRef = useRef(false);
+  const p2pCameraRecoveryAttemptedRef = useRef(false);
+
+  const syncSelectedCameraState = (
+    track: MediaStreamTrack | null,
+    fallbackFacing?: "user" | "environment",
+    fallbackDeviceId?: string,
+  ) => {
+    const settings = track?.getSettings?.() ?? {};
+    const deviceId = typeof settings.deviceId === "string" && settings.deviceId ? settings.deviceId : fallbackDeviceId;
+    if (deviceId) setActiveCameraId(deviceId);
+
+    const detectedFacing = settings.facingMode === "user" || settings.facingMode === "environment"
+      ? settings.facingMode
+      : inferCameraFacingMode(track?.label) ?? fallbackFacing;
+    if (detectedFacing) setCameraFacing(detectedFacing);
+  };
 
   const refreshLiveKitLocalStream = () => {
     const stream = livekitSessionRef.current?.getLocalMediaStream() ?? null;
     localStreamRef.current = stream;
     setLocalStream(stream);
+    const activeVideo = livekitSessionRef.current?.getActiveVideoTrack() ?? null;
+    if (activeVideo) syncSelectedCameraState(activeVideo);
   };
 
   const clearIncomingFile = (id: string) => {
@@ -431,6 +466,14 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     }
     localStreamRef.current = stream;
     setLocalStream(stream);
+    const initialVideoTrack = stream.getVideoTracks()[0] ?? null;
+    syncSelectedCameraState(initialVideoTrack, cameraFacing, settings?.videoDeviceId);
+    const initialAudioDeviceId = stream.getAudioTracks()[0]?.getSettings?.().deviceId ?? settings?.audioDeviceId;
+    if (initialAudioDeviceId) setActiveMicId(initialAudioDeviceId);
+    pendingP2pCameraSwitchRef.current = false;
+    pendingP2pDisallowDeviceIdRef.current = undefined;
+    pendingP2pSourceFacingRef.current = null;
+    void enumerateCallDevices().then(setAvailableDevices);
     return stream;
   };
 
@@ -458,6 +501,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   };
 
   const initializeCallConnection = async (roomId: string, settings?: PreJoinSettings, encryptionKey = meetingEncryptionKey) => {
+    resetP2PCameraRecoveryAttempt(p2pCameraRecoveryAttemptedRef);
     // 1. Fetch meeting access token from backend
     try {
       const tokenResponse = await apiFetch(`/calls/${roomId}/token`, token) as {
@@ -540,6 +584,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           callProviderRef.current = "livekit";
           setCallProvider("livekit");
           refreshLiveKitLocalStream();
+          syncSelectedCameraState(session.getActiveVideoTrack(), cameraFacing, settings?.videoDeviceId);
+          if (settings?.audioDeviceId) setActiveMicId(settings.audioDeviceId);
+          void enumerateCallDevices().then(setAvailableDevices);
           await syncLocalDeviceState(roomId, session.isMicrophoneEnabled(), session.isCameraEnabled());
           setNotice(encryptionKey
             ? "LiveKit media, chat, and shared files are end-to-end encrypted. Keep the full invite link private."
@@ -1048,9 +1095,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (linkCopiedTimer.current !== null) { window.clearTimeout(linkCopiedTimer.current); linkCopiedTimer.current = null; }
     const displayStream = displayStreamRef.current;
     displayStreamRef.current = null;
-    displayStream?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
     setSharing(false);
     [...peerConnections.current.keys()].forEach(closePeerConnection); peerConnections.current.clear();
+    displayStream?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
     dataChannels.current.clear(); incomingFiles.current.clear();
     incomingCleanupTimers.current.forEach((timer) => window.clearTimeout(timer)); incomingCleanupTimers.current.clear();
     resetSignalCursor();
@@ -1061,6 +1108,14 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     livekitSessionRef.current = null;
     callProviderRef.current = "p2p";
     setCallProvider("p2p");
+    pendingP2pCameraSwitchRef.current = false;
+    pendingP2pDisallowDeviceIdRef.current = undefined;
+    pendingP2pSourceFacingRef.current = null;
+    setP2PCameraRecoveryRequired(false);
+    cameraSwitchBusyRef.current = false;
+    setCameraFacing("user");
+    setActiveCameraId("");
+    setActiveMicId("");
     setLocalStream(null); setRemoteStreams({}); setSpeakingByUser({}); setLocalSpeaking(null); setMeeting(null); setCallConnectionReady(false); setMessages([]); setSeconds(0); setTurnRelayAvailable(false); setIceConfigLoaded(false); iceServersRef.current = fallbackIceServers;
     setIsFullscreen(false);
     setShowDeviceSettings(false);
@@ -1081,6 +1136,22 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     }
   };
   leaveLocalRef.current = leaveLocal;
+
+  const rejoinAfterP2PCameraRecovery = async () => {
+    if (!meeting || callProviderRef.current !== "p2p" || !claimP2PCameraRecoveryAttempt(p2pCameraRecoveryAttemptedRef)) return;
+    const roomCode = meeting.id;
+    const encryptionKey = meetingEncryptionKey;
+    setBusy(true);
+    try {
+      await leaveLocalRef.current?.(true);
+      setMeetingCode(roomCode);
+      setMeetingEncryptionKey(encryptionKey);
+      setPrejoinState({ active: true, isStarting: false, code: roomCode });
+      setError("Camera recovery is ready. Review your devices to rejoin the call.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const shareFile = async (file?: File) => {
     if (!file || !meeting) return;
@@ -1115,12 +1186,174 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     finally { sendingFile.current = false; }
   };
 
+  const markP2PCameraOffAfterTrackFailure = (extraTracks: Array<MediaStreamTrack | null> = []) => {
+    const videoTracks = new Set([
+      ...(localStreamRef.current?.getVideoTracks() ?? []),
+      ...extraTracks.filter((track): track is MediaStreamTrack => Boolean(track)),
+    ]);
+    for (const track of videoTracks) {
+      if (track.readyState !== "ended") track.stop();
+    }
+    const audioOnlyStream = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? [])]);
+    localStreamRef.current = audioOnlyStream;
+    setLocalStream(audioOnlyStream);
+    setLocalCameraEnabled(false);
+    setActiveCameraId("");
+    pendingP2pCameraSwitchRef.current = true;
+    pendingP2pDisallowDeviceIdRef.current = undefined;
+    pendingP2pSourceFacingRef.current = null;
+    setMeeting((current) => current ? {
+      ...current,
+      participants: current.participants.map((item) => item.userId === userId ? { ...item, cameraOff: true } : item),
+    } : current);
+    if (meeting) {
+      void apiFetch(`/calls/${meeting.id}/state`, token, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cameraOff: true }),
+      }).catch(() => undefined);
+    }
+  };
+
+  const markP2PCameraRecoveryRequired = (extraTracks: Array<MediaStreamTrack | null> = []) => {
+    const retainedVideoTracks = new Set([
+      ...(localStreamRef.current?.getVideoTracks() ?? []),
+      ...extraTracks.filter((track): track is MediaStreamTrack => Boolean(track)),
+    ]);
+    const retainedStream = new MediaStream([
+      ...(localStreamRef.current?.getAudioTracks() ?? []),
+      ...[...retainedVideoTracks].filter((track) => track.readyState !== "ended"),
+    ]);
+    localStreamRef.current = retainedStream;
+    setLocalStream(retainedStream);
+    setP2PCameraRecoveryRequired(true);
+    setError("A camera sender could not be restored or detached safely. Leave and rejoin the call to repair its video connections.");
+  };
+
+  const applyP2pCameraReplacement = async (
+    constraintsList: MediaTrackConstraints[],
+    options: {
+      disallowSameDeviceId?: string;
+      allowSameDeviceIdIfFacingModeMatches?: "user" | "environment";
+      restoreConstraints?: MediaTrackConstraints;
+      fallbackFacing?: "user" | "environment";
+      fallbackDeviceId?: string;
+      enabled: boolean;
+    },
+  ): Promise<boolean> => {
+    const currentTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
+    try {
+      const { nextTrack, previousTrackStopped } = await acquireCameraTrackWithLockRecovery({
+        constraintsList,
+        currentTrack,
+        disallowSameDeviceId: options.disallowSameDeviceId,
+        allowSameDeviceIdIfFacingModeMatches: options.allowSameDeviceIdIfFacingModeMatches,
+        restoreConstraints: options.restoreConstraints,
+      });
+      nextTrack.enabled = options.enabled;
+      try {
+        await replaceOutgoingVideoTrackAcrossPeers(peerConnections.current.values(), nextTrack, currentTrack);
+      } catch (replaceError) {
+        if (replaceError instanceof VideoTrackReplacementError) {
+          if (replaceError.recoveryRequired) {
+            markP2PCameraRecoveryRequired([nextTrack, currentTrack]);
+            return false;
+          }
+          if (replaceError.allSendersDetached) {
+            markP2PCameraOffAfterTrackFailure([nextTrack, currentTrack]);
+            setError("Camera tracks could not be synchronized. Video was turned off for everyone; you can turn it back on to retry.");
+            return false;
+          }
+        }
+        if (nextTrack.readyState !== "ended") nextTrack.stop();
+        if (previousTrackStopped) {
+          let restoredTrack: MediaStreamTrack | null = null;
+          if (options.restoreConstraints && navigator.mediaDevices?.getUserMedia) {
+            let restoreStream: MediaStream | null = null;
+            try {
+              restoreStream = await navigator.mediaDevices.getUserMedia({ video: options.restoreConstraints, audio: false });
+              restoredTrack = restoreStream.getVideoTracks()[0] ?? null;
+              for (const track of restoreStream.getTracks()) {
+                if (track !== restoredTrack && track.readyState !== "ended") track.stop();
+              }
+            } catch {
+              restoreStream?.getTracks().forEach((track) => { if (track.readyState !== "ended") track.stop(); });
+            }
+          }
+          throw new CameraSwitchError(
+            replaceError instanceof Error ? replaceError.message : "Could not replace camera video track.",
+            { cause: replaceError, restoredTrack, previousTrackStopped: true },
+          );
+        }
+        throw replaceError;
+      }
+      if (currentTrack && currentTrack !== nextTrack && currentTrack.readyState !== "ended") {
+        currentTrack.stop();
+      }
+      const combined = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), nextTrack]);
+      localStreamRef.current = combined;
+      setLocalStream(combined);
+      syncSelectedCameraState(nextTrack, options.fallbackFacing, options.fallbackDeviceId);
+      pendingP2pCameraSwitchRef.current = false;
+      pendingP2pDisallowDeviceIdRef.current = undefined;
+      pendingP2pSourceFacingRef.current = null;
+      return true;
+    } catch (cause) {
+      if (cause instanceof CameraSwitchError && cause.previousTrackStopped) {
+        if (cause.restoredTrack) {
+          cause.restoredTrack.enabled = options.enabled;
+          try {
+            await replaceOutgoingVideoTrackAcrossPeers(
+              peerConnections.current.values(),
+              cause.restoredTrack,
+              null,
+            );
+          } catch (replaceError) {
+            if (replaceError instanceof VideoTrackReplacementError && replaceError.recoveryRequired) {
+              markP2PCameraRecoveryRequired([cause.restoredTrack, currentTrack]);
+              return false;
+            }
+            if (replaceError instanceof VideoTrackReplacementError && replaceError.allSendersDetached) {
+              markP2PCameraOffAfterTrackFailure([cause.restoredTrack, currentTrack]);
+              return false;
+            }
+            if (cause.restoredTrack.readyState !== "ended") cause.restoredTrack.stop();
+            markP2PCameraOffAfterTrackFailure([currentTrack]);
+            setError("The previous camera could not be restored. Video was turned off; choose a camera to turn it back on.");
+            return false;
+          }
+          const restoredStream = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), cause.restoredTrack]);
+          localStreamRef.current = restoredStream;
+          setLocalStream(restoredStream);
+          syncSelectedCameraState(cause.restoredTrack);
+        } else {
+          try {
+            await replaceOutgoingVideoTrackAcrossPeers(
+              peerConnections.current.values(),
+              null,
+              currentTrack,
+            );
+          } catch (replaceError) {
+            if (replaceError instanceof VideoTrackReplacementError && replaceError.recoveryRequired) {
+              markP2PCameraRecoveryRequired([currentTrack]);
+              return false;
+            }
+          }
+          markP2PCameraOffAfterTrackFailure([currentTrack]);
+        }
+      }
+      const rawCause = cause instanceof CameraSwitchError ? ((cause as Error & { cause?: unknown }).cause ?? cause) : cause;
+      setError(getMediaAccessError(rawCause));
+      return false;
+    }
+  };
+
   const toggleMedia = async (kind: "audio" | "video") => {
     setError("");
     const session = livekitSessionRef.current;
     const currentEnabled = session
       ? (kind === "audio" ? session.isMicrophoneEnabled() : session.isCameraEnabled())
-      : getLocalTrackEnabled(localStreamRef.current, kind);
+      : (getLocalTrackEnabled(localStreamRef.current, kind) ?? (kind === "video" && pendingP2pCameraSwitchRef.current ? false : null));
     if (currentEnabled === null) {
       setError(`No active ${kind === "audio" ? "microphone" : "camera"} track is available. Select a device or leave and rejoin the call.`);
       return;
@@ -1132,11 +1365,23 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       applied = kind === "audio"
         ? await session.setMicrophoneEnabled(targetEnabled)
         : await session.setCameraEnabled(targetEnabled);
+    } else if (kind === "video" && targetEnabled && pendingP2pCameraSwitchRef.current && !sharing) {
+      const disallowSameDeviceId = !activeCameraId ? pendingP2pDisallowDeviceIdRef.current : undefined;
+      const targetConstraints: MediaTrackConstraints[] = activeCameraId
+        ? [{ deviceId: { exact: activeCameraId } }, { facingMode: { exact: cameraFacing } }, { facingMode: { ideal: cameraFacing } }]
+        : [{ facingMode: { exact: cameraFacing } }, { facingMode: { ideal: cameraFacing } }];
+      applied = await applyP2pCameraReplacement(targetConstraints, {
+        disallowSameDeviceId,
+        allowSameDeviceIdIfFacingModeMatches: cameraFacing,
+        fallbackFacing: cameraFacing,
+        fallbackDeviceId: activeCameraId || undefined,
+        enabled: true,
+      });
     } else {
       applied = setLocalTrackEnabled(localStreamRef.current, kind, targetEnabled);
     }
     if (!applied) {
-      setError(`Could not ${targetEnabled ? "enable" : "disable"} the ${kind === "audio" ? "microphone" : "camera"}. Check device permissions and try again.`);
+      setError((prev) => prev || `Could not ${targetEnabled ? "enable" : "disable"} the ${kind === "audio" ? "microphone" : "camera"}. Check device permissions and try again.`);
       return;
     }
     if (session) refreshLiveKitLocalStream();
@@ -1164,44 +1409,59 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
   // In-call camera device switch
   const switchCameraDevice = async (deviceId: string) => {
-    if (livekitSessionRef.current) {
-      const switched = await livekitSessionRef.current.switchCamera(deviceId);
-      if (switched) {
-        setActiveCameraId(deviceId);
-        refreshLiveKitLocalStream();
-        setNotice("Camera switched.");
-      }
+    if (!meeting || cameraSwitchBusyRef.current) return;
+    if (sharing) {
+      setNotice("Stop screen sharing before switching cameras.");
       return;
     }
-    setActiveCameraId(deviceId);
+    const selectedOption = availableDevices.videoInputs.find((item) => item.deviceId === deviceId);
+    const inferredFacing = inferCameraFacingMode(selectedOption?.label);
+    const livekitSession = livekitSessionRef.current;
 
-    // P2P replacement
-    let nextStream: MediaStream | null = null;
-    let currentTrack: MediaStreamTrack | null = null;
-    const replacedSenders: RTCRtpSender[] = [];
+    if (!localCameraEnabled) {
+      if (livekitSession) {
+        const switched = await livekitSession.switchCamera(deviceId, inferredFacing);
+        if (!switched) return;
+      } else {
+        pendingP2pCameraSwitchRef.current = true;
+        pendingP2pDisallowDeviceIdRef.current = undefined;
+        pendingP2pSourceFacingRef.current = null;
+      }
+      setActiveCameraId(deviceId);
+      if (inferredFacing) setCameraFacing(inferredFacing);
+      setError("");
+      setNotice("Camera selection saved for when you turn video back on.");
+      return;
+    }
+
+    cameraSwitchBusyRef.current = true;
     try {
-      nextStream = await navigator.mediaDevices.getUserMedia({
-        video: { deviceId: { exact: deviceId } },
-        audio: false,
+      if (livekitSession) {
+        const switched = await livekitSession.switchCamera(deviceId, inferredFacing);
+        if (switched) {
+          setActiveCameraId(deviceId);
+          if (inferredFacing) setCameraFacing(inferredFacing);
+          refreshLiveKitLocalStream();
+          setError("");
+          setNotice("Camera switched.");
+        }
+        return;
+      }
+
+      const previousTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
+      const previousDeviceId = previousTrack?.getSettings?.().deviceId || activeCameraId || undefined;
+      const switched = await applyP2pCameraReplacement([{ deviceId: { exact: deviceId } }], {
+        restoreConstraints: previousDeviceId ? { deviceId: { exact: previousDeviceId } } : { facingMode: { ideal: cameraFacing } },
+        fallbackFacing: inferredFacing ?? cameraFacing,
+        fallbackDeviceId: deviceId,
+        enabled: true,
       });
-      const nextTrack = nextStream.getVideoTracks()[0];
-      if (!nextTrack) throw new Error("Selected camera did not provide a video track.");
-      currentTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
-      nextTrack.enabled = currentTrack?.enabled ?? true;
-      for (const peer of peerConnections.current.values()) {
-        const sender = peer.getSenders().find((item) => item.track?.kind === "video");
-        if (sender) { await sender.replaceTrack(nextTrack); replacedSenders.push(sender); }
+      if (switched) {
+        setError("");
+        setNotice("Camera switched.");
       }
-      currentTrack?.stop();
-      const combined = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), nextTrack]);
-      localStreamRef.current = combined; setLocalStream(combined);
-      setNotice("Camera switched.");
-    } catch (cause) {
-      for (const sender of replacedSenders) {
-        if (currentTrack && sender.track?.kind === "video") await sender.replaceTrack(currentTrack).catch(() => undefined);
-      }
-      nextStream?.getTracks().forEach((track) => track.stop());
-      setError(cause instanceof Error ? cause.message : "Could not switch camera device.");
+    } finally {
+      cameraSwitchBusyRef.current = false;
     }
   };
 
@@ -1248,61 +1508,130 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   };
 
   const switchCamera = async () => {
-    if (sharing || !meeting) return;
-    const nextFacing = cameraFacing === "user" ? "environment" : "user";
-    const livekitSession = livekitSessionRef.current;
-    if (livekitSession) {
-      const switched = await livekitSession.switchCameraFacingMode(nextFacing);
-      if (!switched) {
-        setError("Could not switch camera facing mode. Check whether another camera is available.");
-        return;
-      }
-      setCameraFacing(nextFacing);
-      refreshLiveKitLocalStream();
-      setError("");
-      setNotice("Camera switched.");
+    if (!meeting || cameraSwitchBusyRef.current) return;
+    if (sharing) {
+      setNotice("Stop screen sharing before switching cameras.");
       return;
     }
+
+    cameraSwitchBusyRef.current = true;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: nextFacing } }, audio: false });
-      const nextTrack = stream.getVideoTracks()[0];
-      if (!nextTrack) throw new Error("Selected camera did not provide a video track.");
-      const currentTrack = localStreamRef.current?.getVideoTracks()[0];
-      nextTrack.enabled = currentTrack?.enabled ?? true;
-      for (const peer of peerConnections.current.values()) {
-        const sender = peer.getSenders().find((item) => item.track?.kind === "video");
-        if (sender) await sender.replaceTrack(nextTrack);
+      const freshDevices = await enumerateCallDevices();
+      if (freshDevices.videoInputs.length > 0 || freshDevices.audioInputs.length > 0) {
+        setAvailableDevices(freshDevices);
       }
-      currentTrack?.stop();
-      const combined = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), nextTrack]);
-      localStreamRef.current = combined; setLocalStream(combined);
-      setCameraFacing(nextFacing);
-      setError("");
-      setNotice("Camera switched.");
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not switch camera facing mode.");
+      const videoInputs = freshDevices.videoInputs.length > 0 ? freshDevices.videoInputs : availableDevices.videoInputs;
+      const livekitSession = livekitSessionRef.current;
+      const currentTrack = livekitSession
+        ? livekitSession.getActiveVideoTrack()
+        : (localStreamRef.current?.getVideoTracks()[0] ?? null);
+
+      if (!canSwitchCameraFacing(videoInputs, currentTrack)) {
+        setNotice("Front/rear camera switching is unavailable on this device.");
+        return;
+      }
+
+      const nextFacing = cameraFacing === "user" ? "environment" : "user";
+      const currentDeviceId = currentTrack?.getSettings?.().deviceId || activeCameraId || undefined;
+      const targetDevice = selectNextCameraForFacing(videoInputs, currentDeviceId, nextFacing);
+
+      if (!localCameraEnabled) {
+        if (livekitSession) {
+          const switched = await livekitSession.switchCameraFacingMode(nextFacing, targetDevice?.deviceId);
+          if (!switched) {
+            setError("Could not update camera preference. Check whether another camera is available.");
+            return;
+          }
+          setCameraFacing(nextFacing);
+          setActiveCameraId(targetDevice?.deviceId ?? "");
+        } else {
+          if (!pendingP2pCameraSwitchRef.current) {
+            pendingP2pSourceFacingRef.current = cameraFacing;
+          }
+          pendingP2pCameraSwitchRef.current = true;
+          setCameraFacing(nextFacing);
+          if (targetDevice?.deviceId) {
+            setActiveCameraId(targetDevice.deviceId);
+            pendingP2pDisallowDeviceIdRef.current = undefined;
+          } else {
+            setActiveCameraId("");
+            pendingP2pDisallowDeviceIdRef.current = nextFacing !== pendingP2pSourceFacingRef.current
+              ? currentDeviceId
+              : undefined;
+          }
+        }
+        setError("");
+        setNotice(`Selected ${nextFacing === "environment" ? "rear" : "front"} camera for when video turns back on.`);
+        return;
+      }
+
+      if (livekitSession) {
+        const switched = await livekitSession.switchCameraFacingMode(nextFacing, targetDevice?.deviceId);
+        if (!switched) {
+          setError("Could not switch camera. Check permissions or whether another camera is available.");
+          return;
+        }
+        setCameraFacing(nextFacing);
+        if (targetDevice?.deviceId) setActiveCameraId(targetDevice.deviceId);
+        refreshLiveKitLocalStream();
+        setError("");
+        setNotice("Camera switched.");
+        return;
+      }
+
+      const constraintsList: MediaTrackConstraints[] = targetDevice?.deviceId
+        ? [{ deviceId: { exact: targetDevice.deviceId } }, { facingMode: { exact: nextFacing } }]
+        : videoInputs.length === 0
+          ? [{ facingMode: { exact: nextFacing } }, { facingMode: { ideal: nextFacing } }]
+          : [{ facingMode: { exact: nextFacing } }];
+
+      const switched = await applyP2pCameraReplacement(constraintsList, {
+        disallowSameDeviceId: targetDevice?.deviceId ? undefined : currentDeviceId,
+        allowSameDeviceIdIfFacingModeMatches: targetDevice?.deviceId ? undefined : nextFacing,
+        restoreConstraints: currentDeviceId ? { deviceId: { exact: currentDeviceId } } : { facingMode: { ideal: cameraFacing } },
+        fallbackFacing: nextFacing,
+        fallbackDeviceId: targetDevice?.deviceId,
+        enabled: true,
+      });
+      if (switched) {
+        setError("");
+        setNotice("Camera switched.");
+      }
+    } finally {
+      cameraSwitchBusyRef.current = false;
     }
   };
 
   const stopScreenShare = async (screen: MediaStream) => {
     if (displayStreamRef.current !== screen) return;
-    displayStreamRef.current = null;
-    screen.getTracks().forEach((track) => { track.onended = null; track.stop(); });
     const livekitSession = livekitSessionRef.current;
-    const stateUpdate = livekitSession ? Promise.resolve() : meeting ? updateScreenSharingState(meeting.id, false) : Promise.resolve();
-
     if (livekitSession) {
+      displayStreamRef.current = null;
+      screen.getTracks().forEach((track) => { track.onended = null; track.stop(); });
       await livekitSession.setScreenShareEnabled(false);
       refreshLiveKitLocalStream();
     } else {
       const camera = localStreamRef.current?.getVideoTracks()[0] ?? null;
-      for (const peer of peerConnections.current.values()) {
-        const sender = peer.getSenders().find((item) => item.track?.kind === "video");
-        if (sender && camera && peer.signalingState !== "closed") {
-          try { await sender.replaceTrack(camera); }
-          catch { setError("Screen sharing stopped, but camera video could not be restored to every participant."); }
+      const screenTrack = screen.getVideoTracks()[0] ?? null;
+      try {
+        await replaceOutgoingVideoTrackAcrossPeers(peerConnections.current.values(), camera, screenTrack);
+      } catch (cause) {
+        if (cause instanceof VideoTrackReplacementError && cause.allSendersDetached) {
+          displayStreamRef.current = null;
+          markP2PCameraOffAfterTrackFailure([camera, screenTrack]);
+          setError("Screen sharing stopped. Camera video was turned off for everyone because it could not be restored safely.");
+        } else if (cause instanceof VideoTrackReplacementError && cause.recoveryRequired) {
+          setSharing(true);
+          markP2PCameraRecoveryRequired([camera, screenTrack]);
+          return;
+        } else {
+          setSharing(true);
+          setError("Could not stop screen sharing consistently. It remains active; leave and rejoin the call to repair video.");
+          return;
         }
       }
+      if (displayStreamRef.current === screen) displayStreamRef.current = null;
+      screen.getTracks().forEach((track) => { track.onended = null; track.stop(); });
       if (localVideo.current && localStreamRef.current) {
         const previewStarted = await attachVideoStream(localVideo.current, localStreamRef.current);
         if (!previewStarted) setError("Camera is active, but its local preview could not restart.");
@@ -1310,8 +1639,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     }
 
     setSharing(false);
-    try { await stateUpdate; }
-    catch (cause) { setError(cause instanceof Error ? `Screen sharing stopped locally, but room state could not be updated: ${cause.message}` : "Screen sharing stopped locally, but room state could not be updated."); }
+    if (!livekitSession && meeting) {
+      try { await updateScreenSharingState(meeting.id, false); }
+      catch (cause) { setError(cause instanceof Error ? `Screen sharing stopped locally, but room state could not be updated: ${cause.message}` : "Screen sharing stopped locally, but room state could not be updated."); }
+    }
   };
   stopScreenShareRef.current = stopScreenShare;
 
@@ -1347,38 +1678,44 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     }
 
     let screen: MediaStream | null = null;
+    let screenTrack: MediaStreamTrack | null = null;
     let screenStateRequested = false;
     const camera = localStreamRef.current?.getVideoTracks()[0] ?? null;
-    const replacedSenders: RTCRtpSender[] = [];
     try {
       if (!navigator.mediaDevices?.getDisplayMedia) throw new Error("Screen sharing is not supported by this browser.");
       screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
-      const track = screen.getVideoTracks()[0];
-      if (!track) throw new Error("Screen sharing did not provide a video track.");
+      screenTrack = screen.getVideoTracks()[0] ?? null;
+      if (!screenTrack) throw new Error("Screen sharing did not provide a video track.");
       displayStreamRef.current = screen;
       screenStateRequested = true;
       await updateScreenSharingState(meeting.id, true);
       if (displayStreamRef.current !== screen) throw new Error("The host disabled screen sharing before it could start.");
-      for (const peer of peerConnections.current.values()) {
-        const sender = peer.getSenders().find((item) => item.track?.kind === "video");
-        if (sender) { await sender.replaceTrack(track); replacedSenders.push(sender); }
-      }
+      await replaceOutgoingVideoTrackAcrossPeers(peerConnections.current.values(), screenTrack, camera);
       setSharing(true);
-      track.onended = () => { void stopScreenShare(screen!); };
+      screenTrack.onended = () => { void stopScreenShare(screen!); };
       const previewStarted = await attachVideoStream(localVideo.current, screen);
       if (!previewStarted) setError("Screen sharing started, but its local preview could not play.");
       else { setError(""); setNotice("Screen sharing started."); }
     } catch (cause) {
-      for (const sender of replacedSenders) {
-        if (camera && sender.track?.kind === "video") await sender.replaceTrack(camera).catch(() => undefined);
+      if (cause instanceof VideoTrackReplacementError && cause.recoveryRequired) {
+        setSharing(true);
+        markP2PCameraRecoveryRequired([camera, screenTrack]);
+        return;
       }
       if (screen) {
         if (displayStreamRef.current === screen) displayStreamRef.current = null;
         screen.getTracks().forEach((track) => { track.onended = null; track.stop(); });
       }
+      if (cause instanceof VideoTrackReplacementError && cause.allSendersDetached) {
+        markP2PCameraOffAfterTrackFailure([camera]);
+      }
       if (screenStateRequested) void updateScreenSharingState(meeting.id, false).catch(() => undefined);
       setSharing(false);
-      setError(cause instanceof Error ? cause.message : "Screen sharing was not available.");
+      setError(cause instanceof VideoTrackReplacementError
+        ? cause.allSendersDetached
+          ? "Screen sharing could not be synchronized. Camera video was turned off for everyone; you can turn it back on to retry."
+          : "Screen sharing could not be synchronized to every participant. Leave and rejoin the call."
+        : cause instanceof Error ? cause.message : "Screen sharing was not available.");
     }
   };
 
@@ -1601,6 +1938,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const localDisplayStream = callProvider === "p2p" && sharing
     ? displayStreamRef.current ?? localStream
     : localStream;
+  const activeCameraTrack = livekitSessionRef.current
+    ? livekitSessionRef.current.getActiveVideoTrack()
+    : (localStream?.getVideoTracks()[0] ?? null);
+  const canSwitchCamera = canSwitchCameraFacing(availableDevices.videoInputs, activeCameraTrack);
 
   // Assemble participant items for the responsive video grid
   const gridParticipants: GridParticipant[] = meeting
@@ -1647,6 +1988,18 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       </p>
 
       {error && <p role="alert">{error}</p>}
+      {p2pCameraRecoveryRequired && meeting && (
+        <div role="alert">
+          <p>Rejoin once to repair inconsistent camera connections. This recovery will not retry automatically.</p>
+          <button
+            type="button"
+            onClick={() => void rejoinAfterP2PCameraRecovery()}
+            disabled={busy || p2pCameraRecoveryAttemptedRef.current}
+          >
+            {p2pCameraRecoveryAttemptedRef.current ? "Recovery already attempted" : "Leave and rejoin call"}
+          </button>
+        </div>
+      )}
       {notice && !error && <p role="status" className="call-notice">{notice}</p>}
 
       {/* Pre-Join Screen Modal / View */}
@@ -1779,6 +2132,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
               type="button"
               aria-pressed={!localCameraEnabled}
               onClick={() => void toggleMedia("video")}
+              disabled={p2pCameraRecoveryRequired}
             >
               {localCameraEnabled ? "Turn camera off" : "Turn camera on"}
             </button>
@@ -1786,14 +2140,19 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
               type="button"
               aria-pressed={sharing}
               onClick={() => void (sharing ? stopSharing() : shareScreen())}
-              disabled={!sharing && participantScreenSharingBlocked}
+              disabled={p2pCameraRecoveryRequired || (!sharing && participantScreenSharingBlocked)}
             >
               {sharing ? "Stop sharing" : participantScreenSharingBlocked ? "Screen sharing disabled" : "Share screen"}
             </button>
             <button
               type="button"
+              aria-pressed={cameraFacing === "environment"}
+              data-camera-facing={cameraFacing}
               onClick={() => void switchCamera()}
-              disabled={sharing}
+              disabled={p2pCameraRecoveryRequired || sharing || !canSwitchCamera}
+              title={!canSwitchCamera
+                ? "Front/rear camera switching is unavailable on single-camera devices."
+                : `Active camera: ${cameraFacing === "environment" ? "Rear" : "Front"}. Click to switch.`}
             >
               Switch front / rear camera
             </button>
@@ -1875,6 +2234,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
               <select
                 id="incall-camera-select"
                 value={activeCameraId}
+                disabled={p2pCameraRecoveryRequired || sharing}
                 onChange={(e) => void switchCameraDevice(e.target.value)}
               >
                 {availableDevices.videoInputs.map((cam) => (

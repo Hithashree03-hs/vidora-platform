@@ -2,7 +2,9 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { createOrderMock, prismaMock } = vi.hoisted(() => ({
+const { abandonOrderMock, cancelSubscriptionMock, createOrderMock, prismaMock } = vi.hoisted(() => ({
+  abandonOrderMock: vi.fn(),
+  cancelSubscriptionMock: vi.fn(),
   createOrderMock: vi.fn(),
   prismaMock: {
     subscription: { findFirst: vi.fn(), findFirstOrThrow: vi.fn() },
@@ -17,8 +19,9 @@ vi.mock("../src/services/subscription.service.js", () => ({
   getSubscriptionHistory: vi.fn(),
   getSubscriptionPlans: vi.fn(),
   createSubscriptionOrder: createOrderMock,
+  abandonPendingSubscriptionOrder: abandonOrderMock,
   verifySubscriptionPayment: vi.fn(),
-  cancelSubscription: vi.fn(),
+  cancelSubscription: cancelSubscriptionMock,
   getSubscriptionOffer: vi.fn(),
   recoverSubscriptionPayment: vi.fn(),
   addBillingMonths: vi.fn(),
@@ -33,14 +36,22 @@ vi.mock("../src/services/subscription-access.js", () => ({
   isDemoSubscriptionRecord: vi.fn(),
 }));
 
-import { createOrder } from "../src/controllers/subscription.controller.js";
+import { abandonOrder, cancelMySubscription, createOrder } from "../src/controllers/subscription.controller.js";
 
-function makeApp() {
+function makeApp(userId: string | null = "user-1") {
   const app = express();
   app.use(express.json());
   app.post("/subscriptions/orders", (req, res) => {
-    (req as typeof req & { userId?: string }).userId = "user-1";
+    if (userId) (req as typeof req & { userId?: string }).userId = userId;
     return createOrder(req as typeof req & { userId?: string }, res);
+  });
+  app.post("/subscriptions/orders/:subscriptionId/abandon", (req, res) => {
+    if (userId) (req as typeof req & { userId?: string }).userId = userId;
+    return abandonOrder(req as typeof req & { userId?: string }, res);
+  });
+  app.post("/subscriptions/cancel", (req, res) => {
+    if (userId) (req as typeof req & { userId?: string }).userId = userId;
+    return cancelMySubscription(req as typeof req & { userId?: string }, res);
   });
   return app;
 }
@@ -95,5 +106,57 @@ describe("Razorpay order creation response", () => {
 
     expect(response.status).toBe(400);
     expect(createOrderMock).not.toHaveBeenCalled();
+  });
+
+  it("abandons a cancelled unpaid subscription order and validates the ID", async () => {
+    abandonOrderMock.mockResolvedValueOnce({ abandoned: true, status: "FAILED" });
+
+    const response = await request(makeApp())
+      .post("/subscriptions/orders/sub-pending-1/abandon");
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({
+      success: true,
+      data: { abandoned: true, status: "FAILED" },
+    });
+    expect(abandonOrderMock).toHaveBeenCalledWith("user-1", "sub-pending-1");
+  });
+
+  it("rejects unauthenticated or invalid abandon requests and handles cross-user or duplicate calls safely", async () => {
+    const unauth = await request(makeApp(null))
+      .post("/subscriptions/orders/sub-pending-1/abandon");
+    expect(unauth.status).toBe(401);
+    expect(abandonOrderMock).not.toHaveBeenCalled();
+
+    const invalid = await request(makeApp())
+      .post("/subscriptions/orders/invalid%20id!/abandon");
+    expect(invalid.status).toBe(400);
+    expect(abandonOrderMock).not.toHaveBeenCalled();
+
+    abandonOrderMock.mockResolvedValueOnce({ abandoned: false, status: null });
+    const otherUser = await request(makeApp())
+      .post("/subscriptions/orders/other-users-sub/abandon");
+    expect(otherUser.status).toBe(200);
+    expect(otherUser.body).toEqual({ success: true, data: { abandoned: false, status: null } });
+
+    abandonOrderMock.mockResolvedValueOnce({ abandoned: false, status: "FAILED" });
+    const duplicate = await request(makeApp())
+      .post("/subscriptions/orders/sub-pending-1/abandon");
+    expect(duplicate.status).toBe(200);
+    expect(duplicate.body).toEqual({ success: true, data: { abandoned: false, status: "FAILED" } });
+  });
+
+  it("returns 409 confirmation-pending messaging on createOrder and cancelMySubscription", async () => {
+    createOrderMock.mockRejectedValueOnce(new Error("PAYMENT_CONFIRMATION_PENDING"));
+    const orderRes = await request(makeApp())
+      .post("/subscriptions/orders")
+      .send({ plan: "SILVER", billingPeriod: "MONTHLY" });
+    expect(orderRes.status).toBe(409);
+    expect(orderRes.body.message).toContain("already paid");
+
+    cancelSubscriptionMock.mockRejectedValueOnce(new Error("PAYMENT_CONFIRMATION_PENDING"));
+    const cancelRes = await request(makeApp()).post("/subscriptions/cancel");
+    expect(cancelRes.status).toBe(409);
+    expect(cancelRes.body.message).toContain("already paid");
   });
 });

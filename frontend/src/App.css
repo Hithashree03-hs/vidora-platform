@@ -1301,8 +1301,9 @@ html[data-theme="light"] .auth-card { background: #ffffff; border-color: #e4e4e7
 .subscription-current-card p { margin: 5px 0 0; color: var(--muted); font-size: 11px; }
 .subscription-current-card p strong { color: var(--text); }
 .subscription-status-active { color: #6ee7b7; border-color: rgba(52, 211, 153, .24); background: rgba(52, 211, 153, .08); }
-.subscription-status-cancelled, .subscription-status-pending { color: #fcd38d; border-color: rgba(245, 158, 11, .23); background: rgba(245, 158, 11, .08); }
+.subscription-status-cancelled, .subscription-status-pending, .subscription-status-refund_required { color: #fcd38d; border-color: rgba(245, 158, 11, .23); background: rgba(245, 158, 11, .08); }
 .subscription-status-failed, .subscription-status-expired { color: #fca5a5; border-color: rgba(248, 113, 113, .23); background: rgba(248, 113, 113, .08); }
+.subscription-refund-note { color: #fcd38d; }
 .subscription-record-list { display: grid; gap: 10px; }
 .subscription-record-card { padding: 16px; border: 1px solid var(--border); border-radius: 14px; background: color-mix(in srgb, var(--panel2) 52%, transparent); }
 .subscription-record-main { display: grid; gap: 8px; }
@@ -1446,7 +1447,8 @@ html[data-theme="light"] .auth-card { background: #ffffff; border-color: #e4e4e7
 .vidora.light .download-status-authorized { color: #6d28d9; border-color: #ddd6fe; background: #f5f3ff; }
 .vidora.light .download-status-failed, .vidora.light .subscription-status-failed, .vidora.light .subscription-status-expired { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
 .vidora.light .download-status-expired { color: #52525b; border-color: #d4d4d8; background: #f4f4f5; }
-.vidora.light .subscription-status-cancelled, .vidora.light .subscription-status-pending { color: #a16207; border-color: #fde68a; background: #fefce8; }
+.vidora.light .subscription-status-cancelled, .vidora.light .subscription-status-pending, .vidora.light .subscription-status-refund_required { color: #a16207; border-color: #fde68a; background: #fefce8; }
+.vidora.light .subscription-refund-note { color: #a16207; }
 .vidora.light .download-history-thumbnail { background: #f4f4f5; }
 .vidora.light .download-history-placeholder { color: #6d28d9; }
 .vidora.light .checkout-progress { background: #f5f3ff; border-color: #ddd6fe; color: #4c1d95; }

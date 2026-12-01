@@ -2,6 +2,7 @@
 import { Router } from "express";
 import {
   createOrder,
+  abandonOrder,
   cancelMySubscription,
   demoPayment,
   getMySubscription,
@@ -24,6 +25,7 @@ router.get("/history", requireAuth, getMySubscriptionHistory);
 router.get("/:subscriptionId/invoice", requireAuth, downloadMySubscriptionInvoice);
 router.post("/:subscriptionId/receipt", requireAuth, billingReceiptRateLimiter, retryMySubscriptionReceipt);
 router.post("/orders", requireAuth, createOrder);
+router.post("/orders/:subscriptionId/abandon", requireAuth, abandonOrder);
 router.post("/verify", requireAuth, verifyPayment);
 router.post("/cancel", requireAuth, cancelMySubscription);
 router.post("/demo-payment", requireAuth, demoPayment);

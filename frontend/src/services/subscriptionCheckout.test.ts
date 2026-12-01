@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
+  abandonRazorpayTestOrder,
   CHECKOUT_START_TIMEOUT_MS,
   type CheckoutConstructor,
   createRazorpaySubscriptionCheckoutOptions,
+  createSubscriptionCheckoutLifecycle,
   getInvalidTestCheckoutOrderFields,
   getRazorpayCheckoutConfig,
   getCheckoutStartError,
@@ -13,6 +15,7 @@ import {
 } from "./subscriptionCheckout";
 
 const appSource = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+const subscriptionsPageSource = readFileSync(new URL("../pages/SubscriptionsPage.tsx", import.meta.url), "utf8");
 
 describe("subscription checkout start errors", () => {
   it("adds UPI as a Standard Checkout block and retains Razorpay's default methods", () => {
@@ -265,6 +268,126 @@ describe("subscription checkout start errors", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("does not append 'No payment was started' to genuine 409 pending-payment confirmations", () => {
+    const pendingMessage = getCheckoutStartError(
+      409,
+      "A prior payment attempt is still unresolved. Check your subscription status or wait for confirmation before paying again.",
+    );
+    expect(pendingMessage).toBe(
+      "A prior payment attempt is still unresolved. Check your subscription status or wait for confirmation before paying again.",
+    );
+    expect(pendingMessage).not.toContain("No payment was started");
+  });
+
+  it("notifies the backend when a checkout modal is abandoned or fails", async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({
+      success: true,
+      data: { abandoned: true, status: "FAILED" },
+    }), { status: 200 }));
+
+    await expect(abandonRazorpayTestOrder(
+      "http://localhost:5000/api/v1/subscriptions/orders",
+      "session-token",
+      "sub_pending_123",
+      fetcher as unknown as typeof fetch,
+    )).resolves.toBe(true);
+
+    expect(fetcher).toHaveBeenCalledWith(
+      "http://localhost:5000/api/v1/subscriptions/orders/sub_pending_123/abandon",
+      expect.objectContaining({
+        method: "POST",
+        headers: { Authorization: "Bearer session-token" },
+      }),
+    );
+
+    const failFetcher = vi.fn(async () => new Response("error", { status: 500 }));
+    await expect(abandonRazorpayTestOrder(
+      "http://localhost:5000/api/v1/subscriptions/orders",
+      "session-token",
+      "sub_pending_123",
+      failFetcher as unknown as typeof fetch,
+    )).resolves.toBe(false);
+  });
+
+  it("clears stale checkout error state on navigation/billing changes and handles dismiss/failed cleanups", () => {
+    expect(appSource).toContain("abandonRazorpayTestOrder(`${API_BASE_URL}/subscriptions/orders`, auth.token, order.subscriptionId)");
+    expect(appSource).toMatch(/navigateToSection\([\s\S]*?setCheckoutError\(""\)/);
+    expect(appSource).toMatch(/handleLogout[\s\S]*?setCheckoutError\(""\)/);
+    expect(appSource).toMatch(/id="billing-period"[\s\S]*?setCheckoutError\(""\)/);
+    expect(subscriptionsPageSource).toContain("abandonRazorpayTestOrder(`${API_BASE_URL}/subscriptions/orders`, token, orderData.subscriptionId)");
+    expect(subscriptionsPageSource).toMatch(/id="billing-period-select"[\s\S]*?setError\(""\)/);
+    expect(appSource).toContain("createSubscriptionCheckoutLifecycle");
+    expect(subscriptionsPageSource).toContain("createSubscriptionCheckoutLifecycle");
+  });
+
+  it("keeps the modal open on payment.failed without abandoning, allows retry, and preserves errors on dismiss", async () => {
+    const abandonOrder = vi.fn().mockResolvedValue(true);
+    const onError = vi.fn();
+    const onRefresh = vi.fn();
+    const onUnlock = vi.fn();
+    const onAlert = vi.fn();
+
+    // 1. payment.failed -> retry succeeds without ever calling abandonOrder
+    const retryLifecycle = createSubscriptionCheckoutLifecycle({
+      abandonOrder, onError, onRefresh, onUnlock, onAlert,
+    });
+    retryLifecycle.markOpen();
+    retryLifecycle.onPaymentFailed();
+    expect(retryLifecycle.isModalOpen()).toBe(true);
+    expect(abandonOrder).not.toHaveBeenCalled();
+    expect(onUnlock).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith("Payment was not confirmed. No subscription access was granted.");
+
+    retryLifecycle.beginPaymentVerification();
+    expect(onError).toHaveBeenLastCalledWith("");
+    await retryLifecycle.onDismiss();
+    expect(abandonOrder).not.toHaveBeenCalled();
+    retryLifecycle.finishPaymentVerification();
+    expect(retryLifecycle.isModalOpen()).toBe(false);
+    expect(onUnlock).toHaveBeenCalledOnce();
+
+    // 2. payment.failed -> dismiss preserves failure error, deduplicates abandonOrder, and unlocks
+    const abandonDismiss = vi.fn().mockResolvedValue(true);
+    const onError2 = vi.fn();
+    const onUnlock2 = vi.fn();
+    const onAlert2 = vi.fn();
+    const onRefresh2 = vi.fn();
+    const failDismissLifecycle = createSubscriptionCheckoutLifecycle({
+      abandonOrder: abandonDismiss,
+      onError: onError2,
+      onRefresh: onRefresh2,
+      onUnlock: onUnlock2,
+      onAlert: onAlert2,
+    });
+    failDismissLifecycle.markOpen();
+    failDismissLifecycle.onPaymentFailed();
+    onError2.mockClear();
+
+    await Promise.all([failDismissLifecycle.onDismiss(), failDismissLifecycle.onDismiss()]);
+    expect(abandonDismiss).toHaveBeenCalledOnce();
+    expect(onError2).not.toHaveBeenCalledWith("");
+    expect(onRefresh2).toHaveBeenCalledOnce();
+    expect(onUnlock2).toHaveBeenCalledOnce();
+    expect(onAlert2).toHaveBeenLastCalledWith(
+      "Checkout was closed after an unsuccessful payment attempt. Check your subscription status before paying again.",
+    );
+    expect(onAlert2.mock.calls[0][0]).not.toMatch(/no payment was taken/iu);
+
+    // 3. dismiss when abandonOrder returns false never claims no payment was taken
+    const onAlert3 = vi.fn();
+    const uncertainLifecycle = createSubscriptionCheckoutLifecycle({
+      abandonOrder: vi.fn().mockResolvedValue(false),
+      onError: vi.fn(),
+      onRefresh: vi.fn(),
+      onUnlock: vi.fn(),
+      onAlert: onAlert3,
+    });
+    uncertainLifecycle.markOpen();
+    await uncertainLifecycle.onDismiss();
+    expect(onAlert3).toHaveBeenCalledWith(expect.stringContaining("before paying again"));
+    expect(onAlert3.mock.calls[0][0]).not.toMatch(/no payment was taken/iu);
   });
 });
 

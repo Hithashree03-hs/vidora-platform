@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
 import SubscriptionHistory from "../components/SubscriptionHistory";
-import { loadRazorpayCheckout, requestRazorpayTestOrder } from "../services/subscriptionCheckout";
+import {
+  abandonRazorpayTestOrder,
+  createRazorpaySubscriptionCheckoutOptions,
+  createSubscriptionCheckoutLifecycle,
+  loadRazorpayCheckout,
+  requestRazorpayTestOrder,
+} from "../services/subscriptionCheckout";
 import { API_BASE_URL, apiFetch } from "../services/api";
 
 export type BillingPeriod = "MONTHLY" | "QUARTERLY" | "YEARLY";
@@ -136,7 +142,7 @@ export default function SubscriptionsPage({
     setCheckoutPlan(targetPlanId);
     setError("");
     setNotice("");
-    let checkoutModalOpen = false;
+    let lifecycle: ReturnType<typeof createSubscriptionCheckoutLifecycle> | null = null;
 
     try {
       // Switching to Free = cancel existing paid subscription
@@ -164,89 +170,89 @@ export default function SubscriptionsPage({
 
       // Load Razorpay checkout script and open the payment modal
       const Checkout = await loadRazorpayCheckout();
+      const checkoutLifecycle = createSubscriptionCheckoutLifecycle({
+        abandonOrder: () => abandonRazorpayTestOrder(`${API_BASE_URL}/subscriptions/orders`, token, orderData.subscriptionId),
+        onError: setError,
+        onRefresh: () => setSubscriptionRefreshKey((k) => k + 1),
+        onUnlock: () => setCheckoutPlan(null),
+        onAlert: (message) => window.alert(message),
+      });
+      lifecycle = checkoutLifecycle;
 
-      const checkout = new Checkout({
-        key: orderData.keyId,
-        amount: orderData.amount,
-        currency: orderData.currency,
-        name: "Vidora",
-        description: `${targetPlanId} subscription`,
-        order_id: orderData.orderId,
-        prefill: { name: user.name, email: user.email },
-        modal: {
-          ondismiss: () => {
-            checkoutModalOpen = false;
-            setCheckoutPlan(null);
-            window.alert("Checkout was closed. Choose the same plan to retry — no payment was taken.");
+      const checkout = new Checkout(createRazorpaySubscriptionCheckoutOptions(
+        orderData,
+        targetPlanId,
+        user,
+        {
+          onDismiss: () => {
+            void checkoutLifecycle.onDismiss();
+          },
+          onPayment: (payment) => {
+            checkoutLifecycle.beginPaymentVerification();
+            void (async () => {
+              let verified: { data: { plan: string } } | null = null;
+              for (let attempt = 0; attempt < 3 && !verified; attempt += 1) {
+                try {
+                  const verifyResp = await fetch(`${API_BASE_URL}/subscriptions/verify`, {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      subscriptionId: orderData.subscriptionId,
+                      orderId: payment.razorpay_order_id,
+                      paymentId: payment.razorpay_payment_id,
+                      signature: payment.razorpay_signature,
+                    }),
+                  });
+                  const verifyResult = await verifyResp.json() as {
+                    success?: boolean;
+                    message?: string;
+                    data?: { plan: string };
+                  };
+                  if (verifyResp.ok && verifyResult.success && verifyResult.data) {
+                    verified = verifyResult as { data: { plan: string } };
+                  } else if (verifyResp.status >= 500 && attempt < 2) {
+                    await sleep(400 * (attempt + 1));
+                  } else {
+                    window.alert(verifyResult.message || "Payment verification failed. Contact support if your account was charged.");
+                    return;
+                  }
+                } catch {
+                  if (attempt < 2) await sleep(400 * (attempt + 1));
+                }
+              }
+              if (!verified) {
+                window.alert("Payment confirmation is pending. Do not pay again — contact support with your order ID.");
+                return;
+              }
+              const activatedPlan = verified.data.plan.toUpperCase();
+              setNotice(`✓ ${activatedPlan} plan activated!`);
+              setSubscriptionRefreshKey((k) => k + 1);
+              onPlanUpdated?.(activatedPlan);
+            })()
+              .catch(() => {
+                window.alert("Payment confirmation is pending. Do not pay again.");
+              })
+              .finally(() => {
+                checkoutLifecycle.finishPaymentVerification();
+              });
           },
         },
-        handler: (payment) => {
-          void (async () => {
-            let verified: { data: { plan: string } } | null = null;
-            for (let attempt = 0; attempt < 3 && !verified; attempt += 1) {
-              try {
-                const verifyResp = await fetch(`${API_BASE_URL}/subscriptions/verify`, {
-                  method: "POST",
-                  headers: {
-                    "Content-Type": "application/json",
-                    Authorization: `Bearer ${token}`,
-                  },
-                  body: JSON.stringify({
-                    subscriptionId: orderData.subscriptionId,
-                    orderId: payment.razorpay_order_id,
-                    paymentId: payment.razorpay_payment_id,
-                    signature: payment.razorpay_signature,
-                  }),
-                });
-                const verifyResult = await verifyResp.json() as {
-                  success?: boolean;
-                  message?: string;
-                  data?: { plan: string };
-                };
-                if (verifyResp.ok && verifyResult.success && verifyResult.data) {
-                  verified = verifyResult as { data: { plan: string } };
-                } else if (verifyResp.status >= 500 && attempt < 2) {
-                  await sleep(400 * (attempt + 1));
-                } else {
-                  window.alert(verifyResult.message || "Payment verification failed. Contact support if your account was charged.");
-                  return;
-                }
-              } catch {
-                if (attempt < 2) await sleep(400 * (attempt + 1));
-              }
-            }
-            if (!verified) {
-              window.alert("Payment confirmation is pending. Do not pay again — contact support with your order ID.");
-              return;
-            }
-            const activatedPlan = verified.data.plan.toUpperCase();
-            setNotice(`✓ ${activatedPlan} plan activated!`);
-            setSubscriptionRefreshKey((k) => k + 1);
-            onPlanUpdated?.(activatedPlan);
-          })()
-            .catch(() => {
-              window.alert("Payment confirmation is pending. Do not pay again.");
-            })
-            .finally(() => {
-              checkoutModalOpen = false;
-              setCheckoutPlan(null);
-            });
-        },
-      });
+      ));
 
       checkout.on("payment.failed", () => {
-        checkoutModalOpen = false;
-        setCheckoutPlan(null);
-        window.alert("Payment was not confirmed. No subscription access was granted.");
+        checkoutLifecycle.onPaymentFailed();
       });
 
       checkout.open();
-      checkoutModalOpen = true;
+      checkoutLifecycle.markOpen();
 
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not start checkout. Check that the backend is reachable.");
     } finally {
-      if (!checkoutModalOpen) setCheckoutPlan(null);
+      if (!lifecycle?.isModalOpen()) setCheckoutPlan(null);
     }
   };
 
@@ -272,7 +278,10 @@ export default function SubscriptionsPage({
       <select
         id="billing-period-select"
         value={billingPeriod}
-        onChange={(e) => setBillingPeriod(e.target.value as BillingPeriod)}
+        onChange={(e) => {
+          setBillingPeriod(e.target.value as BillingPeriod);
+          setError("");
+        }}
       >
         <option value="MONTHLY">Monthly</option>
         <option value="QUARTERLY">Quarterly · save 10%</option>

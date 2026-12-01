@@ -97,9 +97,16 @@ export default function SubscriptionHistory({ token }: { token: string }) {
       <div className="subscription-record-list">
       {records.map((record) => <article className="subscription-record-card" key={record.id}>
         <div className="subscription-record-main"><div className="subscription-record-heading"><strong>{record.plan} <span>{record.billingPeriod.toLowerCase()}</span></strong>
-          <span className={`subscription-status-pill subscription-status-${record.status.toLowerCase()}`}>{getBillingRecordDisplayStatus(record.status, record.expiresAt)}</span></div>
+          <span className={`subscription-status-pill subscription-status-${(record.status === "FAILED" || record.status === "CANCELLED") && record.razorpayPaymentId && !record.invoiceNumber ? "refund_required" : record.status.toLowerCase()}`}>
+            {(record.status === "FAILED" || record.status === "CANCELLED") && record.razorpayPaymentId && !record.invoiceNumber
+              ? "REFUND REQUIRED"
+              : getBillingRecordDisplayStatus(record.status, record.expiresAt)}
+          </span></div>
           <p>{(record.amountPaise / 100).toLocaleString("en-IN", { style: "currency", currency: record.currency })}</p>
           <small>{record.invoiceNumber ?? "Invoice pending"} · {record.razorpayPaymentId ? `Payment ${record.razorpayPaymentId}` : "No completed payment"}</small>
+          {(record.status === "FAILED" || record.status === "CANCELLED") && record.razorpayPaymentId && !record.invoiceNumber && <p className="subscription-refund-note" role="status">
+            This payment was captured but was not applied to your access. Contact support to arrange a refund and include the payment reference above.
+          </p>}
           <div className="subscription-record-meta">
             {record.expiresAt && <span>Valid through {formatISTDateTime(record.expiresAt)}</span>}
             <span>{record.renewalEnabled ? "Automatic renewal enabled" : "Manual renewal"}</span>
