@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireCameraTrackWithLockRecovery,
+  CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS,
   buildMediaConstraints,
   calculateGridColumns,
   CameraSwitchError,
@@ -357,6 +358,23 @@ describe("callDeviceSelection", () => {
       expect(selectNextCameraForFacing(desktopCams, "usb-1", "environment")?.deviceId).toBe("usb-2");
     });
 
+    it("uses opposing facing labels when the active device ID is stale and avoids guessing from generic labels", () => {
+      const mobileCameras = [
+        { deviceId: "cam-front", label: "camera2 1, facing front" },
+        { deviceId: "cam-rear", label: "camera2 0, facing back" },
+      ];
+      expect(selectNextCameraForFacing(mobileCameras, "expired-front-id", "environment", "camera2 1, facing front")?.deviceId)
+        .toBe("cam-rear");
+      expect(selectNextCameraForFacing([
+        { deviceId: "camera-1", label: "Camera 1" },
+        { deviceId: "camera-2", label: "Camera 2" },
+      ], undefined, "environment", "Camera 1")).toBeNull();
+      expect(selectNextCameraForFacing([
+        { deviceId: "same-camera", label: "Camera 1" },
+        { deviceId: "same-camera", label: "Camera 2" },
+      ], "same-camera", "environment")).toBeNull();
+    });
+
     it("allows a single listed logical camera only when its track reports both facing modes", () => {
       const track = {
         getCapabilities: () => ({ facingMode: ["user", "environment"] }),
@@ -510,6 +528,28 @@ describe("callDeviceSelection", () => {
         audio: false,
       });
       expect(getUserMedia).toHaveBeenNthCalledWith(2, { video: { facingMode: { exact: "environment" } }, audio: false });
+    });
+
+    it("preserves a working camera after permission denial or an unrelated AbortError", async () => {
+      for (const [name, message] of [
+        ["NotAllowedError", "Permission denied"],
+        ["AbortError", "The operation was aborted"],
+      ]) {
+        const currentTrack = {
+          kind: "video",
+          readyState: "live",
+          stop: vi.fn(),
+        } as unknown as MediaStreamTrack;
+        const error = new Error(message);
+        error.name = name;
+        vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn().mockRejectedValue(error) } });
+
+        await expect(acquireCameraTrackWithLockRecovery({
+          constraintsList: [{ facingMode: { exact: "environment" } }],
+          currentTrack,
+        })).rejects.toMatchObject({ cause: { name } });
+        expect(currentTrack.stop).not.toHaveBeenCalled();
+      }
     });
 
     it("replaces outgoing video tracks across multiple group peers without closing connections", async () => {
@@ -699,6 +739,47 @@ describe("callDeviceSelection", () => {
 
       stopUnusedStreamTracks({ getTracks: () => [rearTrack] } as unknown as MediaStream, null);
       expect(rearTrack.stop).toHaveBeenCalledOnce();
+    });
+
+    it("retries after bounded Android sensor-release backoff before accepting the replacement camera", async () => {
+      let currentState: "live" | "ended" = "live";
+      let stoppedAt = 0;
+      const currentTrack = {
+        kind: "video",
+        get readyState() { return currentState; },
+        stop: vi.fn(() => { currentState = "ended"; stoppedAt = Date.now(); }),
+        getSettings: () => ({ deviceId: "cam-front", facingMode: "user" }),
+      } as unknown as MediaStreamTrack;
+      const rearTrack = {
+        kind: "video",
+        id: "cam-rear-released",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ deviceId: "cam-rear", facingMode: "environment" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const busy = new Error("Camera hardware is busy");
+      busy.name = "NotReadableError";
+      let acquisitionCount = 0;
+      const stream = { getVideoTracks: () => [rearTrack], getTracks: () => [rearTrack] } as unknown as MediaStream;
+      const getUserMedia = vi.fn(async () => {
+        acquisitionCount += 1;
+        if (acquisitionCount === 1 || Date.now() - stoppedAt < 500) throw busy;
+        return stream;
+      });
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+
+      const result = await acquireCameraTrackWithLockRecovery({
+        constraintsList: [{ facingMode: { exact: "environment" } }],
+        currentTrack,
+        restoreConstraints: { deviceId: { exact: "cam-front" } },
+      });
+
+      expect(currentTrack.stop).toHaveBeenCalledOnce();
+      expect(getUserMedia).toHaveBeenCalledTimes(3);
+      expect(Date.now() - stoppedAt).toBeGreaterThanOrEqual(CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS[0] + CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS[1]);
+      expect(result).toMatchObject({ nextTrack: rearTrack, previousTrackStopped: true });
     });
 
     it("rejects and stops a restored track that does not match the saved camera constraints", async () => {

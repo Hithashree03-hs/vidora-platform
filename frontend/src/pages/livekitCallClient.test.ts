@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionState, RoomEvent, Track } from "livekit-client";
+import { CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS } from "./callDeviceSelection";
 import { LiveKitCallSession } from "./livekitCallClient";
 
 // Create hoisted mock definitions for Room
@@ -464,6 +465,66 @@ describe("LiveKitCallSession", () => {
     expect(restartTrack).toHaveBeenNthCalledWith(3, { deviceId: "cam-front", facingMode: "user" });
     expect(session.getActiveVideoTrack()).toBe(cameraTrack);
     expect(session.getActiveVideoTrack()?.getSettings()).toEqual({ deviceId: "cam-front", facingMode: "user" });
+  });
+
+  it("waits for Android camera hardware to release and retries the published LiveKit track", async () => {
+    const cameraSettings = { deviceId: "cam-front", facingMode: "user" };
+    let frontState: "live" | "ended" = "live";
+    let publishedTrack: MediaStreamTrack;
+    let stoppedAt = 0;
+    const frontTrack = {
+      kind: "video",
+      get readyState() { return frontState; },
+      enabled: true,
+      muted: false,
+      getSettings: () => ({ deviceId: "cam-front", facingMode: "user" }),
+      stop: vi.fn(() => { frontState = "ended"; stoppedAt = Date.now(); }),
+    } as unknown as MediaStreamTrack;
+    const rearTrack = {
+      kind: "video",
+      id: "cam-rear-livekit",
+      readyState: "live",
+      enabled: true,
+      muted: false,
+      getSettings: () => ({ ...cameraSettings }),
+    } as unknown as MediaStreamTrack;
+    publishedTrack = frontTrack;
+
+    const busy = new Error("Could not start video source: camera hardware is busy");
+    busy.name = "NotReadableError";
+    let restartAttempts = 0;
+    const restartTrack = vi.fn(async (options: { deviceId?: string; facingMode?: "user" | "environment" }) => {
+      restartAttempts += 1;
+      if (Date.now() - stoppedAt < 500) throw busy;
+      cameraSettings.deviceId = options.deviceId ?? "cam-rear";
+      cameraSettings.facingMode = options.facingMode ?? "environment";
+      publishedTrack = rearTrack;
+    });
+    const cameraPublication = {
+      restartTrack,
+      get mediaStreamTrack() { return publishedTrack; },
+    };
+    mockRoomInstance.localParticipant.getTrackPublications.mockReturnValue([
+      { source: "camera", track: cameraPublication },
+    ]);
+    mockRoomInstance.switchActiveDevice.mockImplementationOnce(async () => {
+      frontTrack.stop();
+      throw busy;
+    });
+
+    const session = new LiveKitCallSession();
+    await session.connect("wss://livekit.example.com", "mock-token", {
+      cameraEnabled: true,
+      videoDeviceId: "cam-front",
+    });
+
+    await expect(session.switchCameraFacingMode("environment", "cam-rear")).resolves.toBe(true);
+
+    expect(restartTrack).toHaveBeenCalledTimes(2);
+    expect(Date.now() - stoppedAt).toBeGreaterThanOrEqual(CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS[0] + CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS[1]);
+    expect(session.getActiveVideoTrack()).toBe(rearTrack);
+    expect(session.getLocalMediaStream()?.getVideoTracks()).toContain(rearTrack);
+    expect(mockRoomInstance.disconnect).not.toHaveBeenCalled();
   });
 
   it("turns the LiveKit camera off when neither the new nor previous camera can be restored", async () => {

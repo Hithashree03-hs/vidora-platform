@@ -1710,12 +1710,13 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       } catch {
         currentSettings = undefined;
       }
+      const currentDeviceId = currentSettings?.deviceId || activeCameraId || undefined;
+      const currentDeviceLabel = videoInputs.find((device) => device.deviceId === currentDeviceId)?.label;
       const currentFacing = currentSettings?.facingMode === "user" || currentSettings?.facingMode === "environment"
         ? currentSettings.facingMode
-        : inferCameraFacingMode(currentTrack?.label) ?? cameraFacing;
+        : inferCameraFacingMode(currentTrack?.label) ?? inferCameraFacingMode(currentDeviceLabel) ?? cameraFacing;
       const nextFacing = currentFacing === "user" ? "environment" : "user";
-      const currentDeviceId = currentSettings?.deviceId || activeCameraId || undefined;
-      const targetDevice = selectNextCameraForFacing(videoInputs, currentDeviceId, nextFacing);
+      const targetDevice = selectNextCameraForFacing(videoInputs, currentDeviceId, nextFacing, currentTrack?.label);
 
       if (!localCameraEnabled) {
         if (livekitSession) {

@@ -14,10 +14,13 @@ import type {
   TrackPublication,
 } from "livekit-client";
 import {
+  CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS,
   CAMERA_TRACK_READY_TIMEOUT_MS,
   CameraOperationCancelledError,
+  isCameraHardwareBusyError,
   type CameraTrackVerification,
   waitForCameraTrackReady,
+  waitForCameraHardwareRelease,
 } from "./callDeviceSelection";
 import { waitForVideoTrackFrame } from "./callMedia";
 
@@ -357,8 +360,12 @@ export class LiveKitCallSession {
     while (Date.now() < deadline) {
       if (!this.isCameraOperationCurrent(operation)) return null;
       const track = this.getActiveVideoTrack();
+      // The SDK's restartTrack stops the previous MediaStreamTrack before
+      // acquiring its replacement. If acquisition failed, there is no active
+      // track to poll; return so the bounded hardware-release recovery can run.
+      if (!track) return null;
       const verification = this.cameraMatches(deviceId, facingMode, previousTrack, true);
-      if (track && verification) {
+      if (verification) {
         const ready = await waitForCameraTrackReady(track, Math.max(0, deadline - Date.now()), operation.signal);
         if (!this.isCameraOperationCurrent(operation)) return null;
         if (!ready) return null;
@@ -389,7 +396,26 @@ export class LiveKitCallSession {
   ): Promise<CameraTrackVerification | null> {
     const camera = this.getCameraRestartTrack();
     if (!camera?.restartTrack || !this.isCameraOperationCurrent(operation)) return null;
-    await camera.restartTrack(options);
+    let restartError: unknown = null;
+    for (let attempt = 0; attempt < CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (!this.isCameraOperationCurrent(operation)) return null;
+      if (!this.getActiveVideoTrack()) {
+        await waitForCameraHardwareRelease(CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS[attempt], operation.signal);
+        if (!this.isCameraOperationCurrent(operation)) return null;
+      }
+      try {
+        await camera.restartTrack(options);
+        restartError = null;
+        break;
+      } catch (err) {
+        restartError = err;
+        if (!this.isCameraOperationCurrent(operation)) return null;
+        if (!isCameraHardwareBusyError(err) || attempt === CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS.length - 1) {
+          throw err;
+        }
+      }
+    }
+    if (restartError) throw restartError;
     if (!this.isCameraOperationCurrent(operation)) {
       const lateTrack = camera.mediaStreamTrack ?? null;
       if (lateTrack && lateTrack !== previousTrack && lateTrack.readyState !== "ended") lateTrack.stop();
@@ -417,20 +443,10 @@ export class LiveKitCallSession {
     for (const attempt of attempts) {
       if (operation && !this.isCameraOperationCurrent(operation)) return null;
       try {
-        const camera = this.getCameraRestartTrack();
-        if (!camera?.restartTrack) continue;
-        await camera.restartTrack(attempt.options);
-        if (operation && !this.isCameraOperationCurrent(operation)) {
-          const lateTrack = camera.mediaStreamTrack ?? null;
-          if (lateTrack && lateTrack !== previousTrack && lateTrack.readyState !== "ended") lateTrack.stop();
-          return null;
-        }
-        if (operation && await this.waitForCameraMatch(
-          attempt.expectedDeviceId,
-          attempt.expectedFacingMode,
-          previousTrack,
-          operation,
-        )) {
+        const verification = operation
+          ? await this.restartCamera(attempt.options, operation, previousTrack)
+          : null;
+        if (operation && verification) {
           const settings = this.getCameraTrackSettings();
           return {
             deviceId: settings?.deviceId,
