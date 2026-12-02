@@ -28,9 +28,11 @@ export function PreJoinPreview({
   const [selectedVideoId, setSelectedVideoId] = useState<string>("");
   const [selectedAudioId, setSelectedAudioId] = useState<string>("");
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [previewState, setPreviewState] = useState<"inactive" | "waiting" | "rendering" | "unavailable">("inactive");
   const [permissionError, setPermissionError] = useState<string>("");
   const [isInitializing, setIsInitializing] = useState(true);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const previewControllerRef = useRef<AbortController | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
   // Initialize devices and preview stream
@@ -166,11 +168,64 @@ export function PreJoinPreview({
   // Attach stream to preview video
   useEffect(() => {
     const video = videoRef.current;
+    let active = true;
+    let noTrackTimer: ReturnType<typeof setTimeout> | null = null;
+    const controller = new AbortController();
+    previewControllerRef.current?.abort();
+    previewControllerRef.current = controller;
+    const videoTracks = stream?.getVideoTracks() ?? [];
+    const markRendered = () => {
+      if (active && video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) setPreviewState("rendering");
+    };
+    const markWaiting = () => { if (active) setPreviewState("waiting"); };
+    const onTrackUnmute = () => {
+      if (!video || !stream || !cameraEnabled) return;
+      setPreviewState("waiting");
+      void attachVideoStream(video, stream, { signal: controller.signal }).then((started) => {
+        if (active) setPreviewState(started ? "rendering" : "unavailable");
+      });
+    };
+    const onStreamTrackChange = () => {
+      if (!video || !stream || !cameraEnabled) return;
+      setPreviewState("waiting");
+      void attachVideoStream(video, stream, { signal: controller.signal }).then((started) => {
+        if (active) setPreviewState(started ? "rendering" : "unavailable");
+      });
+    };
     if (video && stream && cameraEnabled) {
-      void attachVideoStream(video, stream);
+      setPreviewState("waiting");
+      void attachVideoStream(video, stream, { signal: controller.signal }).then((started) => {
+        if (active) setPreviewState(started ? "rendering" : "unavailable");
+      });
+      video.addEventListener("loadeddata", markRendered);
+      video.addEventListener("playing", markRendered);
+      video.addEventListener("waiting", markWaiting);
+      stream.addEventListener("addtrack", onStreamTrackChange);
+      stream.addEventListener("removetrack", onStreamTrackChange);
+      videoTracks.forEach((track) => track.addEventListener("unmute", onTrackUnmute));
     } else if (video) {
       video.srcObject = null;
+      if (cameraEnabled) {
+        setPreviewState("waiting");
+        noTrackTimer = setTimeout(() => { if (active) setPreviewState("unavailable"); }, 5_000);
+      } else {
+        setPreviewState("inactive");
+      }
     }
+    return () => {
+      active = false;
+      if (noTrackTimer !== null) clearTimeout(noTrackTimer);
+      controller.abort();
+      previewControllerRef.current?.abort();
+      previewControllerRef.current = null;
+      video?.removeEventListener("loadeddata", markRendered);
+      video?.removeEventListener("playing", markRendered);
+      video?.removeEventListener("waiting", markWaiting);
+      stream?.removeEventListener("addtrack", onStreamTrackChange);
+      stream?.removeEventListener("removetrack", onStreamTrackChange);
+      videoTracks.forEach((track) => track.removeEventListener("unmute", onTrackUnmute));
+      if (video?.srcObject === stream) video.srcObject = null;
+    };
   }, [stream, cameraEnabled]);
 
   const handleJoinClick = () => {
@@ -210,14 +265,39 @@ export function PreJoinPreview({
         {/* Video Preview Box */}
         <div className="prejoin-preview-box">
           {cameraEnabled && !noCameraAvailable ? (
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              className="prejoin-video"
-              aria-label="Your camera preview"
-            />
+            <>
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className="prejoin-video"
+                aria-label="Your camera preview"
+              />
+              {previewState !== "rendering" && (
+                <div className="prejoin-video-state" role="status" aria-live="polite">
+                  <span>{previewState === "unavailable" ? "Camera is enabled, but video frames are not arriving." : "Connecting camera..."}</span>
+                  {previewState === "unavailable" && stream && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const element = videoRef.current;
+                        if (!element || !stream) return;
+                        previewControllerRef.current?.abort();
+                        const controller = new AbortController();
+                        previewControllerRef.current = controller;
+                        setPreviewState("waiting");
+                        void attachVideoStream(element, stream, { signal: controller.signal }).then((started) => {
+                          if (!controller.signal.aborted) setPreviewState(started ? "rendering" : "unavailable");
+                        });
+                      }}
+                    >
+                      Retry preview
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
           ) : (
             <div className="prejoin-avatar-box">
               <div className="avatar-circle prejoin-avatar">{initials}</div>

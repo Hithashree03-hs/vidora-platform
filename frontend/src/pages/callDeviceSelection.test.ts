@@ -1,25 +1,31 @@
 import { readFileSync } from "node:fs";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireCameraTrackWithLockRecovery,
   buildMediaConstraints,
   calculateGridColumns,
   CameraSwitchError,
+  CameraOperationRegistry,
   canSwitchCameraFacing,
   enumerateCallDevices,
   findVideoRtpSender,
+  getCameraTrackVerification,
   getParticipantInitials,
   inferCameraFacingMode,
   replaceOutgoingVideoTrackAcrossPeers,
   requestPreviewStream,
   selectNextCameraForFacing,
   stopUnusedStreamTracks,
+  isUsableCameraTrack,
+  waitForCameraTrackReady,
   VideoTrackReplacementError,
 } from "./callDeviceSelection";
 
 const callsPageSource = readFileSync(new URL("./CallsPage.tsx", import.meta.url), "utf8");
 
 describe("callDeviceSelection", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   beforeEach(() => {
     vi.restoreAllMocks();
     if (typeof MediaStream === "undefined") {
@@ -28,6 +34,154 @@ describe("callDeviceSelection", () => {
       }
       vi.stubGlobal("MediaStream", MockMediaStream);
     }
+  });
+
+  describe("camera readiness and operation lifecycle", () => {
+    it("accepts valid tracks when settings are absent and marks selector evidence separately", () => {
+      const track = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({}),
+      } as unknown as MediaStreamTrack;
+      const request = { facingMode: { exact: "environment" } } as MediaTrackConstraints;
+
+      expect(isUsableCameraTrack(track, request)).toBe(true);
+      expect(getCameraTrackVerification(track, request)).toBe("unverified");
+      expect(getCameraTrackVerification(track, request, true)).toBe("constraint");
+    });
+
+    it("waits for a muted live camera track to unmute before reporting readiness", async () => {
+      let muted = true;
+      const listeners = new Map<string, EventListener>();
+      const track = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        get muted() { return muted; },
+        addEventListener: vi.fn((name: string, listener: EventListener) => listeners.set(name, listener)),
+        removeEventListener: vi.fn((name: string) => listeners.delete(name)),
+      } as unknown as MediaStreamTrack;
+
+      const ready = waitForCameraTrackReady(track, 100);
+      muted = false;
+      listeners.get("unmute")?.(new Event("unmute"));
+      await expect(ready).resolves.toBe(true);
+      expect(track.removeEventListener).toHaveBeenCalledWith("unmute", expect.any(Function));
+    });
+
+    it("does not return a P2P camera candidate when playback produces no decoded frame", async () => {
+      class TestMediaStream {
+        constructor(private readonly tracks: MediaStreamTrack[] = []) {}
+        getVideoTracks() { return this.tracks; }
+        getTracks() { return this.tracks; }
+      }
+      const candidateTrack = {
+        id: "candidate-camera",
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ deviceId: "rear-camera", facingMode: "environment" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const stream = new TestMediaStream([candidateTrack]);
+      const video = {
+        srcObject: null,
+        style: {} as CSSStyleDeclaration,
+        play: vi.fn().mockResolvedValue(undefined),
+        pause: vi.fn(),
+        remove: vi.fn(),
+        requestVideoFrameCallback: vi.fn(() => 1),
+        cancelVideoFrameCallback: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      } as unknown as HTMLVideoElement;
+      vi.stubGlobal("MediaStream", TestMediaStream);
+      vi.stubGlobal("document", { createElement: vi.fn(() => video), body: { appendChild: vi.fn() }, documentElement: { appendChild: vi.fn() } });
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn().mockResolvedValue(stream) } });
+
+      await expect(acquireCameraTrackWithLockRecovery({
+        constraintsList: [{ facingMode: { exact: "environment" } }],
+        currentTrack: null,
+        frameTimeoutMs: 0,
+      })).rejects.toThrow("did not render a video frame");
+      expect(candidateTrack.stop).toHaveBeenCalledOnce();
+    });
+
+    it("fails a muted camera readiness wait after its bounded timeout and removes listeners", async () => {
+      vi.useFakeTimers();
+      try {
+        const track = {
+          kind: "video",
+          readyState: "live",
+          enabled: true,
+          muted: true,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        } as unknown as MediaStreamTrack;
+        const ready = waitForCameraTrackReady(track, 25);
+        await vi.advanceTimersByTimeAsync(25);
+        await expect(ready).resolves.toBe(false);
+        expect(track.removeEventListener).toHaveBeenCalledWith("ended", expect.any(Function));
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("stops a late camera acquired after leaving", async () => {
+      let resolveAcquisition!: (stream: MediaStream) => void;
+      const track = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        stop: vi.fn(),
+        getSettings: () => ({ facingMode: "environment" }),
+      } as unknown as MediaStreamTrack;
+      const stream = { getVideoTracks: () => [track], getTracks: () => [track] } as unknown as MediaStream;
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn(() => new Promise<MediaStream>((resolve) => { resolveAcquisition = resolve; })) } });
+      const controller = new AbortController();
+      const acquisition = acquireCameraTrackWithLockRecovery({
+        constraintsList: [{ facingMode: { exact: "environment" } }],
+        currentTrack: null,
+        signal: controller.signal,
+      });
+
+      controller.abort();
+      resolveAcquisition(stream);
+      await expect(acquisition).rejects.toMatchObject({ name: "AbortError" });
+      expect(track.stop).toHaveBeenCalledOnce();
+    });
+
+    it("does not let an old call operation update a new call with the same room ID", () => {
+      const registry = new CameraOperationRegistry();
+      registry.activateSession("same-room");
+      const oldOperation = registry.begin("same-room")!;
+      registry.invalidate();
+      registry.activateSession("same-room");
+      const newOperation = registry.begin("same-room")!;
+
+      expect(oldOperation.signal.aborted).toBe(true);
+      expect(registry.isCurrent(oldOperation)).toBe(false);
+      expect(registry.finish(oldOperation)).toBe(false);
+      expect(registry.isCurrent(newOperation)).toBe(true);
+    });
+
+    it("replaces only video senders and leaves microphone sender tracks untouched", async () => {
+      const audioTrack = { kind: "audio", readyState: "live" } as unknown as MediaStreamTrack;
+      const oldVideoTrack = { kind: "video", readyState: "live" } as unknown as MediaStreamTrack;
+      const nextVideoTrack = { kind: "video", readyState: "live" } as unknown as MediaStreamTrack;
+      const audioSender = { track: audioTrack, replaceTrack: vi.fn() } as unknown as RTCRtpSender;
+      const videoSender = { track: oldVideoTrack, replaceTrack: vi.fn(async (track: MediaStreamTrack | null) => { (videoSender as { track: MediaStreamTrack | null }).track = track; }) } as unknown as RTCRtpSender;
+      const peer = { signalingState: "stable", connectionState: "connected", getSenders: () => [audioSender, videoSender] } as unknown as RTCPeerConnection;
+
+      await replaceOutgoingVideoTrackAcrossPeers([peer], nextVideoTrack, oldVideoTrack);
+      expect(videoSender.track).toBe(nextVideoTrack);
+      expect(audioSender.track).toBe(audioTrack);
+      expect(audioSender.replaceTrack).not.toHaveBeenCalled();
+    });
   });
 
   describe("enumerateCallDevices", () => {
@@ -186,6 +340,7 @@ describe("callDeviceSelection", () => {
 
       expect(canSwitchCameraFacing(mobileCameras)).toBe(true);
       expect(canSwitchCameraFacing([mobileCameras[0]])).toBe(false);
+      expect(canSwitchCameraFacing([])).toBe(false);
       expect(
         canSwitchCameraFacing([], {
           getCapabilities: () => ({ facingMode: ["user", "environment"] }),
@@ -201,6 +356,13 @@ describe("callDeviceSelection", () => {
       ];
       expect(selectNextCameraForFacing(desktopCams, "usb-1", "environment")?.deviceId).toBe("usb-2");
     });
+
+    it("allows a single listed logical camera only when its track reports both facing modes", () => {
+      const track = {
+        getCapabilities: () => ({ facingMode: ["user", "environment"] }),
+      } as unknown as MediaStreamTrack;
+      expect(canSwitchCameraFacing([{ deviceId: "logical-camera", label: "Camera" }], track)).toBe(true);
+    });
   });
 
   describe("group call WebRTC sender track replacement and hardware lock recovery", () => {
@@ -209,6 +371,8 @@ describe("callDeviceSelection", () => {
         kind: "video",
         id: "environment-track",
         readyState: "live",
+        enabled: true,
+        muted: false,
         getSettings: () => ({ deviceId: "logical-camera", facingMode: "environment" }),
         stop: vi.fn(),
       } as unknown as MediaStreamTrack;
@@ -232,6 +396,8 @@ describe("callDeviceSelection", () => {
         kind: "video",
         id: "user-track",
         readyState: "live",
+        enabled: true,
+        muted: false,
         getSettings: () => ({ deviceId: "logical-camera", facingMode: "user" }),
         stop: vi.fn(),
       } as unknown as MediaStreamTrack;
@@ -245,6 +411,105 @@ describe("callDeviceSelection", () => {
         allowSameDeviceIdIfFacingModeMatches: "environment",
       })).rejects.toThrow("No alternate camera was available to switch to.");
       expect(sameIdTrack.stop).toHaveBeenCalledOnce();
+    });
+
+    it("rejects and stops a live track that contradicts the requested facing mode without stopping the active camera", async () => {
+      const activeTrack = { kind: "video", readyState: "live", stop: vi.fn() } as unknown as MediaStreamTrack;
+      const wrongTrack = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ deviceId: "cam-front", facingMode: "user" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const stream = { getVideoTracks: () => [wrongTrack], getTracks: () => [wrongTrack] } as unknown as MediaStream;
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn().mockResolvedValue(stream) } });
+
+      await expect(acquireCameraTrackWithLockRecovery({
+        constraintsList: [{ facingMode: { exact: "environment" } }],
+        currentTrack: activeTrack,
+      })).rejects.toThrow("match the requested device or facing direction");
+      expect(wrongTrack.stop).toHaveBeenCalledOnce();
+      expect(activeTrack.stop).not.toHaveBeenCalled();
+    });
+
+    it("rejects ended or wrong-device results and continues to a valid fallback candidate", async () => {
+      const endedTrack = {
+        kind: "video",
+        readyState: "ended",
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const wrongDeviceTrack = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ deviceId: "cam-front", facingMode: "environment" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const validTrack = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ deviceId: "cam-rear", facingMode: "environment" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const endedStream = { getVideoTracks: () => [endedTrack], getTracks: () => [endedTrack] } as unknown as MediaStream;
+      const wrongStream = { getVideoTracks: () => [wrongDeviceTrack], getTracks: () => [wrongDeviceTrack] } as unknown as MediaStream;
+      const validStream = { getVideoTracks: () => [validTrack], getTracks: () => [validTrack] } as unknown as MediaStream;
+      const getUserMedia = vi.fn()
+        .mockResolvedValueOnce(endedStream)
+        .mockResolvedValueOnce(wrongStream)
+        .mockResolvedValueOnce(validStream);
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+
+      const result = await acquireCameraTrackWithLockRecovery({
+        constraintsList: [
+          { deviceId: { exact: "cam-rear" } },
+          { deviceId: { exact: "cam-rear" }, facingMode: { exact: "environment" } },
+          { facingMode: { exact: "environment" } },
+        ],
+        currentTrack: null,
+      });
+
+      expect(result.nextTrack).toBe(validTrack);
+      expect(endedTrack.stop).not.toHaveBeenCalled();
+      expect(wrongDeviceTrack.stop).toHaveBeenCalledOnce();
+      expect(getUserMedia).toHaveBeenCalledTimes(3);
+    });
+
+    it("falls back from a stale P2P device ID to an exact facing constraint", async () => {
+      const rearTrack = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ facingMode: "environment" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const stream = { getVideoTracks: () => [rearTrack], getTracks: () => [rearTrack] } as unknown as MediaStream;
+      const staleIdError = new Error("Device ID no longer exists");
+      staleIdError.name = "OverconstrainedError";
+      const getUserMedia = vi.fn().mockRejectedValueOnce(staleIdError).mockResolvedValueOnce(stream);
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+
+      const result = await acquireCameraTrackWithLockRecovery({
+        constraintsList: [
+          { deviceId: { exact: "stale-rear-id" }, facingMode: { ideal: "environment" } },
+          { facingMode: { exact: "environment" } },
+        ],
+        currentTrack: null,
+      });
+
+      expect(result.nextTrack).toBe(rearTrack);
+      expect(result.verification).toBe("settings");
+      expect(getUserMedia).toHaveBeenNthCalledWith(1, {
+        video: { deviceId: { exact: "stale-rear-id" }, facingMode: { ideal: "environment" } },
+        audio: false,
+      });
+      expect(getUserMedia).toHaveBeenNthCalledWith(2, { video: { facingMode: { exact: "environment" } }, audio: false });
     });
 
     it("replaces outgoing video tracks across multiple group peers without closing connections", async () => {
@@ -386,7 +651,7 @@ describe("callDeviceSelection", () => {
     it("releases exclusive mobile camera lock on NotReadableError and restores prior camera if retry fails", async () => {
       const currentStop = vi.fn(() => { (currentTrack as { readyState: string }).readyState = "ended"; });
       const currentTrack = { kind: "video", id: "cam-front", readyState: "live", stop: currentStop, getSettings: () => ({ deviceId: "cam-front" }) } as unknown as MediaStreamTrack;
-      const rearTrack = { kind: "video", id: "cam-rear", readyState: "live", stop: vi.fn(), getSettings: () => ({ deviceId: "cam-rear", facingMode: "environment" }) } as unknown as MediaStreamTrack;
+      const rearTrack = { kind: "video", id: "cam-rear", readyState: "live", enabled: true, muted: false, stop: vi.fn(), getSettings: () => ({ deviceId: "cam-rear", facingMode: "environment" }) } as unknown as MediaStreamTrack;
       const extraUnusedTrack = { kind: "audio", id: "unused", readyState: "live", stop: vi.fn() } as unknown as MediaStreamTrack;
       const rearStream = { getVideoTracks: () => [rearTrack], getTracks: () => [rearTrack, extraUnusedTrack] } as unknown as MediaStream;
 
@@ -405,12 +670,12 @@ describe("callDeviceSelection", () => {
       });
 
       expect(currentStop).toHaveBeenCalledOnce();
-      expect(result).toEqual({ nextTrack: rearTrack, previousTrackStopped: true });
+      expect(result).toEqual({ nextTrack: rearTrack, previousTrackStopped: true, verification: "settings" });
       expect(extraUnusedTrack.stop).toHaveBeenCalledOnce();
 
       // Failure after hardware release attempts to restore previous camera
       const liveFront = { kind: "video", id: "cam-front-2", readyState: "live", stop: vi.fn(), getSettings: () => ({ deviceId: "cam-front" }) } as unknown as MediaStreamTrack;
-      const restoredFront = { kind: "video", id: "cam-front-restored", readyState: "live", stop: vi.fn(), getSettings: () => ({ deviceId: "cam-front" }) } as unknown as MediaStreamTrack;
+      const restoredFront = { kind: "video", id: "cam-front-restored", readyState: "live", enabled: true, muted: false, stop: vi.fn(), getSettings: () => ({ deviceId: "cam-front" }) } as unknown as MediaStreamTrack;
       const deniedErr = new Error("Busy");
       deniedErr.name = "NotReadableError";
       const gummFail = vi.fn()
@@ -436,10 +701,46 @@ describe("callDeviceSelection", () => {
       expect(rearTrack.stop).toHaveBeenCalledOnce();
     });
 
+    it("rejects and stops a restored track that does not match the saved camera constraints", async () => {
+      const currentTrack = {
+        kind: "video",
+        readyState: "live",
+        getSettings: () => ({ deviceId: "cam-front", facingMode: "user" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const wrongRestoredTrack = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ deviceId: "cam-back", facingMode: "environment" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const wrongRestoredStream = {
+        getVideoTracks: () => [wrongRestoredTrack],
+        getTracks: () => [wrongRestoredTrack],
+      } as unknown as MediaStream;
+      const busyError = new Error("camera busy");
+      busyError.name = "NotReadableError";
+      const getUserMedia = vi.fn()
+        .mockRejectedValueOnce(busyError)
+        .mockRejectedValueOnce(new Error("rear camera unavailable"))
+        .mockResolvedValueOnce(wrongRestoredStream);
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+
+      await expect(acquireCameraTrackWithLockRecovery({
+        constraintsList: [{ facingMode: { exact: "environment" } }],
+        currentTrack,
+        restoreConstraints: { deviceId: { exact: "cam-front" }, facingMode: { exact: "user" } },
+      })).rejects.toMatchObject({ previousTrackStopped: true, restoredTrack: null });
+      expect(wrongRestoredTrack.stop).toHaveBeenCalledOnce();
+      expect(currentTrack.stop).toHaveBeenCalledOnce();
+    });
+
     it("preserves an earlier exclusive lock error across multiple constraints so recovery still runs", async () => {
       const currentStop = vi.fn(() => { (currentTrack as { readyState: string }).readyState = "ended"; });
       const currentTrack = { kind: "video", id: "cam-front", readyState: "live", stop: currentStop, getSettings: () => ({ deviceId: "cam-front" }) } as unknown as MediaStreamTrack;
-      const rearTrack = { kind: "video", id: "cam-rear", readyState: "live", stop: vi.fn(), getSettings: () => ({ deviceId: "cam-rear", facingMode: "environment" }) } as unknown as MediaStreamTrack;
+      const rearTrack = { kind: "video", id: "cam-rear", readyState: "live", enabled: true, muted: false, stop: vi.fn(), getSettings: () => ({ deviceId: "cam-rear", facingMode: "environment" }) } as unknown as MediaStreamTrack;
 
       const lockErr = new Error("Hardware lock");
       lockErr.name = "NotReadableError";
@@ -459,7 +760,7 @@ describe("callDeviceSelection", () => {
       });
 
       expect(currentStop).toHaveBeenCalledOnce();
-      expect(result).toEqual({ nextTrack: rearTrack, previousTrackStopped: true });
+      expect(result).toEqual({ nextTrack: rearTrack, previousTrackStopped: true, verification: "settings" });
     });
 
     it("guards screen sharing, clears stale cameraId on camera-off switch, and syncs audio-only fallback in CallsPage", () => {
@@ -474,6 +775,9 @@ describe("callDeviceSelection", () => {
       expect(callsPageSource).toContain("Leave and rejoin call");
       expect(callsPageSource).toContain("replaceError.recoveryRequired");
       expect(callsPageSource).not.toContain("nextTrackStillPublished");
+      expect(callsPageSource).toContain("cameraOperationsRef.current.invalidate();");
+      expect(callsPageSource).toContain("if (!isCameraOperationCurrent(options.operation))");
+      expect(callsPageSource).toContain("finishCameraOperation(operation)");
     });
   });
 });

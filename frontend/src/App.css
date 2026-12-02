@@ -879,6 +879,9 @@ html[data-theme="light"] .notification-type-tag,
 .mic-badge.mic-speaking { background: rgba(16, 185, 129, 0.85); color: #fff; }
 .mic-badge.mic-active { background: rgba(0, 0, 0, 0.5); color: #cbd5e1; }
 .play-blocked-overlay-btn { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: var(--accent); color: #fff; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+.video-state-overlay { position: absolute; inset: 0; z-index: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; color: #fff; text-align: center; pointer-events: none; }
+.video-state-overlay > span { max-width: 100%; padding: 8px 12px; border-radius: 7px; background: rgba(0, 0, 0, 0.78); font-size: 13px; }
+.video-state-overlay .play-blocked-overlay-btn { position: static; transform: none; pointer-events: auto; }
 .prejoin-container { display: flex; justify-content: center; align-items: center; width: 100%; margin: 20px 0; }
 .prejoin-card { width: 100%; max-width: 580px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 24px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2); }
 .prejoin-header h2 { margin: 0 0 6px; }
@@ -887,6 +890,9 @@ html[data-theme="light"] .notification-type-tag,
 .prejoin-alert { padding: 10px 14px; background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 8px; color: #f87171; font-size: 13px; margin-bottom: 16px; }
 .prejoin-preview-box { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #05070c; border-radius: 10px; overflow: hidden; margin-bottom: 20px; }
 .prejoin-video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.prejoin-video-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; color: #fff; text-align: center; pointer-events: none; }
+.prejoin-video-state > span { max-width: 100%; padding: 8px 12px; border-radius: 7px; background: rgba(0, 0, 0, 0.78); font-size: 13px; }
+.prejoin-video-state > button { padding: 8px 16px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; cursor: pointer; pointer-events: auto; }
 .prejoin-avatar-box { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; background: linear-gradient(135deg, #1e293b, #0f172a); }
 .prejoin-avatar { width: 80px; height: 80px; font-size: 28px; }
 .prejoin-camera-state-text { font-size: 13px; color: var(--muted); }

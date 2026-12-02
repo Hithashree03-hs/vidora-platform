@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { API_BASE_URL, apiFetch } from "../services/api";
 import { getExpiredIncomingFileIds, isCompleteIncomingFile, retainRecentSharedFiles, validateSharedFileMetadata } from "./callFileTransfer";
-import { attachVideoStream, getLocalTrackEnabled, getMediaAccessError, setLocalTrackEnabled, stopMediaStream } from "./callMedia";
+import { getLocalTrackEnabled, getMediaAccessError, mergeRemoteMediaTracks, removeRemoteMediaTrack, setLocalTrackEnabled, stopMediaStream, waitForVideoTrackFrame } from "./callMedia";
 import {
   claimP2PCameraRecoveryAttempt,
   createAndSendOffer,
@@ -21,13 +21,20 @@ import { createAudioActivityMonitor } from "./callSpeaking";
 import { getSafeIceServers, hasTurnRelay } from "./callIceConfiguration";
 import {
   acquireCameraTrackWithLockRecovery,
+  CameraOperationCancelledError,
+  CameraOperationRegistry,
   CameraSwitchError,
   canSwitchCameraFacing,
   enumerateCallDevices,
   inferCameraFacingMode,
+  isUsableCameraTrack,
+  getCameraTrackVerification,
   replaceOutgoingVideoTrackAcrossPeers,
   selectNextCameraForFacing,
+  waitForCameraTrackReady,
   VideoTrackReplacementError,
+  type CameraOperation,
+  type CameraTrackVerification,
   type AvailableDevices,
 } from "./callDeviceSelection";
 import { LiveKitCallSession } from "./livekitCallClient";
@@ -45,7 +52,7 @@ import {
   parseMeetingInvite,
   readMeetingEncryptionKey,
 } from "./callEncryption";
-import { ParticipantVideoGrid, type GridParticipant, type FloatingReaction } from "./ParticipantVideoGrid";
+import { ParticipantVideoGrid, type GridParticipant, type FloatingReaction, type ParticipantVideoState } from "./ParticipantVideoGrid";
 import { PreJoinPreview, type PreJoinSettings } from "./PreJoinPreview";
 
 type Participant = { userId: string; name: string; joinedAt: string; handRaised: boolean; muted: boolean; cameraOff: boolean };
@@ -86,6 +93,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const [callProvider, setCallProvider] = useState<"livekit" | "p2p">("p2p");
   const [localMicrophoneEnabled, setLocalMicrophoneEnabled] = useState(true);
   const [localCameraEnabled, setLocalCameraEnabled] = useState(true);
+  const [, setLocalVideoState] = useState<ParticipantVideoState>("inactive");
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -115,6 +123,13 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const [uploadingFile, setUploadingFile] = useState<boolean>(false);
   const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
 
+  const handleLocalVideoStateChange = useCallback((state: ParticipantVideoState) => {
+    setLocalVideoState(state);
+    if (state === "waiting") setNotice("Camera enabled; waiting for video frames.");
+    else if (state === "rendering") setNotice("Camera video is live.");
+    else if (state === "unavailable") setNotice("Camera is enabled, but video frames are not arriving. Retry the camera preview.");
+  }, []);
+
   // Device switching states
   const [availableDevices, setAvailableDevices] = useState<AvailableDevices>({ audioInputs: [], videoInputs: [], audioOutputs: [] });
   const [activeCameraId, setActiveCameraId] = useState<string>("");
@@ -130,7 +145,6 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const participantChatBlocked = isParticipantFeatureBlocked(Boolean(meeting?.chatRestricted), isCallModerator);
   const participantScreenSharingBlocked = isParticipantFeatureBlocked(Boolean(meeting?.screenSharingRestricted), isCallModerator);
 
-  const localVideo = useRef<HTMLVideoElement>(null);
   const peerConnections = useRef(new Map<string, RTCPeerConnection>());
   const dataChannels = useRef(new Map<string, RTCDataChannel>());
   const incomingFiles = useRef(new Map<string, IncomingFile>());
@@ -155,14 +169,31 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const pendingP2pDisallowDeviceIdRef = useRef<string | undefined>(undefined);
   const pendingP2pSourceFacingRef = useRef<"user" | "environment" | null>(null);
   const cameraSwitchBusyRef = useRef(false);
+  const cameraOperationsRef = useRef(new CameraOperationRegistry());
+  const cameraVerificationRef = useRef<CameraTrackVerification | null>(null);
   const p2pCameraRecoveryAttemptedRef = useRef(false);
+
+  const beginCameraOperation = (roomId: string): CameraOperation | null => {
+    const operation = cameraOperationsRef.current.begin(roomId);
+    if (operation) cameraSwitchBusyRef.current = true;
+    return operation;
+  };
+  const isCameraOperationCurrent = (operation: CameraOperation) => cameraOperationsRef.current.isCurrent(operation);
+  const finishCameraOperation = (operation: CameraOperation) => {
+    if (cameraOperationsRef.current.finish(operation)) cameraSwitchBusyRef.current = false;
+  };
 
   const syncSelectedCameraState = (
     track: MediaStreamTrack | null,
     fallbackFacing?: "user" | "environment",
     fallbackDeviceId?: string,
   ) => {
-    const settings = track?.getSettings?.() ?? {};
+    let settings: MediaTrackSettings = {};
+    try {
+      settings = track?.getSettings?.() ?? {};
+    } catch {
+      settings = {};
+    }
     const deviceId = typeof settings.deviceId === "string" && settings.deviceId ? settings.deviceId : fallbackDeviceId;
     if (deviceId) setActiveCameraId(deviceId);
 
@@ -172,12 +203,13 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (detectedFacing) setCameraFacing(detectedFacing);
   };
 
-  const refreshLiveKitLocalStream = () => {
+  const refreshLiveKitLocalStream = (cameraMustBeAvailable = false) => {
     const stream = livekitSessionRef.current?.getLocalMediaStream() ?? null;
     localStreamRef.current = stream;
     setLocalStream(stream);
     const activeVideo = livekitSessionRef.current?.getActiveVideoTrack() ?? null;
     if (activeVideo) syncSelectedCameraState(activeVideo);
+    else if (cameraMustBeAvailable) setLocalCameraEnabled(false);
   };
 
   const clearIncomingFile = (id: string) => {
@@ -247,19 +279,6 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
     };
   }, [activeCameraId, activeMicId]);
-
-  useEffect(() => {
-    if (!meeting?.id || !localStream) return;
-    let active = true;
-    const element = localVideo.current;
-    void attachVideoStream(element, localStream).then((started) => {
-      if (active && localStream && !started) setError("Camera is active, but the local preview could not start. Leave and rejoin the call to retry.");
-    });
-    return () => {
-      active = false;
-      if (element?.srcObject === localStream) element.srcObject = null;
-    };
-  }, [localStream, meeting?.id]);
 
   useEffect(() => {
     if (!meeting) return;
@@ -418,8 +437,23 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       });
     };
     peer.ontrack = (event) => {
-      const stream = event.streams[0] ?? new MediaStream([event.track]);
-      setRemoteStreams((current) => ({ ...current, [remoteUserId]: stream }));
+      if (peerConnections.current.get(remoteUserId) !== peer) return;
+      setRemoteStreams((current) => {
+        const stream = mergeRemoteMediaTracks(current[remoteUserId] ?? null, event.streams, event.track);
+        return stream ? { ...current, [remoteUserId]: stream } : current;
+      });
+      event.track.addEventListener("ended", () => {
+        if (peerConnections.current.get(remoteUserId) !== peer) return;
+        setRemoteStreams((current) => {
+          const stream = removeRemoteMediaTrack(current[remoteUserId] ?? null, event.track);
+          if (!stream) {
+            const next = { ...current };
+            delete next[remoteUserId];
+            return next;
+          }
+          return { ...current, [remoteUserId]: stream };
+        });
+      }, { once: true });
     };
     peer.onconnectionstatechange = () => {
       if (peerConnections.current.get(remoteUserId) !== peer) return;
@@ -465,8 +499,25 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       throw new Error(getMediaAccessError(cause));
     }
     localStreamRef.current = stream;
+    let initialVideoTrack: MediaStreamTrack | null = stream.getVideoTracks()[0] ?? null;
+    if (settings?.cameraEnabled !== false) {
+      const cameraReady = await waitForCameraTrackReady(initialVideoTrack);
+      const frameReady = cameraReady && initialVideoTrack
+        ? await waitForVideoTrackFrame(initialVideoTrack)
+        : false;
+      if (!frameReady) {
+        if (initialVideoTrack && initialVideoTrack.readyState !== "ended") initialVideoTrack.stop();
+        if (initialVideoTrack) stream.removeTrack(initialVideoTrack);
+        initialVideoTrack = null;
+        setLocalCameraEnabled(false);
+        setError("Camera access succeeded, but the camera did not produce video frames. Continue without video or turn the camera on again to retry.");
+      } else {
+        setLocalCameraEnabled(true);
+      }
+    } else {
+      setLocalCameraEnabled(false);
+    }
     setLocalStream(stream);
-    const initialVideoTrack = stream.getVideoTracks()[0] ?? null;
     syncSelectedCameraState(initialVideoTrack, cameraFacing, settings?.videoDeviceId);
     const initialAudioDeviceId = stream.getAudioTracks()[0]?.getSettings?.().deviceId ?? settings?.audioDeviceId;
     if (initialAudioDeviceId) setActiveMicId(initialAudioDeviceId);
@@ -580,6 +631,23 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
             encryptionKey,
           });
 
+          if (settings?.cameraEnabled !== false) {
+            const initialCameraTrack = session.getActiveVideoTrack();
+            const cameraReady = await waitForCameraTrackReady(initialCameraTrack);
+            const frameReady = cameraReady && initialCameraTrack
+              ? await waitForVideoTrackFrame(initialCameraTrack)
+              : false;
+            if (!frameReady) {
+              await session.setCameraEnabled(false);
+              setLocalCameraEnabled(false);
+              setError("Camera access succeeded, but the camera did not produce video frames. Continue without video or turn the camera on again to retry.");
+            } else {
+              setLocalCameraEnabled(true);
+            }
+          } else {
+            setLocalCameraEnabled(false);
+          }
+
           livekitSessionRef.current = session;
           callProviderRef.current = "livekit";
           setCallProvider("livekit");
@@ -647,6 +715,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           maxParticipants: meetingType === "ONE_TO_ONE" ? 2 : 50,
         }),
       }) as { data: Meeting };
+      cameraOperationsRef.current.activateSession(response.data.id);
+      cameraVerificationRef.current = null;
       setMeetingEncryptionKey(encryptionKey);
 
       resetSignalCursor(response.data.signalCursor ?? 0);
@@ -681,6 +751,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     setBusy(true); setError(""); setNotice("");
     try {
       const response = await apiFetch(`/calls/${encodeURIComponent(meetingCode.trim())}/join`, token, { method: "POST" }) as { data: Meeting };
+      cameraOperationsRef.current.activateSession(response.data.id);
+      cameraVerificationRef.current = null;
       const encryptionKey = readMeetingEncryptionKey(window.location.hash) ?? meetingEncryptionKey;
       setMeetingEncryptionKey(encryptionKey);
 
@@ -1051,6 +1123,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     void (async () => {
       try {
         const response = await apiFetch(`/calls/${encodeURIComponent(saved.id)}/join`, token, { method: "POST" }) as { data: Meeting };
+        cameraOperationsRef.current.activateSession(response.data.id);
+        cameraVerificationRef.current = null;
         resetSignalCursor(response.data.signalCursor ?? 0);
         setMeeting(response.data);
         setMessages(await revealChatHistory(response.data.chat ?? [], encryptionKey));
@@ -1066,6 +1140,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   }, []);
 
   useEffect(() => () => {
+    cameraOperationsRef.current.invalidate();
+    cameraSwitchBusyRef.current = false;
     displayStreamRef.current?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
     displayStreamRef.current = null;
     stopMediaStream(localStreamRef.current);
@@ -1086,6 +1162,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   }, []);
 
   const leaveLocal = async (notify = true, exitMessage = "") => {
+    cameraOperationsRef.current.invalidate();
+    cameraSwitchBusyRef.current = false;
+    cameraVerificationRef.current = null;
     if (socketRef.current) {
       socketRef.current.close();
       socketRef.current = null;
@@ -1112,7 +1191,6 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     pendingP2pDisallowDeviceIdRef.current = undefined;
     pendingP2pSourceFacingRef.current = null;
     setP2PCameraRecoveryRequired(false);
-    cameraSwitchBusyRef.current = false;
     setCameraFacing("user");
     setActiveCameraId("");
     setActiveMicId("");
@@ -1239,21 +1317,36 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       fallbackFacing?: "user" | "environment";
       fallbackDeviceId?: string;
       enabled: boolean;
+      operation: CameraOperation;
     },
   ): Promise<boolean> => {
     const currentTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
     try {
-      const { nextTrack, previousTrackStopped } = await acquireCameraTrackWithLockRecovery({
+      const { nextTrack, previousTrackStopped, verification } = await acquireCameraTrackWithLockRecovery({
         constraintsList,
         currentTrack,
         disallowSameDeviceId: options.disallowSameDeviceId,
         allowSameDeviceIdIfFacingModeMatches: options.allowSameDeviceIdIfFacingModeMatches,
         restoreConstraints: options.restoreConstraints,
+        signal: options.operation.signal,
       });
+      if (!isCameraOperationCurrent(options.operation)) {
+        if (nextTrack.readyState !== "ended") nextTrack.stop();
+        return false;
+      }
+      cameraVerificationRef.current = verification;
       nextTrack.enabled = options.enabled;
       try {
-        await replaceOutgoingVideoTrackAcrossPeers(peerConnections.current.values(), nextTrack, currentTrack);
+        await replaceOutgoingVideoTrackAcrossPeers(peerConnections.current.values(), nextTrack, currentTrack, options.operation.signal);
+        if (!isCameraOperationCurrent(options.operation)) {
+          if (nextTrack.readyState !== "ended") nextTrack.stop();
+          return false;
+        }
       } catch (replaceError) {
+        if (!isCameraOperationCurrent(options.operation)) {
+          if (nextTrack.readyState !== "ended") nextTrack.stop();
+          return false;
+        }
         if (replaceError instanceof VideoTrackReplacementError) {
           if (replaceError.recoveryRequired) {
             markP2PCameraRecoveryRequired([nextTrack, currentTrack]);
@@ -1272,7 +1365,15 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
             let restoreStream: MediaStream | null = null;
             try {
               restoreStream = await navigator.mediaDevices.getUserMedia({ video: options.restoreConstraints, audio: false });
-              restoredTrack = restoreStream.getVideoTracks()[0] ?? null;
+              if (!isCameraOperationCurrent(options.operation)) {
+                stopMediaStream(restoreStream);
+                return false;
+              }
+              const candidateTrack = restoreStream.getVideoTracks()[0] ?? null;
+              restoredTrack = isUsableCameraTrack(candidateTrack, options.restoreConstraints) &&
+                await waitForCameraTrackReady(candidateTrack, undefined, options.operation.signal)
+                ? candidateTrack
+                : null;
               for (const track of restoreStream.getTracks()) {
                 if (track !== restoredTrack && track.readyState !== "ended") track.stop();
               }
@@ -1287,6 +1388,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         }
         throw replaceError;
       }
+      if (!isCameraOperationCurrent(options.operation)) {
+        if (nextTrack.readyState !== "ended") nextTrack.stop();
+        return false;
+      }
       if (currentTrack && currentTrack !== nextTrack && currentTrack.readyState !== "ended") {
         currentTrack.stop();
       }
@@ -1299,6 +1404,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       pendingP2pSourceFacingRef.current = null;
       return true;
     } catch (cause) {
+      if (!isCameraOperationCurrent(options.operation)) {
+        if (cause instanceof CameraSwitchError && cause.restoredTrack && cause.restoredTrack.readyState !== "ended") cause.restoredTrack.stop();
+        return false;
+      }
       if (cause instanceof CameraSwitchError && cause.previousTrackStopped) {
         if (cause.restoredTrack) {
           cause.restoredTrack.enabled = options.enabled;
@@ -1307,8 +1416,17 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
               peerConnections.current.values(),
               cause.restoredTrack,
               null,
+              options.operation.signal,
             );
+            if (!isCameraOperationCurrent(options.operation)) {
+              if (cause.restoredTrack.readyState !== "ended") cause.restoredTrack.stop();
+              return false;
+            }
           } catch (replaceError) {
+            if (!isCameraOperationCurrent(options.operation)) {
+              if (cause.restoredTrack.readyState !== "ended") cause.restoredTrack.stop();
+              return false;
+            }
             if (replaceError instanceof VideoTrackReplacementError && replaceError.recoveryRequired) {
               markP2PCameraRecoveryRequired([cause.restoredTrack, currentTrack]);
               return false;
@@ -1325,6 +1443,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           const restoredStream = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), cause.restoredTrack]);
           localStreamRef.current = restoredStream;
           setLocalStream(restoredStream);
+          cameraVerificationRef.current = getCameraTrackVerification(cause.restoredTrack, options.restoreConstraints, true);
           syncSelectedCameraState(cause.restoredTrack);
         } else {
           try {
@@ -1332,8 +1451,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
               peerConnections.current.values(),
               null,
               currentTrack,
+              options.operation.signal,
             );
           } catch (replaceError) {
+            if (!isCameraOperationCurrent(options.operation)) return false;
             if (replaceError instanceof VideoTrackReplacementError && replaceError.recoveryRequired) {
               markP2PCameraRecoveryRequired([currentTrack]);
               return false;
@@ -1342,13 +1463,16 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           markP2PCameraOffAfterTrackFailure([currentTrack]);
         }
       }
+      if (!isCameraOperationCurrent(options.operation)) return false;
       const rawCause = cause instanceof CameraSwitchError ? ((cause as Error & { cause?: unknown }).cause ?? cause) : cause;
+      if (rawCause instanceof CameraOperationCancelledError || options.operation.signal.aborted) return false;
       setError(getMediaAccessError(rawCause));
       return false;
     }
   };
 
   const toggleMedia = async (kind: "audio" | "video") => {
+    if (kind === "video" && cameraSwitchBusyRef.current) return;
     setError("");
     const session = livekitSessionRef.current;
     const currentEnabled = session
@@ -1366,19 +1490,42 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         ? await session.setMicrophoneEnabled(targetEnabled)
         : await session.setCameraEnabled(targetEnabled);
     } else if (kind === "video" && targetEnabled && pendingP2pCameraSwitchRef.current && !sharing) {
+      if (!meeting) return;
+      const operation = beginCameraOperation(meeting.id);
+      if (!operation) return;
       const disallowSameDeviceId = !activeCameraId ? pendingP2pDisallowDeviceIdRef.current : undefined;
       const targetConstraints: MediaTrackConstraints[] = activeCameraId
         ? [{ deviceId: { exact: activeCameraId } }, { facingMode: { exact: cameraFacing } }, { facingMode: { ideal: cameraFacing } }]
         : [{ facingMode: { exact: cameraFacing } }, { facingMode: { ideal: cameraFacing } }];
-      applied = await applyP2pCameraReplacement(targetConstraints, {
-        disallowSameDeviceId,
-        allowSameDeviceIdIfFacingModeMatches: cameraFacing,
-        fallbackFacing: cameraFacing,
-        fallbackDeviceId: activeCameraId || undefined,
-        enabled: true,
-      });
+      try {
+        applied = await applyP2pCameraReplacement(targetConstraints, {
+          disallowSameDeviceId,
+          allowSameDeviceIdIfFacingModeMatches: cameraFacing,
+          fallbackFacing: cameraFacing,
+          fallbackDeviceId: activeCameraId || undefined,
+          enabled: true,
+          operation,
+        });
+        if (!isCameraOperationCurrent(operation)) return;
+      } finally {
+        finishCameraOperation(operation);
+      }
     } else {
       applied = setLocalTrackEnabled(localStreamRef.current, kind, targetEnabled);
+    }
+    if (kind === "video" && targetEnabled && applied) {
+      const cameraTrack = session
+        ? session.getActiveVideoTrack()
+        : (localStreamRef.current?.getVideoTracks()[0] ?? null);
+      const cameraReady = await waitForCameraTrackReady(cameraTrack);
+      const frameReady = cameraReady && cameraTrack ? await waitForVideoTrackFrame(cameraTrack) : false;
+      if (!frameReady) {
+        if (session) await session.setCameraEnabled(false);
+        else if (cameraTrack && cameraTrack.readyState === "live") cameraTrack.enabled = false;
+        setLocalCameraEnabled(false);
+        setError("Camera is enabled, but no video frames are arriving. The camera was turned off; retry the camera preview to recover.");
+        return;
+      }
     }
     if (!applied) {
       setError((prev) => prev || `Could not ${targetEnabled ? "enable" : "disable"} the ${kind === "audio" ? "microphone" : "camera"}. Check device permissions and try again.`);
@@ -1401,7 +1548,11 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         body: JSON.stringify(patch),
       }) as { data: Participant };
       setMeeting((current) => current ? { ...current, participants: current.participants.map((item) => item.userId === userId ? response.data : item) } : current);
-      setNotice(kind === "audio" ? (targetEnabled ? "Microphone on." : "Microphone muted.") : (targetEnabled ? "Camera on." : "Camera off."));
+      setNotice(kind === "audio"
+        ? (targetEnabled ? "Microphone on." : "Microphone muted.")
+        : (targetEnabled && cameraVerificationRef.current === "unverified"
+          ? "Camera enabled, but this browser could not confirm the selected camera. Waiting for video frames."
+          : targetEnabled ? "Camera enabled. Waiting for video frames." : "Camera off."));
     } catch (cause) {
       setError(`${cause instanceof Error ? cause.message : "Could not sync the device state."} Your ${kind === "audio" ? "microphone" : "camera"} was changed locally.`);
     }
@@ -1417,51 +1568,71 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     const selectedOption = availableDevices.videoInputs.find((item) => item.deviceId === deviceId);
     const inferredFacing = inferCameraFacingMode(selectedOption?.label);
     const livekitSession = livekitSessionRef.current;
+    const operation = beginCameraOperation(meeting.id);
+    if (!operation) return;
 
-    if (!localCameraEnabled) {
-      if (livekitSession) {
-        const switched = await livekitSession.switchCamera(deviceId, inferredFacing);
-        if (!switched) return;
-      } else {
-        pendingP2pCameraSwitchRef.current = true;
-        pendingP2pDisallowDeviceIdRef.current = undefined;
-        pendingP2pSourceFacingRef.current = null;
-      }
-      setActiveCameraId(deviceId);
-      if (inferredFacing) setCameraFacing(inferredFacing);
-      setError("");
-      setNotice("Camera selection saved for when you turn video back on.");
-      return;
-    }
-
-    cameraSwitchBusyRef.current = true;
     try {
+      if (!localCameraEnabled) {
+        if (livekitSession) {
+          const switched = await livekitSession.switchCamera(deviceId, inferredFacing, operation.signal);
+          if (!isCameraOperationCurrent(operation)) return;
+          if (!switched) {
+            return;
+          }
+        } else {
+          pendingP2pCameraSwitchRef.current = true;
+          pendingP2pDisallowDeviceIdRef.current = undefined;
+          pendingP2pSourceFacingRef.current = null;
+        }
+        if (!isCameraOperationCurrent(operation)) return;
+        setActiveCameraId(deviceId);
+        if (inferredFacing) setCameraFacing(inferredFacing);
+        setError("");
+        setNotice("Camera selection saved for when you turn video back on.");
+        return;
+      }
+
       if (livekitSession) {
-        const switched = await livekitSession.switchCamera(deviceId, inferredFacing);
+        const switched = await livekitSession.switchCamera(deviceId, inferredFacing, operation.signal);
+        if (!isCameraOperationCurrent(operation)) return;
         if (switched) {
+          cameraVerificationRef.current = livekitSession.getCameraVerification();
           setActiveCameraId(deviceId);
           if (inferredFacing) setCameraFacing(inferredFacing);
           refreshLiveKitLocalStream();
           setError("");
-          setNotice("Camera switched.");
+          setNotice(cameraVerificationRef.current === "unverified"
+            ? "Camera selection changed, but this browser could not confirm it. Waiting for video frames."
+            : "Camera switch applied. Waiting for video frames.");
+        } else {
+          refreshLiveKitLocalStream(true);
         }
         return;
       }
 
       const previousTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
       const previousDeviceId = previousTrack?.getSettings?.().deviceId || activeCameraId || undefined;
-      const switched = await applyP2pCameraReplacement([{ deviceId: { exact: deviceId } }], {
+      const deviceConstraints: MediaTrackConstraints[] = [{
+        deviceId: { exact: deviceId },
+        ...(inferredFacing ? { facingMode: { ideal: inferredFacing } } : {}),
+      }];
+      if (inferredFacing) deviceConstraints.push({ facingMode: { exact: inferredFacing } });
+      const switched = await applyP2pCameraReplacement(deviceConstraints, {
         restoreConstraints: previousDeviceId ? { deviceId: { exact: previousDeviceId } } : { facingMode: { ideal: cameraFacing } },
         fallbackFacing: inferredFacing ?? cameraFacing,
         fallbackDeviceId: deviceId,
         enabled: true,
+        operation,
       });
+      if (!isCameraOperationCurrent(operation)) return;
       if (switched) {
         setError("");
-        setNotice("Camera switched.");
+        setNotice(cameraVerificationRef.current === "unverified"
+          ? "Camera selection changed, but this browser could not confirm it. Waiting for video frames."
+          : "Camera switch applied. Waiting for video frames.");
       }
     } finally {
-      cameraSwitchBusyRef.current = false;
+      finishCameraOperation(operation);
     }
   };
 
@@ -1514,9 +1685,11 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       return;
     }
 
-    cameraSwitchBusyRef.current = true;
+    const operation = beginCameraOperation(meeting.id);
+    if (!operation) return;
     try {
       const freshDevices = await enumerateCallDevices();
+      if (!isCameraOperationCurrent(operation)) return;
       if (freshDevices.videoInputs.length > 0 || freshDevices.audioInputs.length > 0) {
         setAvailableDevices(freshDevices);
       }
@@ -1531,13 +1704,23 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         return;
       }
 
-      const nextFacing = cameraFacing === "user" ? "environment" : "user";
-      const currentDeviceId = currentTrack?.getSettings?.().deviceId || activeCameraId || undefined;
+      let currentSettings: MediaTrackSettings | undefined;
+      try {
+        currentSettings = currentTrack?.getSettings?.();
+      } catch {
+        currentSettings = undefined;
+      }
+      const currentFacing = currentSettings?.facingMode === "user" || currentSettings?.facingMode === "environment"
+        ? currentSettings.facingMode
+        : inferCameraFacingMode(currentTrack?.label) ?? cameraFacing;
+      const nextFacing = currentFacing === "user" ? "environment" : "user";
+      const currentDeviceId = currentSettings?.deviceId || activeCameraId || undefined;
       const targetDevice = selectNextCameraForFacing(videoInputs, currentDeviceId, nextFacing);
 
       if (!localCameraEnabled) {
         if (livekitSession) {
-          const switched = await livekitSession.switchCameraFacingMode(nextFacing, targetDevice?.deviceId);
+          const switched = await livekitSession.switchCameraFacingMode(nextFacing, targetDevice?.deviceId, operation.signal);
+          if (!isCameraOperationCurrent(operation)) return;
           if (!switched) {
             setError("Could not update camera preference. Check whether another camera is available.");
             return;
@@ -1566,21 +1749,29 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }
 
       if (livekitSession) {
-        const switched = await livekitSession.switchCameraFacingMode(nextFacing, targetDevice?.deviceId);
+        const switched = await livekitSession.switchCameraFacingMode(nextFacing, targetDevice?.deviceId, operation.signal);
+        if (!isCameraOperationCurrent(operation)) return;
         if (!switched) {
           setError("Could not switch camera. Check permissions or whether another camera is available.");
+          refreshLiveKitLocalStream(true);
           return;
         }
+        cameraVerificationRef.current = livekitSession.getCameraVerification();
         setCameraFacing(nextFacing);
         if (targetDevice?.deviceId) setActiveCameraId(targetDevice.deviceId);
         refreshLiveKitLocalStream();
         setError("");
-        setNotice("Camera switched.");
+        setNotice(cameraVerificationRef.current === "unverified"
+          ? "Camera selection changed, but this browser could not confirm it. Waiting for video frames."
+          : "Camera switch applied. Waiting for video frames.");
         return;
       }
 
       const constraintsList: MediaTrackConstraints[] = targetDevice?.deviceId
-        ? [{ deviceId: { exact: targetDevice.deviceId } }, { facingMode: { exact: nextFacing } }]
+        ? [
+            { deviceId: { exact: targetDevice.deviceId }, facingMode: { ideal: nextFacing } },
+            { facingMode: { exact: nextFacing } },
+          ]
         : videoInputs.length === 0
           ? [{ facingMode: { exact: nextFacing } }, { facingMode: { ideal: nextFacing } }]
           : [{ facingMode: { exact: nextFacing } }];
@@ -1588,17 +1779,21 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       const switched = await applyP2pCameraReplacement(constraintsList, {
         disallowSameDeviceId: targetDevice?.deviceId ? undefined : currentDeviceId,
         allowSameDeviceIdIfFacingModeMatches: targetDevice?.deviceId ? undefined : nextFacing,
-        restoreConstraints: currentDeviceId ? { deviceId: { exact: currentDeviceId } } : { facingMode: { ideal: cameraFacing } },
+        restoreConstraints: currentDeviceId ? { deviceId: { exact: currentDeviceId } } : { facingMode: { ideal: currentFacing } },
         fallbackFacing: nextFacing,
         fallbackDeviceId: targetDevice?.deviceId,
         enabled: true,
+        operation,
       });
+      if (!isCameraOperationCurrent(operation)) return;
       if (switched) {
         setError("");
-        setNotice("Camera switched.");
+        setNotice(cameraVerificationRef.current === "unverified"
+          ? "Camera selection changed, but this browser could not confirm it. Waiting for video frames."
+          : "Camera switch applied. Waiting for video frames.");
       }
     } finally {
-      cameraSwitchBusyRef.current = false;
+      finishCameraOperation(operation);
     }
   };
 
@@ -1632,10 +1827,6 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }
       if (displayStreamRef.current === screen) displayStreamRef.current = null;
       screen.getTracks().forEach((track) => { track.onended = null; track.stop(); });
-      if (localVideo.current && localStreamRef.current) {
-        const previewStarted = await attachVideoStream(localVideo.current, localStreamRef.current);
-        if (!previewStarted) setError("Camera is active, but its local preview could not restart.");
-      }
     }
 
     setSharing(false);
@@ -1663,7 +1854,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   };
 
   const shareScreen = async () => {
-    if (!meeting) return;
+    if (!meeting || cameraSwitchBusyRef.current) return;
     if (participantScreenSharingBlocked) { setError("The host has disabled participant screen sharing in this meeting."); return; }
 
     if (livekitSessionRef.current) {
@@ -1693,9 +1884,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       await replaceOutgoingVideoTrackAcrossPeers(peerConnections.current.values(), screenTrack, camera);
       setSharing(true);
       screenTrack.onended = () => { void stopScreenShare(screen!); };
-      const previewStarted = await attachVideoStream(localVideo.current, screen);
-      if (!previewStarted) setError("Screen sharing started, but its local preview could not play.");
-      else { setError(""); setNotice("Screen sharing started."); }
+      setError("");
+      setNotice("Screen sharing started.");
     } catch (cause) {
       if (cause instanceof VideoTrackReplacementError && cause.recoveryRequired) {
         setSharing(true);
@@ -1950,6 +2140,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           userId,
           name: userName,
           stream: localDisplayStream,
+          onVideoStateChange: sharing ? undefined : handleLocalVideoStateChange,
           isLocal: true,
           isMuted: !localMicrophoneEnabled,
           isCameraOff: !localCameraEnabled && !sharing,

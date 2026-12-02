@@ -18,16 +18,144 @@ export function getMediaAccessError(cause: unknown): string {
 export async function attachVideoStream(
   element: HTMLVideoElement | null,
   stream: MediaStream | null,
+  options: { signal?: AbortSignal; firstFrameTimeoutMs?: number } = {},
 ): Promise<boolean> {
   if (!element) return false;
+  const requiresFreshFrame = element.srcObject !== stream;
   element.srcObject = stream;
   if (!stream) return true;
+  if (options.signal?.aborted) return false;
   try {
     await element.play();
-    return true;
+    if (options.signal?.aborted) return false;
+    return await waitForRenderedVideoFrame(element, options.firstFrameTimeoutMs, options.signal, requiresFreshFrame);
   } catch {
     return false;
   }
+}
+
+/** Build a fresh aggregate stream when WebRTC delivers streamless track events. */
+export function mergeRemoteMediaTracks(
+  current: MediaStream | null,
+  incomingStreams: readonly MediaStream[] = [],
+  incomingTrack?: MediaStreamTrack | null,
+): MediaStream | null {
+  const tracksByKind = new Map<string, MediaStreamTrack>();
+  const addTrack = (track: MediaStreamTrack, replaceKind: boolean) => {
+    if (track.readyState === "ended") return;
+    if (!replaceKind && [...tracksByKind.values()].some((existing) => existing.id === track.id)) return;
+    tracksByKind.set(track.kind, track);
+  };
+
+  current?.getTracks().forEach((track) => addTrack(track, false));
+  incomingStreams.forEach((stream) => stream.getTracks().forEach((track) => addTrack(track, true)));
+  if (incomingTrack) addTrack(incomingTrack, true);
+
+  const tracks = [...tracksByKind.values()];
+  return tracks.length > 0 ? new MediaStream(tracks) : null;
+}
+
+export function removeRemoteMediaTrack(
+  current: MediaStream | null,
+  trackToRemove: MediaStreamTrack,
+): MediaStream | null {
+  if (!current) return null;
+  const remaining = current.getTracks().filter((track) => track !== trackToRemove && track.readyState !== "ended");
+  return remaining.length > 0 ? new MediaStream(remaining) : null;
+}
+
+/** Verify that an acquired camera produces a decoded frame before replacing a working camera. */
+export async function waitForVideoTrackFrame(
+  track: MediaStreamTrack,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<boolean> {
+  if (track.kind !== "video" || track.readyState !== "live" || track.enabled !== true || track.muted === true) return false;
+  if (options.signal?.aborted) return false;
+  // Server-side and unit-test environments have no media element to decode with.
+  if (typeof document === "undefined" || typeof MediaStream === "undefined") return track.muted === false;
+
+  const video = document.createElement("video");
+  video.autoplay = true;
+  video.muted = true;
+  video.playsInline = true;
+  video.style.position = "fixed";
+  video.style.left = "-10000px";
+  video.style.top = "0";
+  video.style.width = "2px";
+  video.style.height = "2px";
+  video.style.opacity = "0";
+  const stream = new MediaStream([track]);
+  try {
+    (document.body ?? document.documentElement).appendChild(video);
+    return await attachVideoStream(video, stream, {
+      signal: options.signal,
+      firstFrameTimeoutMs: options.timeoutMs,
+    });
+  } catch {
+    return false;
+  } finally {
+    video.pause();
+    video.srcObject = null;
+    video.remove();
+  }
+}
+
+export const VIDEO_FIRST_FRAME_TIMEOUT_MS = 3_000;
+
+/** Wait for a decoded frame, bounded in time and cancellable when a tile unmounts. */
+export function waitForRenderedVideoFrame(
+  element: HTMLVideoElement,
+  timeoutMs = VIDEO_FIRST_FRAME_TIMEOUT_MS,
+  signal?: AbortSignal,
+  requireFreshFrame = false,
+): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  const hasVideoDimensions = () => element.videoWidth > 0 && element.videoHeight > 0;
+  const hasCurrentFrame = () => element.readyState >= 2 && hasVideoDimensions();
+
+  if (!requireFreshFrame && typeof element.requestVideoFrameCallback !== "function" && hasCurrentFrame()) {
+    return Promise.resolve(true);
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let frameCallbackId: number | null = null;
+    const finish = (rendered: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      element.removeEventListener("loadeddata", onFrameEvent);
+      element.removeEventListener("playing", onFrameEvent);
+      element.removeEventListener("timeupdate", onFrameEvent);
+      signal?.removeEventListener("abort", onAbort);
+      if (frameCallbackId !== null) {
+        element.cancelVideoFrameCallback?.(frameCallbackId);
+      }
+      resolve(rendered);
+    };
+    const onFrameEvent = () => {
+      if (hasCurrentFrame()) finish(true);
+    };
+    const onAbort = () => finish(false);
+    const timeout = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+
+    element.addEventListener("loadeddata", onFrameEvent);
+    element.addEventListener("playing", onFrameEvent);
+    element.addEventListener("timeupdate", onFrameEvent);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    if (typeof element.requestVideoFrameCallback === "function") {
+      const requestFrame = () => {
+        frameCallbackId = element.requestVideoFrameCallback!((_now, metadata) => {
+          if (metadata.width > 0 && metadata.height > 0 || hasVideoDimensions()) finish(true);
+          else if (!settled) requestFrame();
+        });
+      };
+      requestFrame();
+    } else if (!requireFreshFrame) {
+      onFrameEvent();
+    }
+  });
 }
 
 export function stopMediaStream(stream: MediaStream | null): void {

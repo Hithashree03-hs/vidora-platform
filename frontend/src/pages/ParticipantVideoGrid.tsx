@@ -6,6 +6,7 @@ export type GridParticipant = {
   userId: string;
   name: string;
   stream: MediaStream | null;
+  onVideoStateChange?: (state: ParticipantVideoState) => void;
   isLocal: boolean;
   isMuted: boolean;
   isCameraOff: boolean;
@@ -24,6 +25,8 @@ export type FloatingReaction = {
   xPercent?: number;
 };
 
+export type ParticipantVideoState = "inactive" | "waiting" | "rendering" | "unavailable";
+
 export function ParticipantTile({
   participant,
   isPresenterStage = false,
@@ -32,11 +35,14 @@ export function ParticipantTile({
   isPresenterStage?: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [playBlocked, setPlayBlocked] = useState(false);
+  const previewControllerRef = useRef<AbortController | null>(null);
+  const reportedVideoStateRef = useRef<ParticipantVideoState>("inactive");
+  const [videoState, setVideoState] = useState<ParticipantVideoState>("inactive");
   const {
     userId,
     name,
     stream,
+    onVideoStateChange,
     isLocal,
     isMuted,
     isCameraOff,
@@ -52,22 +58,86 @@ export function ParticipantTile({
     let active = true;
     const element = videoRef.current;
     if (!element) return;
+    const controller = new AbortController();
+    let noTrackTimer: ReturnType<typeof setTimeout> | null = null;
+    previewControllerRef.current?.abort();
+    previewControllerRef.current = controller;
+    const videoTracks = stream?.getVideoTracks() ?? [];
+    const reportVideoState = (state: ParticipantVideoState) => {
+      if (!active) return;
+      setVideoState(state);
+      if (reportedVideoStateRef.current !== state) {
+        reportedVideoStateRef.current = state;
+        onVideoStateChange?.(state);
+      }
+    };
+    const markWaiting = () => reportVideoState("waiting");
+    const markUnavailable = () => reportVideoState("unavailable");
+    const markPlaying = () => {
+      if (active && element.readyState >= 2 && element.videoWidth > 0 && element.videoHeight > 0) {
+        reportVideoState("rendering");
+      }
+    };
+    const onTrackUnmute = () => {
+      if (stream && !isCameraOff) {
+        void attachVideoStream(element, stream, { signal: controller.signal }).then((started) => {
+          reportVideoState(started ? "rendering" : "unavailable");
+        });
+      }
+    };
+    const onStreamTrackChange = () => {
+      if (stream && !isCameraOff) {
+        reportVideoState("waiting");
+        void attachVideoStream(element, stream, { signal: controller.signal }).then((started) => {
+          reportVideoState(started ? "rendering" : "unavailable");
+        });
+      }
+    };
 
     if (stream && !isCameraOff) {
-      void attachVideoStream(element, stream).then((started) => {
-        if (active) setPlayBlocked(!started);
+      reportVideoState("waiting");
+      void attachVideoStream(element, stream, { signal: controller.signal }).then((started) => {
+        reportVideoState(started ? "rendering" : "unavailable");
+      });
+      element.addEventListener("waiting", markWaiting);
+      element.addEventListener("stalled", markWaiting);
+      element.addEventListener("playing", markPlaying);
+      element.addEventListener("loadeddata", markPlaying);
+      stream.addEventListener("addtrack", onStreamTrackChange);
+      stream.addEventListener("removetrack", onStreamTrackChange);
+      videoTracks.forEach((track) => {
+        track.addEventListener("mute", markWaiting);
+        track.addEventListener("unmute", onTrackUnmute);
+        track.addEventListener("ended", markUnavailable);
       });
     } else {
       element.srcObject = null;
+      reportVideoState(isCameraOff ? "inactive" : "waiting");
+      if (!isCameraOff) noTrackTimer = setTimeout(() => reportVideoState("unavailable"), 5_000);
     }
 
     return () => {
       active = false;
+      if (noTrackTimer !== null) clearTimeout(noTrackTimer);
+      controller.abort();
+      previewControllerRef.current?.abort();
+      previewControllerRef.current = null;
+      element.removeEventListener("waiting", markWaiting);
+      element.removeEventListener("stalled", markWaiting);
+      element.removeEventListener("playing", markPlaying);
+      element.removeEventListener("loadeddata", markPlaying);
+      stream?.removeEventListener("addtrack", onStreamTrackChange);
+      stream?.removeEventListener("removetrack", onStreamTrackChange);
+      videoTracks.forEach((track) => {
+        track.removeEventListener("mute", markWaiting);
+        track.removeEventListener("unmute", onTrackUnmute);
+        track.removeEventListener("ended", markUnavailable);
+      });
       if (element?.srcObject === stream) {
         element.srcObject = null;
       }
     };
-  }, [stream, isCameraOff]);
+  }, [stream, isCameraOff, onVideoStateChange]);
 
   const initials = getParticipantInitials(name);
 
@@ -89,7 +159,7 @@ export function ParticipantTile({
       )}
 
       {/* Avatar placeholder when camera is off */}
-      {(isCameraOff || !stream) && (
+      {isCameraOff && (
         <div className="avatar-placeholder" aria-label={`${name} camera off`}>
           <div className="avatar-circle">{initials}</div>
           <span className="avatar-name">{name}</span>
@@ -115,6 +185,38 @@ export function ParticipantTile({
         </div>
       </div>
 
+      {!isCameraOff && videoState !== "rendering" && (
+        <div className="video-state-overlay" role="status" aria-live="polite">
+          <span>{videoState === "unavailable" ? "Video isn’t arriving." : "Connecting video…"}</span>
+          {videoState === "unavailable" && stream && (
+            <button
+              type="button"
+              className="play-blocked-overlay-btn"
+              onClick={() => {
+                const element = videoRef.current;
+                if (!element || !stream) return;
+                previewControllerRef.current?.abort();
+                const controller = new AbortController();
+                previewControllerRef.current = controller;
+                setVideoState("waiting");
+                reportedVideoStateRef.current = "waiting";
+                onVideoStateChange?.("waiting");
+                void attachVideoStream(element, stream, { signal: controller.signal }).then((started) => {
+                  if (!controller.signal.aborted) {
+                    const nextState = started ? "rendering" : "unavailable";
+                    setVideoState(nextState);
+                    reportedVideoStateRef.current = nextState;
+                    onVideoStateChange?.(nextState);
+                  }
+                });
+              }}
+            >
+              {isLocal ? "Retry camera preview" : "Retry video"}
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Bottom Info Bar */}
       <div className="tile-bottom-bar">
         <span className="participant-display-name">
@@ -125,18 +227,6 @@ export function ParticipantTile({
         </span>
       </div>
 
-      {/* Autoplay blocked recovery button */}
-      {playBlocked && !isLocal && (
-        <button
-          type="button"
-          className="play-blocked-overlay-btn"
-          onClick={() => {
-            void videoRef.current?.play().then(() => setPlayBlocked(false)).catch(() => setPlayBlocked(true));
-          }}
-        >
-          ▶ Play audio & video
-        </button>
-      )}
     </article>
   );
 }

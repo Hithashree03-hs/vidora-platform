@@ -1,6 +1,7 @@
 /**
  * Device enumeration, selection, and media constraints for Video Calls
  */
+import { waitForVideoTrackFrame } from "./callMedia";
 
 export type MediaDeviceOption = {
   deviceId: string;
@@ -131,14 +132,22 @@ export function canSwitchCameraFacing(
 ): boolean {
   const distinctIds = new Set(videoInputs.map((device) => device.deviceId).filter(Boolean));
   if (distinctIds.size > 1 || videoInputs.length > 1) return true;
-  const capabilities = activeTrack && typeof activeTrack.getCapabilities === "function"
-    ? (activeTrack.getCapabilities() as { facingMode?: unknown } | undefined)
-    : undefined;
+  let capabilities: { facingMode?: unknown } | undefined;
+  try {
+    capabilities = activeTrack && typeof activeTrack.getCapabilities === "function"
+      ? activeTrack.getCapabilities() as { facingMode?: unknown } | undefined
+      : undefined;
+  } catch {
+    capabilities = undefined;
+  }
   if (Array.isArray(capabilities?.facingMode)) {
     return capabilities.facingMode.length > 1;
   }
   if (videoInputs.length === 1) return false;
-  return true;
+  // With no enumerated devices, allow the switch only when the active track
+  // explicitly advertises both directions. Unknown device state must not make
+  // single-camera desktop devices appear switchable.
+  return false;
 }
 
 export function selectNextCameraForFacing(
@@ -210,6 +219,7 @@ export async function replaceOutgoingVideoTrackAcrossPeers(
   peers: Iterable<RTCPeerConnection>,
   nextTrack: MediaStreamTrack | null,
   previousTrack: MediaStreamTrack | null,
+  signal?: AbortSignal,
 ): Promise<{ replacedSenders: RTCRtpSender[]; totalActivePeers: number }> {
   const replacedSenders: RTCRtpSender[] = [];
   const attemptedSenders: RTCRtpSender[] = [];
@@ -236,9 +246,11 @@ export async function replaceOutgoingVideoTrackAcrossPeers(
 
   try {
     for (const sender of activeVideoSenders) {
+      if (signal?.aborted) throw new CameraOperationCancelledError();
       attemptedSenders.push(sender);
       try {
         await sender.replaceTrack(nextTrack);
+        if (signal?.aborted) throw new CameraOperationCancelledError();
         replacedSenders.push(sender);
         senderOutcomes.get(sender)!.replacement = "succeeded";
       } catch (error) {
@@ -248,6 +260,9 @@ export async function replaceOutgoingVideoTrackAcrossPeers(
     }
     return { replacedSenders, totalActivePeers };
   } catch (error) {
+    // A leave closes the peer connections. Do not let an old camera operation
+    // roll tracks back into those peers while the next meeting is starting.
+    if (signal?.aborted) throw new CameraOperationCancelledError();
     const rollbackTrack = previousTrack && previousTrack.readyState !== "ended" ? previousTrack : null;
     let rollbackFailed = false;
     for (const sender of attemptedSenders) {
@@ -290,6 +305,62 @@ export async function replaceOutgoingVideoTrackAcrossPeers(
   }
 }
 
+export class CameraOperationCancelledError extends Error {
+  constructor() {
+    super("Camera operation was cancelled.");
+    this.name = "AbortError";
+  }
+}
+
+export type CameraOperation = {
+  meetingId: string;
+  signal: AbortSignal;
+  controller: AbortController;
+  session: object;
+};
+
+/** Tracks camera work against one call lifetime, including leave/rejoin of the same room. */
+export class CameraOperationRegistry {
+  private session: { meetingId: string; identity: object } | null = null;
+  private operation: CameraOperation | null = null;
+
+  public activateSession(meetingId: string): void {
+    this.invalidate();
+    this.session = { meetingId, identity: {} };
+  }
+
+  public begin(meetingId: string): CameraOperation | null {
+    if (!this.session || this.session.meetingId !== meetingId || this.operation) return null;
+    const controller = new AbortController();
+    const operation: CameraOperation = {
+      meetingId,
+      signal: controller.signal,
+      controller,
+      session: this.session.identity,
+    };
+    this.operation = operation;
+    return operation;
+  }
+
+  public isCurrent(operation: CameraOperation): boolean {
+    return this.operation === operation &&
+      this.session?.identity === operation.session &&
+      !operation.signal.aborted;
+  }
+
+  public finish(operation: CameraOperation): boolean {
+    if (this.operation !== operation) return false;
+    this.operation = null;
+    return true;
+  }
+
+  public invalidate(): void {
+    this.operation?.controller.abort();
+    this.operation = null;
+    this.session = null;
+  }
+}
+
 export function stopUnusedStreamTracks(stream: MediaStream | null, keepTrack?: MediaStreamTrack | null): void {
   if (!stream) return;
   for (const track of stream.getTracks()) {
@@ -317,19 +388,142 @@ export class CameraSwitchError extends Error {
   }
 }
 
+function requestedConstraintStrings(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (!value || typeof value !== "object") return [];
+  const parameters = value as { exact?: unknown; ideal?: unknown };
+  const requested = parameters.exact ?? parameters.ideal;
+  if (typeof requested === "string") return [requested];
+  if (Array.isArray(requested)) return requested.filter((item): item is string => typeof item === "string");
+  return [];
+}
+
+function hasExactCameraConstraint(value: unknown): boolean {
+  if (typeof value === "string") return true;
+  return Boolean(value && typeof value === "object" && "exact" in value && (value as { exact?: unknown }).exact !== undefined);
+}
+
+export function isUsableCameraTrack(track: MediaStreamTrack | null | undefined, constraints?: MediaTrackConstraints): track is MediaStreamTrack {
+  if (!track || track.kind !== "video" || track.readyState !== "live") return false;
+  if (track.enabled !== true) return false;
+  let settings: MediaTrackSettings | undefined;
+  try {
+    settings = track.getSettings?.();
+  } catch {
+    settings = undefined;
+  }
+  const expectedDeviceIds = requestedConstraintStrings(constraints?.deviceId);
+  const expectedFacingModes = requestedConstraintStrings(constraints?.facingMode);
+  if (expectedDeviceIds.length > 0 && settings?.deviceId && !expectedDeviceIds.includes(settings.deviceId)) return false;
+  if (expectedFacingModes.length > 0 && settings?.facingMode && !expectedFacingModes.includes(settings.facingMode)) return false;
+  return true;
+}
+
+export type CameraTrackVerification = "settings" | "constraint" | "unverified";
+
+/** Reports whether camera selection came from browser-reported settings or only the request. */
+export function getCameraTrackVerification(
+  track: MediaStreamTrack,
+  constraints?: MediaTrackConstraints,
+  acquisitionSucceeded = false,
+): CameraTrackVerification {
+  let settings: MediaTrackSettings | undefined;
+  try {
+    settings = track.getSettings?.();
+  } catch {
+    settings = undefined;
+  }
+  const expectedDeviceIds = requestedConstraintStrings(constraints?.deviceId);
+  const expectedFacingModes = requestedConstraintStrings(constraints?.facingMode);
+  const deviceSettingVerified = expectedDeviceIds.length === 0 ||
+    (typeof settings?.deviceId === "string" && expectedDeviceIds.includes(settings.deviceId));
+  const facingSettingVerified = expectedFacingModes.length === 0 ||
+    (typeof settings?.facingMode === "string" && expectedFacingModes.includes(settings.facingMode));
+  if ((settings?.deviceId || settings?.facingMode) && deviceSettingVerified && facingSettingVerified) return "settings";
+  if (acquisitionSucceeded && constraints && (hasExactCameraConstraint(constraints.deviceId) || hasExactCameraConstraint(constraints.facingMode))) {
+    return "constraint";
+  }
+  return "unverified";
+}
+
+export const CAMERA_TRACK_READY_TIMEOUT_MS = 4_000;
+
+/** Wait until a newly acquired camera has resumed producing video before publishing it. */
+export async function waitForCameraTrackReady(
+  track: MediaStreamTrack | null | undefined,
+  timeoutMs = CAMERA_TRACK_READY_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!isUsableCameraTrack(track)) return false;
+  if (signal?.aborted) return false;
+  if (track.muted === false) return track.readyState === "live" && track.enabled === true;
+  if (track.muted !== true) return false;
+  if (typeof track.addEventListener !== "function") return false;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ready: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      track.removeEventListener("unmute", onUnmute);
+      track.removeEventListener("ended", onEnded);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(ready);
+    };
+    const onUnmute = () => finish(
+      track.readyState === "live" && track.enabled === true && track.muted === false,
+    );
+    const onEnded = () => finish(false);
+    const onAbort = () => finish(false);
+    const timeout = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+
+    track.addEventListener("unmute", onUnmute);
+    track.addEventListener("ended", onEnded);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    // Recheck after installing listeners in case the source unmuted meanwhile.
+    if (track.readyState !== "live" || track.enabled !== true) finish(false);
+    else if (track.muted === false) finish(true);
+  });
+}
+
+function throwIfCameraOperationCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new CameraOperationCancelledError();
+}
+
+function delayWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, delayMs));
+  if (signal.aborted) return Promise.reject(new CameraOperationCancelledError());
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    const onAbort = () => {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", onAbort);
+      reject(new CameraOperationCancelledError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function acquireCameraTrackWithLockRecovery(options: {
   constraintsList: MediaTrackConstraints[];
   currentTrack: MediaStreamTrack | null;
   disallowSameDeviceId?: string;
   allowSameDeviceIdIfFacingModeMatches?: "user" | "environment";
   restoreConstraints?: MediaTrackConstraints;
-}): Promise<{ nextTrack: MediaStreamTrack; previousTrackStopped: boolean }> {
+  signal?: AbortSignal;
+  frameTimeoutMs?: number;
+}): Promise<{ nextTrack: MediaStreamTrack; previousTrackStopped: boolean; verification: CameraTrackVerification }> {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new CameraSwitchError("Camera access is not supported by this browser.");
   }
 
   const tryCandidates = async (): Promise<{
     track: MediaStreamTrack | null;
+    verification: CameraTrackVerification | null;
     lastError: unknown;
     lockError: unknown;
     onlySameDevice: boolean;
@@ -339,16 +533,27 @@ export async function acquireCameraTrackWithLockRecovery(options: {
     let onlySameDevice = false;
 
     for (const videoConstraint of options.constraintsList) {
+      throwIfCameraOperationCancelled(options.signal);
       let candidateStream: MediaStream | null = null;
       try {
         candidateStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
+        if (options.signal?.aborted) {
+          throw new CameraOperationCancelledError();
+        }
         const candidateTrack = candidateStream.getVideoTracks()[0] ?? null;
-        if (!candidateTrack) {
+        if (!candidateTrack || candidateTrack.kind !== "video" || candidateTrack.readyState !== "live") {
           stopUnusedStreamTracks(candidateStream);
-          lastError = new Error("Selected camera did not provide a video track.");
+          lastError = new Error(candidateTrack
+            ? "Selected camera did not provide a live video track."
+            : "Selected camera did not provide a video track.");
           continue;
         }
-        const settings = candidateTrack.getSettings?.();
+        let settings: MediaTrackSettings | undefined;
+        try {
+          settings = candidateTrack.getSettings?.();
+        } catch {
+          settings = undefined;
+        }
         const acquiredDeviceId = settings?.deviceId;
         const sameIdMatchesRequestedFacing =
           options.allowSameDeviceIdIfFacingModeMatches !== undefined &&
@@ -363,22 +568,46 @@ export async function acquireCameraTrackWithLockRecovery(options: {
           stopUnusedStreamTracks(candidateStream);
           continue;
         }
+        if (!isUsableCameraTrack(candidateTrack, videoConstraint)) {
+          stopUnusedStreamTracks(candidateStream);
+          lastError = new Error("Selected camera did not match the requested device or facing direction.");
+          continue;
+        }
+        if (!(await waitForCameraTrackReady(candidateTrack, CAMERA_TRACK_READY_TIMEOUT_MS, options.signal))) {
+          throwIfCameraOperationCancelled(options.signal);
+          stopUnusedStreamTracks(candidateStream);
+          lastError = new Error("Selected camera did not start producing video.");
+          continue;
+        }
+        if (!(await waitForVideoTrackFrame(candidateTrack, { signal: options.signal, timeoutMs: options.frameTimeoutMs }))) {
+          throwIfCameraOperationCancelled(options.signal);
+          stopUnusedStreamTracks(candidateStream);
+          lastError = new Error("Selected camera did not render a video frame.");
+          continue;
+        }
         stopUnusedStreamTracks(candidateStream, candidateTrack);
-        return { track: candidateTrack, lastError: null, lockError: null, onlySameDevice: false };
+          return {
+            track: candidateTrack,
+            verification: getCameraTrackVerification(candidateTrack, videoConstraint, true),
+            lastError: null,
+            lockError: null,
+            onlySameDevice: false,
+          };
       } catch (err) {
         stopUnusedStreamTracks(candidateStream);
+        if (options.signal?.aborted) throw new CameraOperationCancelledError();
         lastError = err;
         if (isExclusiveCameraLockError(err) && !lockError) {
           lockError = err;
         }
       }
     }
-    return { track: null, lastError, lockError, onlySameDevice };
+    return { track: null, verification: null, lastError, lockError, onlySameDevice };
   };
 
   const firstAttempt = await tryCandidates();
   if (firstAttempt.track) {
-    return { nextTrack: firstAttempt.track, previousTrackStopped: false };
+    return { nextTrack: firstAttempt.track, previousTrackStopped: false, verification: firstAttempt.verification ?? "unverified" };
   }
 
   // Some mobile browsers (Android Camera2 / iOS Safari) throw NotReadableError / TrackStartError
@@ -390,9 +619,11 @@ export async function acquireCameraTrackWithLockRecovery(options: {
     options.currentTrack.readyState === "live"
   ) {
     options.currentTrack.stop();
+    // Android camera drivers may release the sensor asynchronously after stop().
+    await delayWithAbort(200, options.signal);
     const retryAttempt = await tryCandidates();
     if (retryAttempt.track) {
-      return { nextTrack: retryAttempt.track, previousTrackStopped: true };
+      return { nextTrack: retryAttempt.track, previousTrackStopped: true, verification: retryAttempt.verification ?? "unverified" };
     }
 
     let restoredTrack: MediaStreamTrack | null = null;
@@ -400,11 +631,18 @@ export async function acquireCameraTrackWithLockRecovery(options: {
       let restoreStream: MediaStream | null = null;
       try {
         restoreStream = await navigator.mediaDevices.getUserMedia({ video: options.restoreConstraints, audio: false });
-        restoredTrack = restoreStream.getVideoTracks()[0] ?? null;
+        throwIfCameraOperationCancelled(options.signal);
+        const candidateTrack = restoreStream.getVideoTracks()[0] ?? null;
+        restoredTrack = isUsableCameraTrack(candidateTrack, options.restoreConstraints) &&
+          await waitForCameraTrackReady(candidateTrack, CAMERA_TRACK_READY_TIMEOUT_MS, options.signal) &&
+          await waitForVideoTrackFrame(candidateTrack, { signal: options.signal, timeoutMs: options.frameTimeoutMs })
+          ? candidateTrack
+          : null;
         stopUnusedStreamTracks(restoreStream, restoredTrack);
       } catch {
         stopUnusedStreamTracks(restoreStream);
       }
+      throwIfCameraOperationCancelled(options.signal);
     }
 
     const cause = retryAttempt.lastError ?? retryAttempt.lockError ?? triggerLockError;

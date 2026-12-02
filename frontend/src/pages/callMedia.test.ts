@@ -1,5 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
-import { attachVideoStream, getLocalTrackEnabled, getMediaAccessError, setLocalTrackEnabled, stopMediaStream } from "./callMedia";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { attachVideoStream, getLocalTrackEnabled, getMediaAccessError, mergeRemoteMediaTracks, removeRemoteMediaTrack, setLocalTrackEnabled, stopMediaStream, waitForVideoTrackFrame } from "./callMedia";
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("local call media", () => {
   it("explains permission and missing-device failures", () => {
@@ -9,10 +11,178 @@ describe("local call media", () => {
 
   it("attaches a stream to the mounted preview and starts playback", async () => {
     const stream = {} as MediaStream;
-    const video = { srcObject: null, play: vi.fn().mockResolvedValue(undefined) } as unknown as HTMLVideoElement;
+    const video = {
+      srcObject: null,
+      play: vi.fn().mockResolvedValue(undefined),
+      requestVideoFrameCallback: vi.fn((callback: VideoFrameRequestCallback) => {
+        callback(1, { width: 640, height: 480 } as VideoFrameCallbackMetadata);
+        return 1;
+      }),
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
     await expect(attachVideoStream(video, stream)).resolves.toBe(true);
     expect(video.srcObject).toBe(stream);
     expect(video.play).toHaveBeenCalledOnce();
+  });
+
+  it("attaches a remote participant stream and waits for an actual decoded frame", async () => {
+    const stream = {} as MediaStream;
+    const video = {
+      srcObject: null,
+      play: vi.fn().mockResolvedValue(undefined),
+      requestVideoFrameCallback: vi.fn((callback: VideoFrameRequestCallback) => {
+        queueMicrotask(() => callback(1, { width: 1280, height: 720 } as VideoFrameCallbackMetadata));
+        return 1;
+      }),
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+
+    await expect(attachVideoStream(video, stream)).resolves.toBe(true);
+    expect(video.srcObject).toBe(stream);
+    expect(video.play).toHaveBeenCalledOnce();
+  });
+
+  it("reports playback rejection instead of clearing the preview error", async () => {
+    const video = { srcObject: null, play: vi.fn().mockRejectedValue(new Error("autoplay blocked")) } as unknown as HTMLVideoElement;
+    await expect(attachVideoStream(video, {} as MediaStream)).resolves.toBe(false);
+  });
+
+  it("fails when playback starts but no rendered video frame arrives before timeout", async () => {
+    const video = {
+      srcObject: null,
+      play: vi.fn().mockResolvedValue(undefined),
+      requestVideoFrameCallback: vi.fn(() => 7),
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    await expect(attachVideoStream(video, {} as MediaStream, { firstFrameTimeoutMs: 0 })).resolves.toBe(false);
+    expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(7);
+  });
+
+  it("keeps waiting when an early frame callback has no dimensions and accepts a later decoded frame", async () => {
+    let callbackCount = 0;
+    const video = {
+      srcObject: null,
+      play: vi.fn().mockResolvedValue(undefined),
+      requestVideoFrameCallback: vi.fn((callback: VideoFrameRequestCallback) => {
+        callbackCount += 1;
+        const count = callbackCount;
+        setTimeout(() => callback(1, count === 1
+          ? { width: 0, height: 0 } as VideoFrameCallbackMetadata
+          : { width: 640, height: 480 } as VideoFrameCallbackMetadata), 0);
+        return count;
+      }),
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+
+    await expect(attachVideoStream(video, {} as MediaStream, { firstFrameTimeoutMs: 100 })).resolves.toBe(true);
+    expect(callbackCount).toBe(2);
+  });
+
+  it("combines streamless P2P audio and video tracks and replaces stale video without losing audio", () => {
+    class TestMediaStream {
+      constructor(private readonly tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return this.tracks; }
+    }
+    vi.stubGlobal("MediaStream", TestMediaStream);
+
+    const audio = { id: "remote-audio", kind: "audio", readyState: "live" } as unknown as MediaStreamTrack;
+    const firstVideo = { id: "remote-video-front", kind: "video", readyState: "live" } as unknown as MediaStreamTrack;
+    const rearVideo = { id: "remote-video-rear", kind: "video", readyState: "live" } as unknown as MediaStreamTrack;
+    const withAudio = mergeRemoteMediaTracks(null, [], audio)!;
+    const withVideo = mergeRemoteMediaTracks(withAudio, [], firstVideo)!;
+    const replaced = mergeRemoteMediaTracks(withVideo, [], rearVideo)!;
+
+    expect(withVideo.getTracks()).toEqual([audio, firstVideo]);
+    expect(replaced.getTracks()).toEqual([audio, rearVideo]);
+    expect(removeRemoteMediaTrack(replaced, rearVideo)?.getTracks()).toEqual([audio]);
+    expect(removeRemoteMediaTrack(replaced, audio)?.getTracks()).toEqual([rearVideo]);
+  });
+
+  it("verifies a candidate camera by decoding a frame before publication", async () => {
+    class TestMediaStream {
+      constructor(private readonly tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return this.tracks; }
+    }
+    const video = {
+      srcObject: null,
+      style: {} as CSSStyleDeclaration,
+      autoplay: false,
+      muted: false,
+      playsInline: false,
+      play: vi.fn().mockResolvedValue(undefined),
+      pause: vi.fn(),
+      remove: vi.fn(),
+      requestVideoFrameCallback: vi.fn((callback: VideoFrameRequestCallback) => {
+        queueMicrotask(() => callback(1, { width: 640, height: 480 } as VideoFrameCallbackMetadata));
+        return 1;
+      }),
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    const appendChild = vi.fn();
+    vi.stubGlobal("MediaStream", TestMediaStream);
+    vi.stubGlobal("document", { createElement: vi.fn(() => video), body: { appendChild }, documentElement: { appendChild } });
+    const track = { kind: "video", readyState: "live", enabled: true, muted: false } as unknown as MediaStreamTrack;
+
+    await expect(waitForVideoTrackFrame(track)).resolves.toBe(true);
+    expect(video.autoplay).toBe(true);
+    expect(video.muted).toBe(true);
+    expect(video.playsInline).toBe(true);
+    expect(appendChild).toHaveBeenCalledWith(video);
+    expect(video.pause).toHaveBeenCalledOnce();
+    expect(video.srcObject).toBeNull();
+  });
+
+  it("rejects a candidate camera when playback has no decoded frame", async () => {
+    class TestMediaStream {
+      constructor(private readonly tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return this.tracks; }
+    }
+    const video = {
+      srcObject: null,
+      style: {} as CSSStyleDeclaration,
+      autoplay: false,
+      muted: false,
+      playsInline: false,
+      play: vi.fn().mockResolvedValue(undefined),
+      pause: vi.fn(),
+      remove: vi.fn(),
+      requestVideoFrameCallback: vi.fn(() => 1),
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    vi.stubGlobal("MediaStream", TestMediaStream);
+    vi.stubGlobal("document", { createElement: vi.fn(() => video), body: { appendChild: vi.fn() }, documentElement: { appendChild: vi.fn() } });
+    const track = { kind: "video", readyState: "live", enabled: true, muted: false } as unknown as MediaStreamTrack;
+
+    await expect(waitForVideoTrackFrame(track, { timeoutMs: 0 })).resolves.toBe(false);
+  });
+
+  it("accepts a decoded frame on browsers without requestVideoFrameCallback", async () => {
+    const listeners = new Map<string, EventListener>();
+    const video = {
+      srcObject: null,
+      play: vi.fn().mockResolvedValue(undefined),
+      readyState: 2,
+      videoWidth: 640,
+      videoHeight: 480,
+      addEventListener: vi.fn((name: string, listener: EventListener) => {
+        listeners.set(name, listener);
+        if (name === "loadeddata") queueMicrotask(() => listener(new Event("loadeddata")));
+      }),
+      removeEventListener: vi.fn((name: string) => listeners.delete(name)),
+    } as unknown as HTMLVideoElement;
+    await expect(attachVideoStream(video, {} as MediaStream)).resolves.toBe(true);
   });
 
   it("reports when the conditional video element has not mounted yet", async () => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import React from "react";
 import { renderToString } from "react-dom/server";
+import { readFileSync } from "node:fs";
 import { ParticipantVideoGrid, ParticipantTile, type GridParticipant } from "./ParticipantVideoGrid";
 
 describe("ParticipantVideoGrid", () => {
@@ -48,6 +49,28 @@ describe("ParticipantVideoGrid", () => {
     expect(html).toContain("Bob Jones");
   });
 
+  it("keeps both local and remote camera tiles visible for a two-person call", () => {
+    const stream = {} as MediaStream;
+    const html = renderToString(
+      React.createElement(ParticipantVideoGrid, {
+        participants: [
+          { ...baseLocalParticipant, stream },
+          { ...baseRemoteParticipant, isCameraOff: false, stream },
+        ],
+      }),
+    );
+
+    expect(html.match(/<video\b/g)).toHaveLength(2);
+    expect(html).toContain('data-user-id="local-user-id"');
+    expect(html).toContain('data-user-id="remote-user-1"');
+  });
+
+  it("keeps two participant tiles and video elements in the mobile breakpoint styles", () => {
+    const css = readFileSync(new URL("../App.css", import.meta.url), "utf8");
+    expect(css).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*?\.video-grid\.grid-layout-2[^{]*\{[^}]*grid-template-columns:\s*1fr/s);
+    expect(css).toMatch(/\.participant-video\s*\{[^}]*width:\s*100%[^}]*height:\s*100%[^}]*object-fit:\s*cover/s);
+  });
+
   it("renders grid with grid-layout-4 for 3 or 4 participants", () => {
     const p3: GridParticipant = { ...baseRemoteParticipant, userId: "u3", name: "Carol" };
     const p4: GridParticipant = { ...baseRemoteParticipant, userId: "u4", name: "David" };
@@ -88,6 +111,15 @@ describe("ParticipantVideoGrid", () => {
     expect(html).toContain("BJ"); // Bob Jones initials
     expect(html).toContain("Camera off");
     expect(html).toContain("tile-camera-off");
+  });
+
+  it("shows a connecting state instead of calling a missing camera stream camera-off", () => {
+    const html = renderToString(
+      React.createElement(ParticipantTile, { participant: baseLocalParticipant }),
+    );
+    expect(html).toContain("Connecting video");
+    expect(html).not.toContain("Camera off");
+    expect(html).toContain("participant-video");
   });
 
   it("highlights active speaker with tile-speaking class and speaking badge", () => {
