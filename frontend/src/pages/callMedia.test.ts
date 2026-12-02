@@ -142,6 +142,63 @@ describe("local call media", () => {
     expect(video.srcObject).toBeNull();
   });
 
+  it("keeps probe video visible to mobile Chromium compositors and resolves via loadeddata even without rVFC callbacks", async () => {
+    class TestMediaStream {
+      constructor(private readonly tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return this.tracks; }
+    }
+    const listeners = new Map<string, EventListener>();
+    const video = {
+      srcObject: null,
+      style: {} as CSSStyleDeclaration,
+      autoplay: false,
+      muted: false,
+      playsInline: false,
+      readyState: 0,
+      videoWidth: 0,
+      videoHeight: 0,
+      play: vi.fn().mockImplementation(async () => {
+        video.readyState = 2;
+        video.videoWidth = 720;
+        video.videoHeight = 1280;
+        listeners.get("loadeddata")?.(new Event("loadeddata"));
+      }),
+      pause: vi.fn(),
+      remove: vi.fn(),
+      requestVideoFrameCallback: vi.fn(() => 1),
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn((name: string, listener: EventListener) => listeners.set(name, listener)),
+      removeEventListener: vi.fn((name: string) => listeners.delete(name)),
+    } as unknown as HTMLVideoElement;
+    vi.stubGlobal("MediaStream", TestMediaStream);
+    vi.stubGlobal("document", { createElement: vi.fn(() => video), body: { appendChild: vi.fn() }, documentElement: { appendChild: vi.fn() } });
+    const track = { kind: "video", readyState: "live", enabled: true, muted: false } as unknown as MediaStreamTrack;
+
+    await expect(waitForVideoTrackFrame(track, { timeoutMs: 100 })).resolves.toBe(true);
+    expect(video.style.left).toBe("0");
+    expect(video.style.opacity).not.toBe("0");
+  });
+
+  it("cleans up frame listeners when video.play() rejects on preview failure", async () => {
+    const removeEventListener = vi.fn();
+    const cancelVideoFrameCallback = vi.fn();
+    const video = {
+      srcObject: null,
+      readyState: 0,
+      videoWidth: 0,
+      videoHeight: 0,
+      play: vi.fn().mockRejectedValue(new Error("NotAllowedError")),
+      requestVideoFrameCallback: vi.fn(() => 99),
+      cancelVideoFrameCallback,
+      addEventListener: vi.fn(),
+      removeEventListener,
+    } as unknown as HTMLVideoElement;
+
+    await expect(attachVideoStream(video, {} as MediaStream)).resolves.toBe(false);
+    expect(cancelVideoFrameCallback).toHaveBeenCalledWith(99);
+    expect(removeEventListener).toHaveBeenCalled();
+  });
+
   it("rejects a candidate camera when playback has no decoded frame", async () => {
     class TestMediaStream {
       constructor(private readonly tracks: MediaStreamTrack[] = []) {}

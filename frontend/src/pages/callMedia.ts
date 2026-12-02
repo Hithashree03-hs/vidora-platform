@@ -18,19 +18,40 @@ export function getMediaAccessError(cause: unknown): string {
 export async function attachVideoStream(
   element: HTMLVideoElement | null,
   stream: MediaStream | null,
-  options: { signal?: AbortSignal; firstFrameTimeoutMs?: number } = {},
+  options: { signal?: AbortSignal; firstFrameTimeoutMs?: number; requireFreshFrame?: boolean } = {},
 ): Promise<boolean> {
   if (!element) return false;
-  const requiresFreshFrame = element.srcObject !== stream;
+  const requiresFreshFrame = options.requireFreshFrame ?? (element.srcObject !== stream);
   element.srcObject = stream;
   if (!stream) return true;
   if (options.signal?.aborted) return false;
+  let internalController: AbortController | null = null;
+  let framePromise: Promise<boolean> | null = null;
+  const onParentAbort = () => internalController?.abort();
+  if (typeof element.addEventListener === "function") {
+    internalController = new AbortController();
+    options.signal?.addEventListener("abort", onParentAbort, { once: true });
+    framePromise = waitForRenderedVideoFrame(
+      element,
+      options.firstFrameTimeoutMs,
+      internalController.signal,
+      requiresFreshFrame,
+    );
+  }
   try {
     await element.play();
-    if (options.signal?.aborted) return false;
-    return await waitForRenderedVideoFrame(element, options.firstFrameTimeoutMs, options.signal, requiresFreshFrame);
+    if (options.signal?.aborted) {
+      internalController?.abort();
+      return false;
+    }
+    return framePromise
+      ? await framePromise
+      : await waitForRenderedVideoFrame(element, options.firstFrameTimeoutMs, options.signal, requiresFreshFrame);
   } catch {
+    internalController?.abort();
     return false;
+  } finally {
+    options.signal?.removeEventListener("abort", onParentAbort);
   }
 }
 
@@ -78,18 +99,23 @@ export async function waitForVideoTrackFrame(
   video.autoplay = true;
   video.muted = true;
   video.playsInline = true;
+  // Keep the probe inside the viewport with minimal non-zero opacity so mobile
+  // Chromium does not skip frame compositing or requestVideoFrameCallback.
   video.style.position = "fixed";
-  video.style.left = "-10000px";
+  video.style.left = "0";
   video.style.top = "0";
-  video.style.width = "2px";
-  video.style.height = "2px";
-  video.style.opacity = "0";
+  video.style.width = "1px";
+  video.style.height = "1px";
+  video.style.opacity = "0.001";
+  video.style.pointerEvents = "none";
+  video.style.zIndex = "-1";
   const stream = new MediaStream([track]);
   try {
     (document.body ?? document.documentElement).appendChild(video);
     return await attachVideoStream(video, stream, {
       signal: options.signal,
       firstFrameTimeoutMs: options.timeoutMs,
+      requireFreshFrame: false,
     });
   } catch {
     return false;
@@ -100,7 +126,7 @@ export async function waitForVideoTrackFrame(
   }
 }
 
-export const VIDEO_FIRST_FRAME_TIMEOUT_MS = 3_000;
+export const VIDEO_FIRST_FRAME_TIMEOUT_MS = 5_000;
 
 /** Wait for a decoded frame, bounded in time and cancellable when a tile unmounts. */
 export function waitForRenderedVideoFrame(
@@ -113,20 +139,19 @@ export function waitForRenderedVideoFrame(
   const hasVideoDimensions = () => element.videoWidth > 0 && element.videoHeight > 0;
   const hasCurrentFrame = () => element.readyState >= 2 && hasVideoDimensions();
 
-  if (!requireFreshFrame && typeof element.requestVideoFrameCallback !== "function" && hasCurrentFrame()) {
+  if (!requireFreshFrame && hasCurrentFrame()) {
     return Promise.resolve(true);
   }
 
   return new Promise((resolve) => {
     let settled = false;
     let frameCallbackId: number | null = null;
+    const frameEvents = ["loadeddata", "loadedmetadata", "canplay", "playing", "resize", "timeupdate"] as const;
     const finish = (rendered: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      element.removeEventListener("loadeddata", onFrameEvent);
-      element.removeEventListener("playing", onFrameEvent);
-      element.removeEventListener("timeupdate", onFrameEvent);
+      frameEvents.forEach((eventName) => element.removeEventListener(eventName, onFrameEvent));
       signal?.removeEventListener("abort", onAbort);
       if (frameCallbackId !== null) {
         element.cancelVideoFrameCallback?.(frameCallbackId);
@@ -139,9 +164,7 @@ export function waitForRenderedVideoFrame(
     const onAbort = () => finish(false);
     const timeout = setTimeout(() => finish(false), Math.max(0, timeoutMs));
 
-    element.addEventListener("loadeddata", onFrameEvent);
-    element.addEventListener("playing", onFrameEvent);
-    element.addEventListener("timeupdate", onFrameEvent);
+    frameEvents.forEach((eventName) => element.addEventListener(eventName, onFrameEvent));
     signal?.addEventListener("abort", onAbort, { once: true });
 
     if (typeof element.requestVideoFrameCallback === "function") {
@@ -152,7 +175,8 @@ export function waitForRenderedVideoFrame(
         });
       };
       requestFrame();
-    } else if (!requireFreshFrame) {
+    }
+    if (!requireFreshFrame) {
       onFrameEvent();
     }
   });

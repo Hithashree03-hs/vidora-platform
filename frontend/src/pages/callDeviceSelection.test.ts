@@ -13,8 +13,10 @@ import {
   getCameraTrackVerification,
   getParticipantInitials,
   inferCameraFacingMode,
+  isCameraHardwareBusyError,
   replaceOutgoingVideoTrackAcrossPeers,
   requestPreviewStream,
+  selectCameraCandidatesForFacing,
   selectNextCameraForFacing,
   stopUnusedStreamTracks,
   isUsableCameraTrack,
@@ -859,6 +861,68 @@ describe("callDeviceSelection", () => {
       expect(callsPageSource).toContain("cameraOperationsRef.current.invalidate();");
       expect(callsPageSource).toContain("if (!isCameraOperationCurrent(options.operation))");
       expect(callsPageSource).toContain("finishCameraOperation(operation)");
+      expect(callsPageSource).toContain("selectCameraCandidatesForFacing");
+      expect(callsPageSource).toContain("restoreConstraintsList");
+      expect(callsPageSource).toContain("if (cameraSwitchBusyRef.current || !meeting || sharing) return;");
+    });
+
+    it("prioritizes primary rear sensor over auxiliary Android lenses and falls back across candidates", () => {
+      const multiLensAndroid = [
+        { deviceId: "cam-macro", label: "camera2 2, facing back macro" },
+        { deviceId: "cam-front", label: "camera2 1, facing front" },
+        { deviceId: "cam-main-back", label: "camera2 0, facing back" },
+      ];
+      const candidates = selectCameraCandidatesForFacing(
+        multiLensAndroid,
+        "cam-front",
+        "environment",
+        "camera2 1, facing front",
+      );
+      expect(candidates.map((c) => c.deviceId)).toEqual(["cam-main-back", "cam-macro"]);
+      expect(selectNextCameraForFacing(multiLensAndroid, "cam-front", "environment")?.deviceId).toBe("cam-main-back");
+    });
+
+    it("recognizes Android Chrome videoinput startup AbortError as hardware busy while keeping generic AbortError distinct", () => {
+      const videoinputAbort = new Error("Starting videoinput failed");
+      videoinputAbort.name = "AbortError";
+      const genericAbort = new Error("The operation was aborted");
+      genericAbort.name = "AbortError";
+
+      expect(isCameraHardwareBusyError(videoinputAbort)).toBe(true);
+      expect(isCameraHardwareBusyError(genericAbort)).toBe(false);
+    });
+
+    it("rejects rapid concurrent P2P operations and aborts in-flight peer replacement when leaving a call", async () => {
+      const registry = new CameraOperationRegistry();
+      registry.activateSession("room-p2p");
+      const activeOp = registry.begin("room-p2p")!;
+      expect(activeOp).not.toBeNull();
+      // Rapid second click while switch is active is rejected cleanly
+      expect(registry.begin("room-p2p")).toBeNull();
+
+      const oldTrack = { kind: "video", id: "front", readyState: "live" } as unknown as MediaStreamTrack;
+      const newTrack = { kind: "video", id: "rear", readyState: "live" } as unknown as MediaStreamTrack;
+      let resolveFirstReplace!: () => void;
+      const sender1 = {
+        track: oldTrack,
+        replaceTrack: vi.fn(() => new Promise<void>((resolve) => { resolveFirstReplace = resolve; })),
+      };
+      const sender2 = {
+        track: oldTrack,
+        replaceTrack: vi.fn().mockResolvedValue(undefined),
+      };
+      const peer1 = { signalingState: "stable", connectionState: "connected", getSenders: () => [sender1] } as unknown as RTCPeerConnection;
+      const peer2 = { signalingState: "stable", connectionState: "connected", getSenders: () => [sender2] } as unknown as RTCPeerConnection;
+
+      const replacement = replaceOutgoingVideoTrackAcrossPeers([peer1, peer2], newTrack, oldTrack, activeOp.signal);
+      await vi.waitFor(() => expect(sender1.replaceTrack).toHaveBeenCalledOnce());
+
+      // User leaves call while sender1.replaceTrack is still pending
+      registry.invalidate();
+      resolveFirstReplace();
+
+      await expect(replacement).rejects.toMatchObject({ name: "AbortError" });
+      expect(sender2.replaceTrack).not.toHaveBeenCalled();
     });
   });
 });

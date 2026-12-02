@@ -30,6 +30,7 @@ import {
   isUsableCameraTrack,
   getCameraTrackVerification,
   replaceOutgoingVideoTrackAcrossPeers,
+  selectCameraCandidatesForFacing,
   selectNextCameraForFacing,
   waitForCameraTrackReady,
   VideoTrackReplacementError,
@@ -203,13 +204,31 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (detectedFacing) setCameraFacing(detectedFacing);
   };
 
-  const refreshLiveKitLocalStream = (cameraMustBeAvailable = false) => {
+  const refreshLiveKitLocalStream = (
+    cameraMustBeAvailable = false,
+    fallbackFacing?: "user" | "environment",
+  ) => {
     const stream = livekitSessionRef.current?.getLocalMediaStream() ?? null;
-    localStreamRef.current = stream;
-    setLocalStream(stream);
+    const existingTracks = localStreamRef.current?.getTracks() ?? [];
+    const nextTracks = stream?.getTracks() ?? [];
+    const tracksUnchanged =
+      Boolean(localStreamRef.current) === Boolean(stream) &&
+      existingTracks.length === nextTracks.length &&
+      existingTracks.every((track, index) => track === nextTracks[index]);
+    if (!tracksUnchanged) {
+      localStreamRef.current = stream;
+      setLocalStream(stream);
+    }
     const activeVideo = livekitSessionRef.current?.getActiveVideoTrack() ?? null;
-    if (activeVideo) syncSelectedCameraState(activeVideo);
-    else if (cameraMustBeAvailable) setLocalCameraEnabled(false);
+    if (activeVideo) {
+      syncSelectedCameraState(
+        activeVideo,
+        fallbackFacing,
+        livekitSessionRef.current?.getPreferredVideoDeviceId(),
+      );
+    } else if (cameraMustBeAvailable) {
+      setLocalCameraEnabled(false);
+    }
   };
 
   const clearIncomingFile = (id: string) => {
@@ -256,29 +275,6 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (!meeting) return;
     void enumerateCallDevices().then(setAvailableDevices);
   }, [meeting?.id]);
-
-  // Handle hardware device changes (connection or disconnection) while in a call
-  useEffect(() => {
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.addEventListener) return;
-    const handleDeviceChange = async () => {
-      try {
-        const updated = await enumerateCallDevices();
-        setAvailableDevices(updated);
-        if (activeCameraId && !updated.videoInputs.some((d) => d.deviceId === activeCameraId)) {
-          setNotice("The selected camera was disconnected.");
-        }
-        if (activeMicId && !updated.audioInputs.some((d) => d.deviceId === activeMicId)) {
-          setNotice("The selected microphone was disconnected.");
-        }
-      } catch {
-        // Ignore device enumeration errors
-      }
-    };
-    navigator.mediaDevices.addEventListener("devicechange", handleDeviceChange);
-    return () => {
-      navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
-    };
-  }, [activeCameraId, activeMicId]);
 
   useEffect(() => {
     if (!meeting) return;
@@ -588,6 +584,11 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
                   ? { ...participant, ...(kind === "audio" ? { muted } : { cameraOff: muted }) }
                   : participant),
               } : current);
+            },
+            onLocalCameraStateChanged: (enabled) => {
+              if (cameraSwitchBusyRef.current) return;
+              setLocalCameraEnabled(enabled);
+              refreshLiveKitLocalStream();
             },
             onScreenShareChanged: (isSharing) => {
               setSharing(isSharing);
@@ -1080,6 +1081,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       try {
         const devices = await enumerateCallDevices();
         setAvailableDevices(devices);
+        if (cameraSwitchBusyRef.current || !meeting || sharing) return;
         if (activeMicId && !devices.audioInputs.some((d) => d.deviceId === activeMicId)) {
           setNotice("Microphone disconnected; switching to default input.");
           const defaultMic = devices.audioInputs[0]?.deviceId || "";
@@ -1088,12 +1090,19 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
             void livekitSessionRef.current.switchMicrophone(defaultMic);
           }
         }
-        if (activeCameraId && !devices.videoInputs.some((d) => d.deviceId === activeCameraId)) {
+        if (activeCameraId && devices.videoInputs.length > 0 && !devices.videoInputs.some((d) => d.deviceId === activeCameraId)) {
           setNotice("Camera disconnected; switching to default video device.");
           const defaultCam = devices.videoInputs[0]?.deviceId || "";
           setActiveCameraId(defaultCam);
-          if (livekitSessionRef.current && defaultCam) {
-            void livekitSessionRef.current.switchCamera(defaultCam);
+          if (livekitSessionRef.current && defaultCam && localCameraEnabled) {
+            const operation = beginCameraOperation(meeting.id);
+            if (!operation) return;
+            void livekitSessionRef.current
+              .switchCamera(defaultCam, inferCameraFacingMode(devices.videoInputs[0]?.label), operation.signal)
+              .then(() => {
+                if (isCameraOperationCurrent(operation)) refreshLiveKitLocalStream(true);
+              })
+              .finally(() => finishCameraOperation(operation));
           }
         }
       } catch {
@@ -1105,7 +1114,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     return () => {
       navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
     };
-  }, [activeMicId, activeCameraId]);
+  }, [activeMicId, activeCameraId, meeting?.id, sharing, localCameraEnabled]);
 
   // Browser refresh recovery on mount
   useEffect(() => {
@@ -1314,6 +1323,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       disallowSameDeviceId?: string;
       allowSameDeviceIdIfFacingModeMatches?: "user" | "environment";
       restoreConstraints?: MediaTrackConstraints;
+      restoreConstraintsList?: MediaTrackConstraints[];
       fallbackFacing?: "user" | "environment";
       fallbackDeviceId?: string;
       enabled: boolean;
@@ -1328,6 +1338,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         disallowSameDeviceId: options.disallowSameDeviceId,
         allowSameDeviceIdIfFacingModeMatches: options.allowSameDeviceIdIfFacingModeMatches,
         restoreConstraints: options.restoreConstraints,
+        restoreConstraintsList: options.restoreConstraintsList,
         signal: options.operation.signal,
       });
       if (!isCameraOperationCurrent(options.operation)) {
@@ -1361,24 +1372,33 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         if (nextTrack.readyState !== "ended") nextTrack.stop();
         if (previousTrackStopped) {
           let restoredTrack: MediaStreamTrack | null = null;
-          if (options.restoreConstraints && navigator.mediaDevices?.getUserMedia) {
-            let restoreStream: MediaStream | null = null;
-            try {
-              restoreStream = await navigator.mediaDevices.getUserMedia({ video: options.restoreConstraints, audio: false });
-              if (!isCameraOperationCurrent(options.operation)) {
-                stopMediaStream(restoreStream);
-                return false;
+          const restoreCandidates = options.restoreConstraintsList?.length
+            ? options.restoreConstraintsList
+            : options.restoreConstraints
+              ? [options.restoreConstraints]
+              : [];
+          if (restoreCandidates.length > 0 && navigator.mediaDevices?.getUserMedia) {
+            for (const restoreConstraint of restoreCandidates) {
+              let restoreStream: MediaStream | null = null;
+              try {
+                restoreStream = await navigator.mediaDevices.getUserMedia({ video: restoreConstraint, audio: false });
+                if (!isCameraOperationCurrent(options.operation)) {
+                  stopMediaStream(restoreStream);
+                  return false;
+                }
+                const candidateTrack = restoreStream.getVideoTracks()[0] ?? null;
+                restoredTrack = isUsableCameraTrack(candidateTrack, restoreConstraint) &&
+                  await waitForCameraTrackReady(candidateTrack, undefined, options.operation.signal) &&
+                  await waitForVideoTrackFrame(candidateTrack, { signal: options.operation.signal })
+                  ? candidateTrack
+                  : null;
+                for (const track of restoreStream.getTracks()) {
+                  if (track !== restoredTrack && track.readyState !== "ended") track.stop();
+                }
+                if (restoredTrack) break;
+              } catch {
+                restoreStream?.getTracks().forEach((track) => { if (track.readyState !== "ended") track.stop(); });
               }
-              const candidateTrack = restoreStream.getVideoTracks()[0] ?? null;
-              restoredTrack = isUsableCameraTrack(candidateTrack, options.restoreConstraints) &&
-                await waitForCameraTrackReady(candidateTrack, undefined, options.operation.signal)
-                ? candidateTrack
-                : null;
-              for (const track of restoreStream.getTracks()) {
-                if (track !== restoredTrack && track.readyState !== "ended") track.stop();
-              }
-            } catch {
-              restoreStream?.getTracks().forEach((track) => { if (track.readyState !== "ended") track.stop(); });
             }
           }
           throw new CameraSwitchError(
@@ -1617,8 +1637,12 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         ...(inferredFacing ? { facingMode: { ideal: inferredFacing } } : {}),
       }];
       if (inferredFacing) deviceConstraints.push({ facingMode: { exact: inferredFacing } });
+      const restoreConstraintsList: MediaTrackConstraints[] = [];
+      if (previousDeviceId) restoreConstraintsList.push({ deviceId: { exact: previousDeviceId } });
+      restoreConstraintsList.push({ facingMode: { ideal: cameraFacing } });
       const switched = await applyP2pCameraReplacement(deviceConstraints, {
-        restoreConstraints: previousDeviceId ? { deviceId: { exact: previousDeviceId } } : { facingMode: { ideal: cameraFacing } },
+        restoreConstraints: restoreConstraintsList[0],
+        restoreConstraintsList,
         fallbackFacing: inferredFacing ?? cameraFacing,
         fallbackDeviceId: deviceId,
         enabled: true,
@@ -1716,11 +1740,16 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         ? currentSettings.facingMode
         : inferCameraFacingMode(currentTrack?.label) ?? inferCameraFacingMode(currentDeviceLabel) ?? cameraFacing;
       const nextFacing = currentFacing === "user" ? "environment" : "user";
-      const targetDevice = selectNextCameraForFacing(videoInputs, currentDeviceId, nextFacing, currentTrack?.label);
+      const candidateDevices = selectCameraCandidatesForFacing(videoInputs, currentDeviceId, nextFacing, currentTrack?.label);
+      const targetDevice = candidateDevices[0] ?? selectNextCameraForFacing(videoInputs, currentDeviceId, nextFacing, currentTrack?.label);
 
       if (!localCameraEnabled) {
         if (livekitSession) {
-          const switched = await livekitSession.switchCameraFacingMode(nextFacing, targetDevice?.deviceId, operation.signal);
+          const switched = await livekitSession.switchCameraFacingMode(
+            nextFacing,
+            candidateDevices.length > 0 ? candidateDevices.map((device) => device.deviceId) : targetDevice?.deviceId,
+            operation.signal,
+          );
           if (!isCameraOperationCurrent(operation)) return;
           if (!switched) {
             setError("Could not update camera preference. Check whether another camera is available.");
@@ -1750,7 +1779,11 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }
 
       if (livekitSession) {
-        const switched = await livekitSession.switchCameraFacingMode(nextFacing, targetDevice?.deviceId, operation.signal);
+        const switched = await livekitSession.switchCameraFacingMode(
+          nextFacing,
+          candidateDevices.length > 0 ? candidateDevices.map((device) => device.deviceId) : targetDevice?.deviceId,
+          operation.signal,
+        );
         if (!isCameraOperationCurrent(operation)) return;
         if (!switched) {
           setError("Could not switch camera. Check permissions or whether another camera is available.");
@@ -1759,8 +1792,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         }
         cameraVerificationRef.current = livekitSession.getCameraVerification();
         setCameraFacing(nextFacing);
-        if (targetDevice?.deviceId) setActiveCameraId(targetDevice.deviceId);
-        refreshLiveKitLocalStream();
+        refreshLiveKitLocalStream(false, nextFacing);
         setError("");
         setNotice(cameraVerificationRef.current === "unverified"
           ? "Camera selection changed, but this browser could not confirm it. Waiting for video frames."
@@ -1768,19 +1800,28 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         return;
       }
 
-      const constraintsList: MediaTrackConstraints[] = targetDevice?.deviceId
+      const constraintsList: MediaTrackConstraints[] = candidateDevices.length > 0
         ? [
-            { deviceId: { exact: targetDevice.deviceId }, facingMode: { ideal: nextFacing } },
+            ...candidateDevices.map((device) => ({
+              deviceId: { exact: device.deviceId },
+              facingMode: { ideal: nextFacing },
+            })),
             { facingMode: { exact: nextFacing } },
+            { facingMode: { ideal: nextFacing } },
           ]
-        : videoInputs.length === 0
-          ? [{ facingMode: { exact: nextFacing } }, { facingMode: { ideal: nextFacing } }]
-          : [{ facingMode: { exact: nextFacing } }];
+        : [{ facingMode: { exact: nextFacing } }, { facingMode: { ideal: nextFacing } }];
+
+      const restoreConstraintsList: MediaTrackConstraints[] = [];
+      if (currentDeviceId) {
+        restoreConstraintsList.push({ deviceId: { exact: currentDeviceId }, facingMode: { ideal: currentFacing } });
+      }
+      restoreConstraintsList.push({ facingMode: { ideal: currentFacing } });
 
       const switched = await applyP2pCameraReplacement(constraintsList, {
-        disallowSameDeviceId: targetDevice?.deviceId ? undefined : currentDeviceId,
-        allowSameDeviceIdIfFacingModeMatches: targetDevice?.deviceId ? undefined : nextFacing,
-        restoreConstraints: currentDeviceId ? { deviceId: { exact: currentDeviceId } } : { facingMode: { ideal: currentFacing } },
+        disallowSameDeviceId: currentDeviceId,
+        allowSameDeviceIdIfFacingModeMatches: nextFacing,
+        restoreConstraints: restoreConstraintsList[0],
+        restoreConstraintsList,
         fallbackFacing: nextFacing,
         fallbackDeviceId: targetDevice?.deviceId,
         enabled: true,

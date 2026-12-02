@@ -176,4 +176,19 @@ describe("ParticipantVideoGrid", () => {
     expect(html).toContain("grid-fullscreen");
     expect(html).toContain("Exit fullscreen");
   });
+
+  it("preserves video element attachment across stream switches and listens for resize/canplay recovery", () => {
+    const gridSource = readFileSync(new URL("./ParticipantVideoGrid.tsx", import.meta.url), "utf8");
+    expect(gridSource).toContain("attachController?.abort()");
+    expect(gridSource).toContain("bindTrackListeners()");
+    expect(gridSource).toContain('"resize"');
+    expect(gridSource).toContain('"canplay"');
+    expect(gridSource).toContain("hasLiveVideoTrack()");
+    // Cleanup for [stream, isCameraOff, onVideoStateChange] must not blank srcObject between live streams
+    const streamEffectSection = gridSource.slice(
+      gridSource.indexOf("hasLiveVideoTrack"),
+      gridSource.indexOf("[stream, isCameraOff, onVideoStateChange]"),
+    );
+    expect(streamEffectSection).not.toContain("element?.srcObject === stream");
+  });
 });

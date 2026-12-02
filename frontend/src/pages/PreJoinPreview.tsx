@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { enumerateCallDevices, getParticipantInitials, type AvailableDevices } from "./callDeviceSelection";
+import { acquireCameraTrackWithLockRecovery, enumerateCallDevices, getParticipantInitials, type AvailableDevices } from "./callDeviceSelection";
 import { attachVideoStream, getMediaAccessError, stopMediaStream } from "./callMedia";
 
 export type PreJoinSettings = {
@@ -62,12 +62,24 @@ export function PreJoinPreview({
         streamRef.current = initialStream;
         setStream(initialStream);
 
-        // Enumerate devices now that permissions have been granted
+        // Enumerate devices now that permissions have been granted and match the active stream's devices
         const available = await enumerateCallDevices();
         if (active) {
           setDevices(available);
-          if (available.videoInputs[0]) setSelectedVideoId(available.videoInputs[0].deviceId);
-          if (available.audioInputs[0]) setSelectedAudioId(available.audioInputs[0].deviceId);
+          const activeVideoId = initialStream.getVideoTracks()[0]?.getSettings?.().deviceId;
+          const activeAudioId = initialStream.getAudioTracks()[0]?.getSettings?.().deviceId;
+          const matchedVideo = activeVideoId
+            ? available.videoInputs.find((device) => device.deviceId === activeVideoId)?.deviceId
+            : undefined;
+          const matchedAudio = activeAudioId
+            ? available.audioInputs.find((device) => device.deviceId === activeAudioId)?.deviceId
+            : undefined;
+          if (matchedVideo ?? available.videoInputs[0]?.deviceId) {
+            setSelectedVideoId(matchedVideo ?? available.videoInputs[0].deviceId);
+          }
+          if (matchedAudio ?? available.audioInputs[0]?.deviceId) {
+            setSelectedAudioId(matchedAudio ?? available.audioInputs[0].deviceId);
+          }
         }
       } catch (err) {
         if (!active) return;
@@ -96,23 +108,40 @@ export function PreJoinPreview({
     setSelectedVideoId(deviceId);
     if (!cameraEnabled) return;
 
+    const currentStream = streamRef.current;
+    const oldTrack = currentStream?.getVideoTracks()[0] ?? null;
+    const oldDeviceId = oldTrack?.getSettings?.().deviceId;
     try {
-      const nextStream = await navigator.mediaDevices.getUserMedia({
-        video: deviceId ? { deviceId: { exact: deviceId } } : true,
-        audio: false,
+      const { nextTrack } = await acquireCameraTrackWithLockRecovery({
+        constraintsList: [deviceId ? { deviceId: { exact: deviceId } } : {}],
+        currentTrack: oldTrack,
+        restoreConstraints: oldDeviceId ? { deviceId: { exact: oldDeviceId } } : undefined,
       });
 
-      const nextVideoTrack = nextStream.getVideoTracks()[0];
-      if (nextVideoTrack && streamRef.current) {
-        const oldTrack = streamRef.current.getVideoTracks()[0];
-        if (oldTrack) {
+      if (streamRef.current) {
+        if (oldTrack && oldTrack !== nextTrack) {
           streamRef.current.removeTrack(oldTrack);
-          oldTrack.stop();
+          if (oldTrack.readyState !== "ended") oldTrack.stop();
         }
-        streamRef.current.addTrack(nextVideoTrack);
+        streamRef.current.addTrack(nextTrack);
         setStream(new MediaStream(streamRef.current.getTracks()));
+      } else {
+        nextTrack.stop();
       }
+      setPermissionError("");
     } catch (err) {
+      if (err && typeof err === "object" && "restoredTrack" in err) {
+        const restored = (err as { restoredTrack?: MediaStreamTrack | null }).restoredTrack;
+        if (restored && streamRef.current) {
+          if (oldTrack) streamRef.current.removeTrack(oldTrack);
+          streamRef.current.addTrack(restored);
+          setStream(new MediaStream(streamRef.current.getTracks()));
+          if (oldDeviceId) setSelectedVideoId(oldDeviceId);
+        } else if (oldTrack && oldTrack.readyState === "ended" && streamRef.current) {
+          streamRef.current.removeTrack(oldTrack);
+          setStream(new MediaStream(streamRef.current.getTracks()));
+        }
+      }
       setPermissionError(getMediaAccessError(err));
     }
   };
@@ -166,43 +195,60 @@ export function PreJoinPreview({
   };
 
   // Attach stream to preview video
+  useEffect(() => () => {
+    if (videoRef.current) videoRef.current.srcObject = null;
+  }, []);
+
   useEffect(() => {
     const video = videoRef.current;
     let active = true;
     let noTrackTimer: ReturnType<typeof setTimeout> | null = null;
     const controller = new AbortController();
+    let attachController: AbortController | null = null;
     previewControllerRef.current?.abort();
     previewControllerRef.current = controller;
-    const videoTracks = stream?.getVideoTracks() ?? [];
+    let boundTracks: MediaStreamTrack[] = [];
+    const playbackEvents = ["loadeddata", "loadedmetadata", "canplay", "playing", "resize", "timeupdate"] as const;
     const markRendered = () => {
       if (active && video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) setPreviewState("rendering");
     };
     const markWaiting = () => { if (active) setPreviewState("waiting"); };
-    const onTrackUnmute = () => {
-      if (!video || !stream || !cameraEnabled) return;
+    const startAttachment = () => {
+      if (!active || !video || !stream || !cameraEnabled) return;
+      attachController?.abort();
+      const nextAttach = new AbortController();
+      attachController = nextAttach;
+      const onOuterAbort = () => nextAttach.abort();
+      controller.signal.addEventListener("abort", onOuterAbort, { once: true });
       setPreviewState("waiting");
-      void attachVideoStream(video, stream, { signal: controller.signal }).then((started) => {
-        if (active) setPreviewState(started ? "rendering" : "unavailable");
+      void attachVideoStream(video, stream, { signal: nextAttach.signal }).then((started) => {
+        controller.signal.removeEventListener("abort", onOuterAbort);
+        if (active && !nextAttach.signal.aborted) setPreviewState(started ? "rendering" : "unavailable");
       });
+    };
+    const onTrackUnmute = () => {
+      startAttachment();
+    };
+    const unbindTracks = () => {
+      boundTracks.forEach((track) => track.removeEventListener("unmute", onTrackUnmute));
+      boundTracks = [];
+    };
+    const bindTracks = () => {
+      unbindTracks();
+      boundTracks = stream?.getVideoTracks() ?? [];
+      boundTracks.forEach((track) => track.addEventListener("unmute", onTrackUnmute));
     };
     const onStreamTrackChange = () => {
-      if (!video || !stream || !cameraEnabled) return;
-      setPreviewState("waiting");
-      void attachVideoStream(video, stream, { signal: controller.signal }).then((started) => {
-        if (active) setPreviewState(started ? "rendering" : "unavailable");
-      });
+      bindTracks();
+      startAttachment();
     };
     if (video && stream && cameraEnabled) {
-      setPreviewState("waiting");
-      void attachVideoStream(video, stream, { signal: controller.signal }).then((started) => {
-        if (active) setPreviewState(started ? "rendering" : "unavailable");
-      });
-      video.addEventListener("loadeddata", markRendered);
-      video.addEventListener("playing", markRendered);
+      startAttachment();
+      playbackEvents.forEach((eventName) => video.addEventListener(eventName, markRendered));
       video.addEventListener("waiting", markWaiting);
       stream.addEventListener("addtrack", onStreamTrackChange);
       stream.addEventListener("removetrack", onStreamTrackChange);
-      videoTracks.forEach((track) => track.addEventListener("unmute", onTrackUnmute));
+      bindTracks();
     } else if (video) {
       video.srcObject = null;
       if (cameraEnabled) {
@@ -215,16 +261,15 @@ export function PreJoinPreview({
     return () => {
       active = false;
       if (noTrackTimer !== null) clearTimeout(noTrackTimer);
+      attachController?.abort();
       controller.abort();
       previewControllerRef.current?.abort();
       previewControllerRef.current = null;
-      video?.removeEventListener("loadeddata", markRendered);
-      video?.removeEventListener("playing", markRendered);
+      playbackEvents.forEach((eventName) => video?.removeEventListener(eventName, markRendered));
       video?.removeEventListener("waiting", markWaiting);
       stream?.removeEventListener("addtrack", onStreamTrackChange);
       stream?.removeEventListener("removetrack", onStreamTrackChange);
-      videoTracks.forEach((track) => track.removeEventListener("unmute", onTrackUnmute));
-      if (video?.srcObject === stream) video.srcObject = null;
+      unbindTracks();
     };
   }, [stream, cameraEnabled]);
 

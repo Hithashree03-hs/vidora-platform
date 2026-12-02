@@ -150,28 +150,44 @@ export function canSwitchCameraFacing(
   return false;
 }
 
-export function selectNextCameraForFacing(
+function cameraCandidatePriority(label: string): number {
+  const normalized = label.toLowerCase();
+  let score = 0;
+  if (/\b(macro|depth|tof|ir|infrared|bokeh|mono|tele|telephoto|ultrawide|ultra-wide|wide)\b/u.test(normalized)) {
+    score += 10;
+  }
+  if (/\bcamera2\s+[01]\b|\bcamera\s+[01]\b/u.test(normalized)) {
+    score -= 2;
+  }
+  return score;
+}
+
+export function selectCameraCandidatesForFacing(
   videoInputs: MediaDeviceOption[],
   currentDeviceId: string | undefined,
   targetFacing: "user" | "environment",
   currentTrackLabel?: string | null,
-): MediaDeviceOption | null {
+): MediaDeviceOption[] {
   const devices = [...new Map(
     videoInputs
       .filter((device) => Boolean(device.deviceId))
       .map((device) => [device.deviceId, device] as const),
   ).values()];
-  if (devices.length === 0) return null;
-  const matchingLabel = devices.find((device) =>
-    device.deviceId !== currentDeviceId && inferCameraFacingMode(device.label) === targetFacing,
-  );
-  if (matchingLabel) return matchingLabel;
+  if (devices.length === 0) return [];
+  const matchingLabels = devices
+    .filter((device) => device.deviceId !== currentDeviceId && inferCameraFacingMode(device.label) === targetFacing)
+    .sort((left, right) => cameraCandidatePriority(left.label) - cameraCandidatePriority(right.label));
+  if (matchingLabels.length > 0) return matchingLabels;
 
   const currentIndex = currentDeviceId
     ? devices.findIndex((device) => device.deviceId === currentDeviceId)
     : -1;
   if (currentIndex >= 0 && devices.length > 1) {
-    return devices[(currentIndex + 1) % devices.length];
+    const ordered: MediaDeviceOption[] = [];
+    for (let offset = 1; offset < devices.length; offset += 1) {
+      ordered.push(devices[(currentIndex + offset) % devices.length]);
+    }
+    return ordered;
   }
 
   const currentLabelFacing = inferCameraFacingMode(currentTrackLabel);
@@ -179,12 +195,21 @@ export function selectNextCameraForFacing(
     ? devices.find((device) => inferCameraFacingMode(device.label) === currentLabelFacing)
     : undefined;
   if (currentLabelDevice && devices.length > 1) {
-    return devices.find((device) => device.deviceId !== currentLabelDevice.deviceId) ?? null;
+    return devices.filter((device) => device.deviceId !== currentLabelDevice.deviceId);
   }
 
   // An absent/stale ID and generic labels do not identify the active sensor.
   // Let facingMode choose it instead of guessing and possibly selecting it again.
-  return null;
+  return [];
+}
+
+export function selectNextCameraForFacing(
+  videoInputs: MediaDeviceOption[],
+  currentDeviceId: string | undefined,
+  targetFacing: "user" | "environment",
+  currentTrackLabel?: string | null,
+): MediaDeviceOption | null {
+  return selectCameraCandidatesForFacing(videoInputs, currentDeviceId, targetFacing, currentTrackLabel)[0] ?? null;
 }
 
 export function findVideoRtpSender(peer: RTCPeerConnection): RTCRtpSender | undefined {
@@ -386,10 +411,11 @@ export function isCameraHardwareBusyError(cause: unknown): boolean {
   if (name === "NotReadableError" || name === "TrackStartError") return true;
   if (name !== "AbortError") return false;
   const message = cause instanceof Error ? cause.message.toLowerCase() : "";
-  return /camera|video source|capture device|track start/.test(message) && /busy|start|capture|unavailable|failed|abort/.test(message);
+  return /camera|videoinput|video source|video capture|capture device|track start|hardware|device in use/.test(message) &&
+    /busy|start|capture|unavailable|failed|abort|in use|error|timeout/.test(message);
 }
 
-export const CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS = [200, 400, 700] as const;
+export const CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS = [200, 400, 700, 1000] as const;
 
 export class CameraSwitchError extends Error {
   public readonly restoredTrack: MediaStreamTrack | null;
@@ -534,6 +560,7 @@ export async function acquireCameraTrackWithLockRecovery(options: {
   disallowSameDeviceId?: string;
   allowSameDeviceIdIfFacingModeMatches?: "user" | "environment";
   restoreConstraints?: MediaTrackConstraints;
+  restoreConstraintsList?: MediaTrackConstraints[];
   signal?: AbortSignal;
   frameTimeoutMs?: number;
 }): Promise<{ nextTrack: MediaStreamTrack; previousTrackStopped: boolean; verification: CameraTrackVerification }> {
@@ -672,25 +699,36 @@ export async function acquireCameraTrackWithLockRecovery(options: {
     }
 
     let restoredTrack: MediaStreamTrack | null = null;
-    if (options.restoreConstraints) {
+    const restoreCandidates = options.restoreConstraintsList?.length
+      ? options.restoreConstraintsList
+      : options.restoreConstraints
+        ? [options.restoreConstraints]
+        : [];
+    if (restoreCandidates.length > 0) {
       for (const delayMs of CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS) {
         await delayWithAbort(delayMs, options.signal);
-        let restoreStream: MediaStream | null = null;
-        try {
-          restoreStream = await navigator.mediaDevices.getUserMedia({ video: options.restoreConstraints, audio: false });
-          throwIfCameraOperationCancelled(options.signal);
-          const candidateTrack = restoreStream.getVideoTracks()[0] ?? null;
-          const ready = isUsableCameraTrack(candidateTrack, options.restoreConstraints) &&
-            await waitForCameraTrackReady(candidateTrack, CAMERA_TRACK_READY_TIMEOUT_MS, options.signal) &&
-            await waitForVideoTrackFrame(candidateTrack, { signal: options.signal, timeoutMs: options.frameTimeoutMs });
-          restoredTrack = ready ? candidateTrack : null;
-          stopUnusedStreamTracks(restoreStream, restoredTrack);
-          break;
-        } catch (restoreError) {
-          stopUnusedStreamTracks(restoreStream);
-          throwIfCameraOperationCancelled(options.signal);
-          if (!isCameraHardwareBusyError(restoreError)) break;
+        let sawBusyRestoreError = false;
+        for (const restoreConstraint of restoreCandidates) {
+          let restoreStream: MediaStream | null = null;
+          try {
+            restoreStream = await navigator.mediaDevices.getUserMedia({ video: restoreConstraint, audio: false });
+            throwIfCameraOperationCancelled(options.signal);
+            const candidateTrack = restoreStream.getVideoTracks()[0] ?? null;
+            const ready = isUsableCameraTrack(candidateTrack, restoreConstraint) &&
+              await waitForCameraTrackReady(candidateTrack, CAMERA_TRACK_READY_TIMEOUT_MS, options.signal) &&
+              await waitForVideoTrackFrame(candidateTrack, { signal: options.signal, timeoutMs: options.frameTimeoutMs });
+            restoredTrack = ready ? candidateTrack : null;
+            stopUnusedStreamTracks(restoreStream, restoredTrack);
+            if (restoredTrack) break;
+          } catch (restoreError) {
+            stopUnusedStreamTracks(restoreStream);
+            throwIfCameraOperationCancelled(options.signal);
+            if (isCameraHardwareBusyError(restoreError)) {
+              sawBusyRestoreError = true;
+            }
+          }
         }
+        if (restoredTrack || !sawBusyRestoreError) break;
       }
       throwIfCameraOperationCancelled(options.signal);
     }

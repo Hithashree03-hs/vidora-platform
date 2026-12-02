@@ -54,15 +54,31 @@ export function ParticipantTile({
     connectionState,
   } = participant;
 
+  useEffect(() => () => {
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     const element = videoRef.current;
     if (!element) return;
     const controller = new AbortController();
+    let attachController: AbortController | null = null;
     let noTrackTimer: ReturnType<typeof setTimeout> | null = null;
     previewControllerRef.current?.abort();
     previewControllerRef.current = controller;
-    const videoTracks = stream?.getVideoTracks() ?? [];
+    let boundTracks: MediaStreamTrack[] = [];
+    const playbackEvents = ["playing", "loadeddata", "loadedmetadata", "canplay", "resize", "timeupdate"] as const;
+
+    const clearNoTrackTimer = () => {
+      if (noTrackTimer !== null) {
+        clearTimeout(noTrackTimer);
+        noTrackTimer = null;
+      }
+    };
+    const hasLiveVideoTrack = () => Boolean(stream?.getVideoTracks().some((track) => track.readyState !== "ended"));
     const reportVideoState = (state: ParticipantVideoState) => {
       if (!active) return;
       setVideoState(state);
@@ -72,44 +88,84 @@ export function ParticipantTile({
       }
     };
     const markWaiting = () => reportVideoState("waiting");
-    const markUnavailable = () => reportVideoState("unavailable");
+    const markUnavailable = () => {
+      if (!hasLiveVideoTrack()) {
+        reportVideoState("unavailable");
+      }
+    };
     const markPlaying = () => {
       if (active && element.readyState >= 2 && element.videoWidth > 0 && element.videoHeight > 0) {
         reportVideoState("rendering");
       }
     };
-    const onTrackUnmute = () => {
-      if (stream && !isCameraOff) {
-        void attachVideoStream(element, stream, { signal: controller.signal }).then((started) => {
-          reportVideoState(started ? "rendering" : "unavailable");
-        });
-      }
-    };
-    const onStreamTrackChange = () => {
-      if (stream && !isCameraOff) {
-        reportVideoState("waiting");
-        void attachVideoStream(element, stream, { signal: controller.signal }).then((started) => {
-          reportVideoState(started ? "rendering" : "unavailable");
-        });
-      }
-    };
-
-    if (stream && !isCameraOff) {
+    const startAttachment = () => {
+      if (!active || !stream || isCameraOff) return;
+      clearNoTrackTimer();
+      attachController?.abort();
+      const nextAttach = new AbortController();
+      attachController = nextAttach;
+      const onOuterAbort = () => nextAttach.abort();
+      controller.signal.addEventListener("abort", onOuterAbort, { once: true });
       reportVideoState("waiting");
-      void attachVideoStream(element, stream, { signal: controller.signal }).then((started) => {
+      void attachVideoStream(element, stream, { signal: nextAttach.signal }).then((started) => {
+        controller.signal.removeEventListener("abort", onOuterAbort);
+        if (!active || nextAttach.signal.aborted) return;
         reportVideoState(started ? "rendering" : "unavailable");
       });
-      element.addEventListener("waiting", markWaiting);
-      element.addEventListener("stalled", markWaiting);
-      element.addEventListener("playing", markPlaying);
-      element.addEventListener("loadeddata", markPlaying);
-      stream.addEventListener("addtrack", onStreamTrackChange);
-      stream.addEventListener("removetrack", onStreamTrackChange);
-      videoTracks.forEach((track) => {
+    };
+    const onTrackUnmute = () => {
+      if (stream && !isCameraOff && hasLiveVideoTrack()) {
+        startAttachment();
+      }
+    };
+    const unbindTrackListeners = () => {
+      boundTracks.forEach((track) => {
+        track.removeEventListener("mute", markWaiting);
+        track.removeEventListener("unmute", onTrackUnmute);
+        track.removeEventListener("ended", markUnavailable);
+      });
+      boundTracks = [];
+    };
+    const bindTrackListeners = () => {
+      unbindTrackListeners();
+      boundTracks = stream?.getVideoTracks() ?? [];
+      boundTracks.forEach((track) => {
         track.addEventListener("mute", markWaiting);
         track.addEventListener("unmute", onTrackUnmute);
         track.addEventListener("ended", markUnavailable);
       });
+    };
+    const onStreamTrackChange = () => {
+      if (!active || !stream || isCameraOff) return;
+      bindTrackListeners();
+      if (hasLiveVideoTrack()) {
+        startAttachment();
+      } else {
+        attachController?.abort();
+        reportVideoState("waiting");
+        if (noTrackTimer === null) {
+          noTrackTimer = setTimeout(() => {
+            if (active && !hasLiveVideoTrack()) reportVideoState("unavailable");
+          }, 5_000);
+        }
+      }
+    };
+
+    if (stream && !isCameraOff) {
+      element.addEventListener("waiting", markWaiting);
+      element.addEventListener("stalled", markWaiting);
+      playbackEvents.forEach((eventName) => element.addEventListener(eventName, markPlaying));
+      stream.addEventListener("addtrack", onStreamTrackChange);
+      stream.addEventListener("removetrack", onStreamTrackChange);
+      bindTrackListeners();
+      if (hasLiveVideoTrack()) {
+        startAttachment();
+      } else {
+        reportVideoState("waiting");
+        noTrackTimer = setTimeout(() => {
+          if (active && !hasLiveVideoTrack()) reportVideoState("unavailable");
+        }, 5_000);
+      }
     } else {
       element.srcObject = null;
       reportVideoState(isCameraOff ? "inactive" : "waiting");
@@ -118,24 +174,17 @@ export function ParticipantTile({
 
     return () => {
       active = false;
-      if (noTrackTimer !== null) clearTimeout(noTrackTimer);
+      clearNoTrackTimer();
+      attachController?.abort();
       controller.abort();
       previewControllerRef.current?.abort();
       previewControllerRef.current = null;
       element.removeEventListener("waiting", markWaiting);
       element.removeEventListener("stalled", markWaiting);
-      element.removeEventListener("playing", markPlaying);
-      element.removeEventListener("loadeddata", markPlaying);
+      playbackEvents.forEach((eventName) => element.removeEventListener(eventName, markPlaying));
       stream?.removeEventListener("addtrack", onStreamTrackChange);
       stream?.removeEventListener("removetrack", onStreamTrackChange);
-      videoTracks.forEach((track) => {
-        track.removeEventListener("mute", markWaiting);
-        track.removeEventListener("unmute", onTrackUnmute);
-        track.removeEventListener("ended", markUnavailable);
-      });
-      if (element?.srcObject === stream) {
-        element.srcObject = null;
-      }
+      unbindTrackListeners();
     };
   }, [stream, isCameraOff, onVideoStateChange]);
 

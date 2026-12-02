@@ -14,9 +14,12 @@ import type {
   TrackPublication,
 } from "livekit-client";
 import {
+  acquireCameraTrackWithLockRecovery,
   CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS,
   CAMERA_TRACK_READY_TIMEOUT_MS,
   CameraOperationCancelledError,
+  CameraSwitchError,
+  getCameraTrackVerification,
   isCameraHardwareBusyError,
   type CameraTrackVerification,
   waitForCameraTrackReady,
@@ -27,9 +30,18 @@ import { waitForVideoTrackFrame } from "./callMedia";
 type LiveKitSdk = typeof import("livekit-client");
 const DISCONNECTED = "disconnected" as ConnectionState;
 type CameraFacingMode = "user" | "environment";
+type SimulcastCodecSenderEntry = {
+  mediaStreamTrack?: MediaStreamTrack;
+  sender?: RTCRtpSender;
+};
 type RestartableCameraTrack = {
   mediaStreamTrack?: MediaStreamTrack;
+  sender?: RTCRtpSender;
+  isMuted?: boolean;
+  simulcastCodecs?: Map<string, SimulcastCodecSenderEntry>;
   restartTrack?: (options: { deviceId?: string; facingMode?: CameraFacingMode }) => Promise<void>;
+  replaceTrack?: (track: MediaStreamTrack, options?: { userProvidedTrack?: boolean }) => Promise<unknown>;
+  setDeviceId?: (deviceId: ConstrainDOMString) => Promise<boolean>;
 };
 type CameraOperationContext = { signal?: AbortSignal; generation: number; room: Room };
 
@@ -40,6 +52,7 @@ export type LiveKitClientCallbacks = {
   onParticipantDisconnected?: (participant: RemoteParticipant) => void;
   onStreamsChanged?: (streams: LiveKitRemoteStreamMap) => void;
   onTrackMuteChanged?: (userId: string, kind: "audio" | "video", muted: boolean) => void;
+  onLocalCameraStateChanged?: (enabled: boolean) => void;
   onScreenShareChanged?: (sharing: boolean) => void;
   onActiveSpeakersChanged?: (speakerUserIds: string[]) => void;
   onConnectionStateChanged?: (state: ConnectionState) => void;
@@ -50,6 +63,7 @@ export type LiveKitClientCallbacks = {
 
 export class LiveKitCallSession {
   private room: Room | null = null;
+  private sdk: LiveKitSdk | null = null;
   private encryptionWorker: Worker | null = null;
   private preferredCameraFacingMode: "user" | "environment" | null = null;
   private preferredVideoDeviceId: string | undefined = undefined;
@@ -86,6 +100,7 @@ export class LiveKitCallSession {
 
     // If a room already exists, disconnect first
     await this.disconnect();
+    this.sdk = sdk;
 
     let e2eeOptions: { keyProvider: InstanceType<LiveKitSdk["ExternalE2EEKeyProvider"]>; worker: Worker } | undefined;
     if (options.encryptionKey) {
@@ -128,12 +143,28 @@ export class LiveKitCallSession {
 
       // Publish local media according to initial state
       if (options.cameraEnabled !== false) {
-        await room.localParticipant.setCameraEnabled(true, {
+        const cameraOptions = {
           ...(options.videoDeviceId ? { deviceId: options.videoDeviceId } : {}),
           ...(!options.videoDeviceId && this.preferredCameraFacingMode ? { facingMode: this.preferredCameraFacingMode } : {}),
-        }).catch((err) => {
-          this.callbacks.onError?.(new Error(`Could not publish camera: ${err.message}`));
-        });
+        };
+        let publishError: unknown = null;
+        for (let attempt = 0; attempt <= CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS.length; attempt += 1) {
+          try {
+            await room.localParticipant.setCameraEnabled(true, cameraOptions);
+            publishError = null;
+            break;
+          } catch (err) {
+            publishError = err;
+            if (!isCameraHardwareBusyError(err) || attempt === CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS.length) {
+              break;
+            }
+            await waitForCameraHardwareRelease(CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS[attempt]);
+          }
+        }
+        if (publishError) {
+          const errMessage = publishError instanceof Error ? publishError.message : String(publishError);
+          this.callbacks.onError?.(new Error(`Could not publish camera: ${errMessage}`));
+        }
       } else {
         await room.localParticipant.setCameraEnabled(false).catch(() => undefined);
       }
@@ -195,12 +226,16 @@ export class LiveKitCallSession {
     room.on(sdk.RoomEvent.LocalTrackPublished, (publication) => {
       if (publication.source === sdk.Track.Source.ScreenShare) {
         this.callbacks.onScreenShareChanged?.(true);
+      } else if (publication.source === sdk.Track.Source.Camera) {
+        this.callbacks.onLocalCameraStateChanged?.(this.isCameraEnabled());
       }
     });
 
     room.on(sdk.RoomEvent.LocalTrackUnpublished, (publication) => {
       if (publication.source === sdk.Track.Source.ScreenShare) {
         this.callbacks.onScreenShareChanged?.(false);
+      } else if (publication.source === sdk.Track.Source.Camera) {
+        this.callbacks.onLocalCameraStateChanged?.(this.isCameraEnabled());
       }
     });
 
@@ -217,21 +252,14 @@ export class LiveKitCallSession {
       sdk.RoomEvent.TrackSubscribed,
       (track: RemoteTrack, _publication: RemoteTrackPublication, participant: RemoteParticipant) => {
         const userId = participant.identity;
-        let stream = this.remoteStreams[userId];
-        if (!stream) {
-          stream = new MediaStream();
-          this.remoteStreams[userId] = stream;
-        }
-
-        if (track.mediaStreamTrack) {
-          // Remove existing track of same kind if any
-          const existing = track.kind === sdk.Track.Kind.Video
-            ? stream.getVideoTracks()
-            : stream.getAudioTracks();
-          existing.forEach((t) => stream.removeTrack(t));
-
-          stream.addTrack(track.mediaStreamTrack);
-        }
+        const previousTracks = this.remoteStreams[userId]?.getTracks() ?? [];
+        const preservedTracks = track.mediaStreamTrack
+          ? previousTracks.filter((existing) => existing.kind !== track.kind && existing.readyState !== "ended")
+          : previousTracks;
+        const nextTracks = track.mediaStreamTrack
+          ? [...preservedTracks, track.mediaStreamTrack]
+          : preservedTracks;
+        this.remoteStreams[userId] = new MediaStream(nextTracks);
 
         this.callbacks.onStreamsChanged?.({ ...this.remoteStreams });
       },
@@ -243,9 +271,13 @@ export class LiveKitCallSession {
         const userId = participant.identity;
         const stream = this.remoteStreams[userId];
         if (stream && track.mediaStreamTrack) {
-          stream.removeTrack(track.mediaStreamTrack);
-          if (stream.getTracks().length === 0) {
+          const remaining = stream.getTracks().filter(
+            (existing) => existing !== track.mediaStreamTrack && existing.readyState !== "ended",
+          );
+          if (remaining.length === 0) {
             delete this.remoteStreams[userId];
+          } else {
+            this.remoteStreams[userId] = new MediaStream(remaining);
           }
           this.callbacks.onStreamsChanged?.({ ...this.remoteStreams });
         }
@@ -255,11 +287,17 @@ export class LiveKitCallSession {
     room.on(sdk.RoomEvent.TrackMuted, (publication: TrackPublication, participant: Participant) => {
       const kind = publication.kind === sdk.Track.Kind.Audio ? "audio" : "video";
       this.callbacks.onTrackMuteChanged?.(participant.identity, kind, true);
+      if (participant === room.localParticipant && publication.source === sdk.Track.Source.Camera) {
+        this.callbacks.onLocalCameraStateChanged?.(this.isCameraEnabled());
+      }
     });
 
     room.on(sdk.RoomEvent.TrackUnmuted, (publication: TrackPublication, participant: Participant) => {
       const kind = publication.kind === sdk.Track.Kind.Audio ? "audio" : "video";
       this.callbacks.onTrackMuteChanged?.(participant.identity, kind, false);
+      if (participant === room.localParticipant && publication.source === sdk.Track.Source.Camera) {
+        this.callbacks.onLocalCameraStateChanged?.(this.isCameraEnabled());
+      }
     });
 
     room.on(sdk.RoomEvent.ActiveSpeakersChanged, (speakers: Participant[]) => {
@@ -275,14 +313,37 @@ export class LiveKitCallSession {
         this.preferredVideoDeviceId = deviceId;
         this.preferredCameraFacingMode = null;
       }
+      const targetDeviceId = deviceId ?? this.preferredVideoDeviceId;
+      const existingCamera = this.getCameraRestartTrack();
+      if (enabled && existingCamera?.isMuted && targetDeviceId && typeof existingCamera.setDeviceId === "function") {
+        await existingCamera.setDeviceId({ exact: targetDeviceId }).catch(() => undefined);
+      }
       const options = enabled
-        ? (deviceId ?? this.preferredVideoDeviceId)
-          ? { deviceId: (deviceId ?? this.preferredVideoDeviceId)! }
+        ? targetDeviceId
+          ? { deviceId: targetDeviceId }
           : this.preferredCameraFacingMode
             ? { facingMode: this.preferredCameraFacingMode }
             : undefined
         : undefined;
       await this.room.localParticipant.setCameraEnabled(enabled, options);
+      const isEnabled = this.isCameraEnabled();
+      if (enabled && isEnabled && (this.preferredVideoDeviceId || this.preferredCameraFacingMode)) {
+        const activeTrack = this.getActiveVideoTrack();
+        const settings = this.getCameraTrackSettings(activeTrack);
+        const deviceMismatch = Boolean(
+          this.preferredVideoDeviceId && settings?.deviceId && settings.deviceId !== this.preferredVideoDeviceId,
+        );
+        const facingMismatch = Boolean(
+          this.preferredCameraFacingMode && settings?.facingMode && settings.facingMode !== this.preferredCameraFacingMode,
+        );
+        if (activeTrack && (deviceMismatch || facingMismatch)) {
+          if (this.preferredCameraFacingMode) {
+            await this.switchCameraFacingMode(this.preferredCameraFacingMode, this.preferredVideoDeviceId);
+          } else if (this.preferredVideoDeviceId) {
+            await this.switchCamera(this.preferredVideoDeviceId, this.preferredCameraFacingMode);
+          }
+        }
+      }
       return this.isCameraEnabled() === enabled;
     } catch (err) {
       this.callbacks.onError?.(err instanceof Error ? err : new Error("Could not toggle camera"));
@@ -296,6 +357,14 @@ export class LiveKitCallSession {
 
   public getCameraVerification(): CameraTrackVerification | null {
     return this.cameraVerification;
+  }
+
+  public getPreferredVideoDeviceId(): string | undefined {
+    return this.preferredVideoDeviceId;
+  }
+
+  public getPreferredCameraFacingMode(): CameraFacingMode | null {
+    return this.preferredCameraFacingMode;
   }
 
   public getActiveVideoTrack(): MediaStreamTrack | null {
@@ -494,19 +563,256 @@ export class LiveKitCallSession {
     return tracks.length ? new MediaStream(tracks) : null;
   }
 
-  public async switchCamera(
-    deviceId: string,
-    facingMode: "user" | "environment" | null = null,
-    signal?: AbortSignal,
+  private async adoptLocalVideoTrack(
+    room: Room,
+    camera: RestartableCameraTrack | null,
+    nextTrack: MediaStreamTrack,
+    operation: CameraOperationContext,
   ): Promise<boolean> {
+    if (!this.isCameraOperationCurrent(operation)) {
+      if (nextTrack.readyState !== "ended") nextTrack.stop();
+      return false;
+    }
+    const activeCamera = this.getCameraRestartTrack() ?? camera;
+    if (
+      activeCamera &&
+      typeof activeCamera.replaceTrack === "function" &&
+      activeCamera.sender &&
+      !activeCamera.isMuted
+    ) {
+      await activeCamera.replaceTrack(nextTrack, { userProvidedTrack: false });
+      if (!this.isCameraOperationCurrent(operation)) {
+        if (nextTrack.readyState !== "ended") nextTrack.stop();
+        return false;
+      }
+      if (activeCamera.simulcastCodecs) {
+        const sourceForClones = activeCamera.mediaStreamTrack ?? nextTrack;
+        for (const simulcastEntry of activeCamera.simulcastCodecs.values()) {
+          if (simulcastEntry.sender && simulcastEntry.sender.transport?.state !== "closed") {
+            const oldSimulcastTrack = simulcastEntry.mediaStreamTrack;
+            const cloned = sourceForClones.clone();
+            simulcastEntry.mediaStreamTrack = cloned;
+            await simulcastEntry.sender.replaceTrack(cloned);
+            if (oldSimulcastTrack && oldSimulcastTrack !== cloned && oldSimulcastTrack !== nextTrack && oldSimulcastTrack.readyState !== "ended") {
+              oldSimulcastTrack.stop();
+            }
+          }
+        }
+      }
+    } else {
+      if (activeCamera) {
+        await room.localParticipant.unpublishTrack(activeCamera as never, true).catch(() => undefined);
+      }
+      if (!this.isCameraOperationCurrent(operation)) {
+        if (nextTrack.readyState !== "ended") nextTrack.stop();
+        return false;
+      }
+      const LocalVideoTrackCtor = this.sdk?.LocalVideoTrack;
+      const trackToPublish = LocalVideoTrackCtor
+        ? new LocalVideoTrackCtor(nextTrack, nextTrack.getConstraints(), false)
+        : nextTrack;
+      await room.localParticipant.publishTrack(
+        trackToPublish as never,
+        { source: this.sdk?.Track.Source.Camera ?? ("camera" as never) },
+      );
+      if (!this.isCameraOperationCurrent(operation)) {
+        if (nextTrack.readyState !== "ended") nextTrack.stop();
+        return false;
+      }
+    }
+
+    const resolvedDeviceId = this.getCameraTrackSettings(nextTrack)?.deviceId;
+    if (resolvedDeviceId) {
+      const localParticipant = room.localParticipant as { activeDeviceMap?: Map<MediaDeviceKind, string> };
+      localParticipant.activeDeviceMap?.set?.("videoinput", resolvedDeviceId);
+      const roomWithDefaults = room as unknown as {
+        options?: { videoCaptureDefaults?: { deviceId?: ConstrainDOMString } };
+      };
+      if (roomWithDefaults.options?.videoCaptureDefaults) {
+        roomWithDefaults.options.videoCaptureDefaults.deviceId = { exact: resolvedDeviceId };
+      }
+    }
+    return true;
+  }
+
+  private async switchWithReplaceTrack(options: {
+    room: Room;
+    camera: RestartableCameraTrack;
+    operation: CameraOperationContext;
+    previousTrack: MediaStreamTrack | null;
+    previousDeviceId?: string;
+    previousFacing?: CameraFacingMode;
+    prevDeviceId?: string;
+    prevFacing: CameraFacingMode | null;
+    candidateDeviceIds: string[];
+    facingMode: CameraFacingMode | null;
+    disallowSameDeviceId?: string;
+    defaultFailureMessage: string;
+  }): Promise<boolean> {
+    const {
+      room,
+      camera,
+      operation,
+      previousTrack,
+      previousDeviceId,
+      previousFacing,
+      prevDeviceId,
+      prevFacing,
+      candidateDeviceIds,
+      facingMode,
+      disallowSameDeviceId,
+      defaultFailureMessage,
+    } = options;
+
+    const constraintsList: MediaTrackConstraints[] = candidateDeviceIds.map((id) => ({
+      deviceId: { exact: id },
+      ...(facingMode ? { facingMode: { ideal: facingMode } } : {}),
+    }));
+    if (facingMode) {
+      constraintsList.push({ facingMode: { exact: facingMode } });
+      constraintsList.push({ facingMode: { ideal: facingMode } });
+    }
+
+    const restoreConstraintsList: MediaTrackConstraints[] = [];
+    if (previousDeviceId) {
+      restoreConstraintsList.push({
+        deviceId: { exact: previousDeviceId },
+        ...(previousFacing ? { facingMode: { ideal: previousFacing } } : {}),
+      });
+    }
+    if (previousFacing) {
+      restoreConstraintsList.push({ facingMode: { exact: previousFacing } });
+      restoreConstraintsList.push({ facingMode: { ideal: previousFacing } });
+    }
+
+    let failure: unknown = new Error(defaultFailureMessage);
+    let previousTrackStopped = false;
+    let restoredTrack: MediaStreamTrack | null = null;
+    let acquiredTrack: MediaStreamTrack | null = null;
+
+    try {
+      const acquired = await acquireCameraTrackWithLockRecovery({
+        constraintsList,
+        currentTrack: previousTrack,
+        disallowSameDeviceId,
+        allowSameDeviceIdIfFacingModeMatches: facingMode ?? undefined,
+        restoreConstraints: restoreConstraintsList[0],
+        restoreConstraintsList,
+        signal: operation.signal,
+      });
+      previousTrackStopped = acquired.previousTrackStopped;
+      acquiredTrack = acquired.nextTrack;
+      if (!this.isCameraOperationCurrent(operation)) {
+        if (acquired.nextTrack.readyState !== "ended") acquired.nextTrack.stop();
+        return false;
+      }
+
+      const adopted = await this.adoptLocalVideoTrack(room, camera, acquired.nextTrack, operation);
+      if (!adopted) return false;
+
+      const activeTrack = this.getActiveVideoTrack() ?? acquired.nextTrack;
+      const settings = this.getCameraTrackSettings(activeTrack);
+      const resolvedFacing = settings?.facingMode === "user" || settings?.facingMode === "environment"
+        ? settings.facingMode
+        : facingMode;
+      this.cameraVerification = acquired.verification;
+      this.preferredVideoDeviceId = settings?.deviceId || candidateDeviceIds[0] || undefined;
+      this.preferredCameraFacingMode = resolvedFacing ?? null;
+      return true;
+    } catch (err) {
+      if (acquiredTrack && acquiredTrack !== this.getActiveVideoTrack() && acquiredTrack.readyState !== "ended") {
+        acquiredTrack.stop();
+      }
+      if (err instanceof CameraOperationCancelledError || !this.isCameraOperationCurrent(operation)) {
+        if (err instanceof CameraSwitchError && err.restoredTrack && err.restoredTrack.readyState !== "ended") {
+          err.restoredTrack.stop();
+        }
+        return false;
+      }
+      failure = err instanceof CameraSwitchError ? ((err as Error & { cause?: unknown }).cause ?? err) : err;
+      if (err instanceof CameraSwitchError) {
+        previousTrackStopped = err.previousTrackStopped;
+        restoredTrack = err.restoredTrack;
+      } else if (previousTrackStopped && restoreConstraintsList.length > 0) {
+        try {
+          const recovered = await acquireCameraTrackWithLockRecovery({
+            constraintsList: restoreConstraintsList,
+            currentTrack: null,
+            signal: operation.signal,
+          });
+          restoredTrack = recovered.nextTrack;
+        } catch {
+          restoredTrack = null;
+        }
+      }
+    }
+
+    let restored = false;
+    if (previousTrackStopped) {
+      if (restoredTrack) {
+        try {
+          restored = await this.adoptLocalVideoTrack(room, camera, restoredTrack, operation);
+        } catch {
+          if (restoredTrack.readyState !== "ended") restoredTrack.stop();
+          restored = false;
+        }
+      }
+      if (!this.isCameraOperationCurrent(operation)) return false;
+
+      if (restored && restoredTrack) {
+        const settings = this.getCameraTrackSettings(restoredTrack);
+        const restoredFacing = settings?.facingMode === "user" || settings?.facingMode === "environment"
+          ? settings.facingMode
+          : previousFacing ?? prevFacing ?? null;
+        this.cameraVerification = getCameraTrackVerification(restoredTrack, restoreConstraintsList[0], true);
+        this.preferredVideoDeviceId = settings?.deviceId ?? previousDeviceId ?? prevDeviceId;
+        this.preferredCameraFacingMode = restoredFacing;
+      } else {
+        this.preferredVideoDeviceId = prevDeviceId;
+        this.preferredCameraFacingMode = prevFacing;
+        try {
+          await room.localParticipant.setCameraEnabled(false);
+          if (!this.isCameraOperationCurrent(operation)) return false;
+        } catch {
+          // Keep the saved selector so the user can try enabling the camera again.
+        }
+      }
+    } else {
+      this.preferredVideoDeviceId = prevDeviceId;
+      this.preferredCameraFacingMode = prevFacing;
+    }
+
+    if (!this.isCameraOperationCurrent(operation)) return false;
+    this.callbacks.onError?.(failure instanceof Error ? failure : new Error(defaultFailureMessage));
+    return false;
+  }
+
+  private async switchCameraInternal(options: {
+    candidateDeviceIds: string[];
+    facingMode: CameraFacingMode | null;
+    signal?: AbortSignal;
+    requireDeviceIdMatchOnSwitchActiveDevice: boolean;
+    defaultFailureMessage: string;
+  }): Promise<boolean> {
     if (!this.room) return false;
     const room = this.room;
-    const operation: CameraOperationContext = { signal, generation: this.cameraOperationGeneration, room };
+    this.cameraOperationGeneration += 1;
+    const operation: CameraOperationContext = {
+      signal: options.signal,
+      generation: this.cameraOperationGeneration,
+      room,
+    };
     const prevDeviceId = this.preferredVideoDeviceId;
     const prevFacing = this.preferredCameraFacingMode;
+    const primaryTargetId = options.candidateDeviceIds[0];
+
     if (!this.isCameraEnabled()) {
-      this.preferredVideoDeviceId = deviceId;
-      this.preferredCameraFacingMode = facingMode;
+      this.preferredVideoDeviceId = primaryTargetId;
+      this.preferredCameraFacingMode = options.facingMode;
+      const mutedCamera = this.getCameraRestartTrack();
+      if (primaryTargetId && typeof mutedCamera?.setDeviceId === "function") {
+        await mutedCamera.setDeviceId({ exact: primaryTargetId }).catch(() => undefined);
+      }
       return true;
     }
 
@@ -516,51 +822,87 @@ export class LiveKitCallSession {
     const previousFacing = previousSettings?.facingMode === "user" || previousSettings?.facingMode === "environment"
       ? previousSettings.facingMode
       : prevFacing ?? undefined;
-    let failure: unknown = new Error("Could not switch camera device");
-    try {
-      const switched = await room.switchActiveDevice("videoinput", deviceId);
-      if (!this.isCameraOperationCurrent(operation)) {
-        this.stopLateCameraTrack(room, previousTrack);
-        return false;
-      }
-      const verification = switched !== false
-        ? await this.waitForCameraMatch(deviceId, facingMode ?? undefined, previousTrack, operation)
-        : null;
-      if (verification) {
-        if (!this.isCameraOperationCurrent(operation)) return false;
-        this.cameraVerification = verification;
-        this.preferredVideoDeviceId = deviceId;
-        this.preferredCameraFacingMode = facingMode;
-        return true;
-      }
-      failure = new Error("The selected camera did not become active.");
-    } catch (err) {
-      failure = err;
+    const camera = this.getCameraRestartTrack();
+
+    if (
+      camera &&
+      typeof camera.replaceTrack === "function" &&
+      typeof navigator !== "undefined" &&
+      typeof navigator.mediaDevices?.getUserMedia === "function"
+    ) {
+      return this.switchWithReplaceTrack({
+        room,
+        camera,
+        operation,
+        previousTrack,
+        previousDeviceId,
+        previousFacing,
+        prevDeviceId,
+        prevFacing,
+        candidateDeviceIds: options.candidateDeviceIds,
+        facingMode: options.facingMode,
+        disallowSameDeviceId: previousDeviceId,
+        defaultFailureMessage: options.defaultFailureMessage,
+      });
     }
 
-    try {
-      const verification = await this.restartCamera({ deviceId, ...(facingMode ? { facingMode } : {}) }, operation, previousTrack);
-      if (verification) {
-        if (!this.isCameraOperationCurrent(operation)) return false;
-        this.cameraVerification = verification;
-        this.preferredVideoDeviceId = deviceId;
-        this.preferredCameraFacingMode = facingMode;
-        return true;
-      }
-    } catch (err) {
-      failure = err;
-    }
-
-    if (facingMode && this.isCameraOperationCurrent(operation)) {
+    let failure: unknown = new Error(options.defaultFailureMessage);
+    for (const targetDeviceId of options.candidateDeviceIds) {
+      if (!this.isCameraOperationCurrent(operation)) return false;
       try {
-        const verification = await this.restartCamera({ facingMode }, operation, previousTrack);
+        const switched = await room.switchActiveDevice("videoinput", targetDeviceId);
+        if (!this.isCameraOperationCurrent(operation)) {
+          this.stopLateCameraTrack(room, previousTrack);
+          return false;
+        }
+        const verification = switched !== false
+          ? await this.waitForCameraMatch(targetDeviceId, options.facingMode ?? undefined, previousTrack, operation)
+          : null;
+        if (verification) {
+          if (!this.isCameraOperationCurrent(operation)) return false;
+          this.cameraVerification = verification;
+          this.preferredVideoDeviceId = targetDeviceId;
+          this.preferredCameraFacingMode = options.facingMode;
+          return true;
+        }
+        failure = new Error("The selected camera did not become active.");
+      } catch (err) {
+        failure = err;
+      }
+
+      if (!this.isCameraOperationCurrent(operation)) return false;
+      try {
+        const verification = await this.restartCamera(
+          { deviceId: targetDeviceId, ...(options.facingMode ? { facingMode: options.facingMode } : {}) },
+          operation,
+          previousTrack,
+        );
+        if (verification) {
+          if (!this.isCameraOperationCurrent(operation)) return false;
+          this.cameraVerification = verification;
+          this.preferredVideoDeviceId = options.requireDeviceIdMatchOnSwitchActiveDevice
+            ? targetDeviceId
+            : (this.getCameraTrackSettings()?.deviceId || undefined);
+          this.preferredCameraFacingMode = options.facingMode;
+          return true;
+        }
+        failure = new Error("The requested camera direction did not become active.");
+      } catch (err) {
+        failure = err;
+      }
+    }
+
+    if (options.facingMode && this.isCameraOperationCurrent(operation)) {
+      try {
+        const verification = await this.restartCamera({ facingMode: options.facingMode }, operation, previousTrack);
         if (verification) {
           if (!this.isCameraOperationCurrent(operation)) return false;
           this.cameraVerification = verification;
           this.preferredVideoDeviceId = this.getCameraTrackSettings()?.deviceId || undefined;
-          this.preferredCameraFacingMode = facingMode;
+          this.preferredCameraFacingMode = options.facingMode;
           return true;
         }
+        failure = new Error("The requested camera direction did not become active.");
       } catch (err) {
         failure = err;
       }
@@ -588,8 +930,22 @@ export class LiveKitCallSession {
     if (!this.isCameraOperationCurrent(operation)) return false;
     this.callbacks.onError?.(failure instanceof Error
       ? failure
-      : new Error(restored ? "Could not switch camera device; the previous camera was restored." : "Could not switch camera device or restore the previous camera."));
+      : new Error(restored ? "Could not switch camera; the previous camera was restored." : "Could not switch camera or restore the previous camera."));
     return false;
+  }
+
+  public async switchCamera(
+    deviceId: string,
+    facingMode: "user" | "environment" | null = null,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    return this.switchCameraInternal({
+      candidateDeviceIds: deviceId ? [deviceId] : [],
+      facingMode,
+      signal,
+      requireDeviceIdMatchOnSwitchActiveDevice: true,
+      defaultFailureMessage: "Could not switch camera device",
+    });
   }
 
   /**
@@ -598,105 +954,21 @@ export class LiveKitCallSession {
    */
   public async switchCameraFacingMode(
     facingMode: CameraFacingMode,
-    targetDeviceId?: string,
+    targetDeviceId?: string | string[],
     signal?: AbortSignal,
   ): Promise<boolean> {
-    if (!this.room) return false;
-    const room = this.room;
-    const operation: CameraOperationContext = { signal, generation: this.cameraOperationGeneration, room };
-    const prevFacing = this.preferredCameraFacingMode;
-    const prevDeviceId = this.preferredVideoDeviceId;
-    if (!this.isCameraEnabled()) {
-      this.preferredCameraFacingMode = facingMode;
-      this.preferredVideoDeviceId = targetDeviceId;
-      return true;
-    }
-
-    const previousTrack = this.getActiveVideoTrack();
-    const previousSettings = this.getCameraTrackSettings(previousTrack);
-    const previousDeviceId = previousSettings?.deviceId || prevDeviceId;
-    const previousFacing = previousSettings?.facingMode === "user" || previousSettings?.facingMode === "environment"
-      ? previousSettings.facingMode
-      : prevFacing ?? undefined;
-    let failure: unknown = new Error("Could not switch camera facing mode");
-
-    if (targetDeviceId) {
-      try {
-        const switched = await room.switchActiveDevice("videoinput", targetDeviceId);
-        if (!this.isCameraOperationCurrent(operation)) {
-          this.stopLateCameraTrack(room, previousTrack);
-          return false;
-        }
-        const verification = switched !== false
-          ? await this.waitForCameraMatch(targetDeviceId, facingMode, previousTrack, operation)
-          : null;
-        if (verification) {
-          if (!this.isCameraOperationCurrent(operation)) return false;
-          this.cameraVerification = verification;
-          this.preferredCameraFacingMode = facingMode;
-          this.preferredVideoDeviceId = targetDeviceId;
-          return true;
-        }
-        failure = new Error("The selected camera did not become active.");
-      } catch (err) {
-        failure = err;
-      }
-    }
-
-    try {
-      const verification = await this.restartCamera({ ...(targetDeviceId ? { deviceId: targetDeviceId } : {}), facingMode }, operation, previousTrack);
-      if (verification) {
-        if (!this.isCameraOperationCurrent(operation)) return false;
-        this.cameraVerification = verification;
-        const activeDeviceId = this.getCameraTrackSettings()?.deviceId;
-        this.preferredCameraFacingMode = facingMode;
-        this.preferredVideoDeviceId = activeDeviceId || undefined;
-        return true;
-      }
-      failure = new Error("The requested camera direction did not become active.");
-    } catch (err) {
-      failure = err;
-    }
-
-    if (targetDeviceId && this.isCameraOperationCurrent(operation)) {
-      try {
-        const verification = await this.restartCamera({ facingMode }, operation, previousTrack);
-        if (verification) {
-          if (!this.isCameraOperationCurrent(operation)) return false;
-          this.cameraVerification = verification;
-          this.preferredCameraFacingMode = facingMode;
-          this.preferredVideoDeviceId = this.getCameraTrackSettings()?.deviceId || undefined;
-          return true;
-        }
-      } catch (err) {
-        failure = err;
-      }
-    }
-
-    if (!this.isCameraOperationCurrent(operation)) return false;
-
-      const restoredCamera = await this.restorePreviousCamera(previousDeviceId, previousFacing, operation, previousTrack);
-    if (!this.isCameraOperationCurrent(operation)) return false;
-    const restored = restoredCamera !== null;
-    this.preferredCameraFacingMode = restored
-      ? restoredCamera.facingMode ?? previousFacing ?? prevFacing ?? null
-      : prevFacing;
-    this.preferredVideoDeviceId = restored
-      ? restoredCamera.deviceId ?? previousDeviceId ?? prevDeviceId
-      : prevDeviceId;
-    if (!restored) {
-      try {
-        await room.localParticipant.setCameraEnabled(false);
-        if (!this.isCameraOperationCurrent(operation)) return false;
-      } catch {
-        // Keep the saved selector so the user can try enabling the camera again.
-      }
-    }
-    if (!this.isCameraOperationCurrent(operation)) return false;
-    this.callbacks.onError?.(failure instanceof Error
-      ? failure
-      : new Error(restored ? "Could not switch camera; the previous camera was restored." : "Could not switch camera or restore the previous camera."));
-    return false;
+    const candidateDeviceIds = Array.isArray(targetDeviceId)
+      ? targetDeviceId.filter(Boolean)
+      : targetDeviceId
+        ? [targetDeviceId]
+        : [];
+    return this.switchCameraInternal({
+      candidateDeviceIds,
+      facingMode,
+      signal,
+      requireDeviceIdMatchOnSwitchActiveDevice: false,
+      defaultFailureMessage: "Could not switch camera facing mode",
+    });
   }
 
   public async switchMicrophone(deviceId: string): Promise<boolean> {
@@ -728,6 +1000,7 @@ export class LiveKitCallSession {
   public async disconnect(): Promise<void> {
     this.cameraOperationGeneration += 1;
     this.cameraVerification = null;
+    this.sdk = null;
     const room = this.room;
     this.room = null;
     if (room) {
