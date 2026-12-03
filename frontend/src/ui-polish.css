@@ -371,6 +371,11 @@ footer span { color: var(--text); }
 .vidora.light .page-content .lesson-comment-reply {
   border-left-color: #0e7490;
 }
+.vidora .page-content .comment-replies .lesson-comment-reply {
+  margin-left: 0;
+  border-left-width: 1px;
+  border-left-color: var(--border);
+}
 .vidora .page-content .comment-actions button {
   transition: transform 140ms ease, background 140ms ease, border-color 140ms ease;
 }

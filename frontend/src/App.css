@@ -281,7 +281,13 @@ h1, h2 { font-family: 'Space Grotesk', sans-serif; }
 .comments-form textarea { resize: vertical; }
 .comments-form > button, .comment-actions button { justify-self: start; }
 .lesson-comment { min-width: 0; margin: 14px 0; padding: 15px; border: 1px solid var(--border); border-radius: 10px; overflow-wrap: anywhere; }
-.lesson-comment-reply { margin-left: clamp(10px, 4vw, 28px); }
+.lesson-comment-reply { margin-left: clamp(8px, 3vw, 24px); }
+.comment-replies { margin-left: clamp(8px, 2.5vw, 22px); border-left: 2px solid color-mix(in srgb, var(--accent-cool) 55%, var(--border)); padding-left: 12px; margin-top: 12px; }
+.comment-replies .lesson-comment-reply { margin-left: 0; border-left-width: 1px; border-left-color: var(--border); }
+.reply-parent-context { display: inline-flex; align-items: center; margin-bottom: 8px; padding: 2px 8px; border-radius: 999px; background: var(--panel2); color: var(--muted); font-size: 11px; font-weight: 600; }
+.comment-mention { display: inline; padding: 1px 5px; border-radius: 5px; background: color-mix(in srgb, var(--accent-cool) 16%, transparent); color: var(--accent-cool); font-weight: 600; }
+.replying-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--accent-cool) 42%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--accent-cool) 10%, var(--panel2)); color: var(--text); margin-bottom: 4px; }
+.replying-banner button { min-height: 36px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; }
 .lesson-comment-header, .comment-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .lesson-comment-header time { color: var(--muted); font-size: 11px; }
 .comment-avatar { position: relative; display: inline-flex; width: 32px; height: 32px; flex: 0 0 32px; align-items: center; justify-content: center; overflow: hidden; border-radius: 50%; background: var(--panel2); color: var(--text); font-size: 13px; font-weight: 700; }
@@ -384,7 +390,7 @@ h1, h2 { font-family: 'Space Grotesk', sans-serif; }
 footer { display: flex; justify-content: space-between; gap: 15px; margin-top: 40px; padding: 18px 0 5px; border-top: 1px solid var(--border); color: var(--muted); font-size: 10px; }
 @media (max-width: 1050px) { .sidebar { width: 205px; } .stats-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .hero-art { right: 1%; width: 42%; opacity: .8; } .course-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .plans-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } }
 @media (max-width: 700px) { .sidebar { width: 64px; padding: 20px 7px; } .brand { margin: 0 auto 35px; } .brand > span:last-child, .workspace-label, .nav-item:not(.active), .nav-item.active { font-size: 0; } .nav-item { justify-content: center; padding: 12px 0; } .nav-icon { font-size: 20px; } .nav-badge, .sidebar-bottom { display: none; } .topbar { padding: 0 15px; } .page-content { padding: 25px 15px; } .welcome-row { align-items: flex-start; } .date-chip { display: none; } .hero { padding: 28px 22px; } .hero-art { opacity: .16; width: 100%; right: -15%; } .hero-content { max-width: 100%; } .stats-grid, .course-grid, .bottom-grid, .plans-grid { grid-template-columns: 1fr; } .course-art { height: 145px; } .top-actions { gap: 7px; } .theme-button, .mobile-logout-button { font-size: 10px; padding: 8px; } .mobile-logout-button { display: inline-flex; align-items: center; } footer { font-size: 9px; } }
-@media (max-width: 560px) { .comments-toolbar { grid-template-columns: 1fr; } .lesson-comment-reply { margin-left: 10px; } .security-dashboard { padding: 15px; } .security-fields { grid-template-columns: 1fr; } }
+@media (max-width: 560px) { .comments-toolbar { grid-template-columns: 1fr; } .lesson-comment-reply { margin-left: 8px; } .comment-replies { margin-left: 6px; padding-left: 10px; } .comment-replies .lesson-comment-reply { margin-left: 0; padding: 12px; } .security-dashboard { padding: 15px; } .security-fields { grid-template-columns: 1fr; } }
 
 .auth-page {
   min-height: 100vh;
@@ -1430,6 +1436,8 @@ html[data-theme="light"] .auth-card { background: #ffffff; border-color: #e4e4e7
 .vidora.light .plan-comparison thead th { background: #f4f4f5; border-color: #e4e4e7; }
 .vidora.light .quota-badge { color: #0e7490; }
 .vidora.light .subscription-current-card { background: #ffffff; border-color: #d4d4d8; }
+.vidora.light .comment-mention { background: #ecfeff; color: #0e7490; }
+.vidora.light .reply-parent-context { background: #f4f4f5; color: #52525b; }
 .vidora.light .mention-suggestions { background: #ffffff; backdrop-filter: none; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.1); }
 .vidora.light .replying-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid #e4e4e7; border-radius: 10px; background: #f4f4f5; color: #18181b; }
 .vidora.light .replying-banner button { min-height: 34px; padding: 6px 10px; border: 1px solid #d4d4d8; border-radius: 8px; background: #ffffff; color: #18181b; font-size: 12px; font-weight: 600; }

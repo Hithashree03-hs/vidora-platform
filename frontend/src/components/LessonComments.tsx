@@ -2,8 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { apiFetch } from "../services/api";
-import { defaultCommentTranslationLanguages, type CommentTranslationLanguage } from "../services/commentLanguages";
-import { normalizeCommentLanguage } from "./comments/commentLanguage";
+import {
+  defaultCommentTranslationLanguages,
+  getPreferredCommentLanguage,
+  type CommentTranslationLanguage,
+} from "../services/commentLanguages";
+import { normalizeCommentLanguage, resolveSubmittedCommentLanguage } from "./comments/commentLanguage";
+import {
+  canInteractWithComment,
+  extractMentionQueryAtCursor,
+  replaceMentionQueryAtCursor,
+  tokenizeVerifiedMentions,
+  type CommentMentionEntry,
+} from "./comments/commentMentions";
 import { getCommentsNeedingTranslation } from "./comments/commentTranslation";
 import { COMMENT_EMOJIS, insertTextAtSelection } from "./comments/commentComposer";
 import {
@@ -27,6 +38,7 @@ type LessonComment = {
   dislikes: number;
   myReaction: "LIKE" | "DISLIKE" | null;
   hasReported?: boolean;
+  mentions?: CommentMentionEntry[];
   user: { id: string; name: string; username: string; avatarUrl: string | null; location: string | null };
   lesson?: { id: string; title: string; course: { title: string } };
 };
@@ -460,8 +472,16 @@ export default function LessonComments({
   const commentListRequestVersion = useRef(0);
   const [mentionSuggestions, setMentionSuggestions] = useState<MentionUser[]>([]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
+  const [formError, setFormError] = useState("");
+  const [formSuccess, setFormSuccess] = useState("");
   const draftTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const commentsFormRef = useRef<HTMLFormElement>(null);
+  const postInFlightRef = useRef(false);
+  const editInFlightRef = useRef(false);
+  const deleteInFlightRef = useRef(false);
+  const translatingRef = useRef<string | null>(null);
   const [queue, setQueue] = useState<LessonComment[] | null>(null);
   const [queueLoading, setQueueLoading] = useState(false);
   const [moderatingCommentId, setModeratingCommentId] = useState<string | null>(null);
@@ -588,50 +608,74 @@ export default function LessonComments({
   }, [lessonId, courseId, moderationScope]);
 
   useEffect(() => {
+    let active = true;
     setTranslationPreferenceLoaded(false);
     setTranslationLanguage("en");
     setProfileLocation("");
     setLocationDraft("");
     autoTranslationKey.current = "";
-    void apiFetch("/comments/languages", token)
-      .then((response) => {
-        const languages = (response as { data?: CommentTranslationLanguage[] }).data;
-        if (Array.isArray(languages) && languages.length) setTranslationLanguages(languages);
-      })
-      .catch(() => setTranslationLanguages(defaultCommentTranslationLanguages));
-    void apiFetch("/security/account", token)
-      .then((response) => {
+
+    const loadPreferences = async () => {
+      const available = await apiFetch("/comments/languages", token)
+        .then((response) => {
+          const languages = (response as { data?: CommentTranslationLanguage[] }).data;
+          return Array.isArray(languages) && languages.length ? languages : defaultCommentTranslationLanguages;
+        })
+        .catch(() => defaultCommentTranslationLanguages);
+      if (!active) return;
+      setTranslationLanguages(available);
+
+      try {
+        const response = await apiFetch("/security/account", token);
+        if (!active) return;
         const preferences = (response as { data: { preferences?: { preferredLanguage?: string; location?: string | null } } }).data.preferences;
-        if (preferences?.preferredLanguage) setTranslationLanguage(normalizeCommentLanguage(preferences.preferredLanguage));
+        if (preferences?.preferredLanguage) {
+          setTranslationLanguage(getPreferredCommentLanguage(preferences.preferredLanguage, available));
+        }
         const savedLocation = preferences?.location?.trim() ?? "";
         setProfileLocation(savedLocation);
         setLocationDraft(savedLocation);
-        setTranslationPreferenceLoaded(true);
-      })
-      .catch(() => {
+      } catch {
+        if (!active) return;
         setError("Unable to load your saved comment preferences. Using English and no shared location for now.");
-        setTranslationPreferenceLoaded(true);
-      });
+      } finally {
+        if (active) setTranslationPreferenceLoaded(true);
+      }
+    };
+
+    void loadPreferences();
+    return () => { active = false; };
   }, [token]);
 
   // Mention suggestions search effect
   useEffect(() => {
     if (mentionQuery === null) {
       setMentionSuggestions([]);
+      setMentionLoading(false);
       return;
     }
+    let active = true;
+    setMentionLoading(true);
     const timer = setTimeout(() => {
       void apiFetch(`/comments/lessons/${encodeURIComponent(lessonId)}/mentions/suggest?q=${encodeURIComponent(mentionQuery)}`, token)
         .then((response) => {
+          if (!active) return;
           const users = (response as { data: MentionUser[] }).data ?? [];
           setMentionSuggestions(users);
           setMentionActiveIndex(0);
         })
         .catch(() => {
+          if (!active) return;
           setMentionSuggestions([]);
+        })
+        .finally(() => {
+          if (active) setMentionLoading(false);
         });
     }, 150);
-    return () => clearTimeout(timer);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [lessonId, mentionQuery, token]);
 
   useEffect(() => {
@@ -674,7 +718,11 @@ export default function LessonComments({
         }
       })
       .catch((cause: unknown) => {
-        if (active) setCaptchaLoadError(cause instanceof Error ? cause.message : "Unable to load the security check.");
+        if (!active) return;
+        const message = cause instanceof Error ? cause.message : "Unable to load the security check.";
+        setCaptchaLoadError(message === "CAPTCHA_STORAGE_UNAVAILABLE"
+          ? "The security check is temporarily unavailable. Please try again later."
+          : message);
       })
       .finally(() => {
         if (active) setCaptchaLoading(false);
@@ -684,42 +732,42 @@ export default function LessonComments({
 
   const handleDraftChange = (text: string, cursorPos: number) => {
     setDraft(text);
-    const beforeCursor = text.slice(0, cursorPos);
-    const match = beforeCursor.match(/@([\p{L}\p{N}_]{1,32})$/u);
-    if (match) {
-      setMentionQuery(match[1]);
-    } else if (beforeCursor.endsWith("@")) {
-      setMentionQuery("");
+    const query = extractMentionQueryAtCursor(text, cursorPos);
+    if (query !== null) {
+      setMentionQuery(query);
     } else {
       setMentionQuery(null);
       setMentionSuggestions([]);
+      setMentionLoading(false);
     }
   };
 
   const insertMention = (username: string) => {
     const textarea = draftTextareaRef.current;
     const cursorPos = textarea ? textarea.selectionStart : draft.length;
-    const textBefore = draft.slice(0, cursorPos);
-    const textAfter = draft.slice(cursorPos);
-    const match = textBefore.match(/@([\p{L}\p{N}_]*)$/u);
-    if (match) {
-      const atIndex = match.index!;
-      const inserted = `@${username} `;
-      const newDraft = textBefore.slice(0, atIndex) + inserted + textAfter;
-      setDraft(newDraft);
+    const replaced = replaceMentionQueryAtCursor(draft, cursorPos, username);
+    if (replaced) {
+      setDraft(replaced.text);
       setMentionQuery(null);
       setMentionSuggestions([]);
+      setMentionLoading(false);
       setTimeout(() => {
         if (textarea) {
-          const newPos = atIndex + inserted.length;
           textarea.focus();
-          textarea.setSelectionRange(newPos, newPos);
+          textarea.setSelectionRange(replaced.cursorPosition, replaced.cursorPosition);
         }
       }, 0);
     }
   };
 
   const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionQuery !== null && event.key === "Escape") {
+      event.preventDefault();
+      setMentionQuery(null);
+      setMentionSuggestions([]);
+      setMentionLoading(false);
+      return;
+    }
     if (mentionSuggestions.length > 0 && mentionQuery !== null) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -747,15 +795,29 @@ export default function LessonComments({
 
   const post = async (event: FormEvent) => {
     event.preventDefault();
+    if (postInFlightRef.current) return;
+    const submittedLanguage = resolveSubmittedCommentLanguage(language);
+    if (!submittedLanguage) {
+      setFormError("Use a valid BCP 47 language tag (for example: en, kn, hi, or zh-Hans).");
+      return;
+    }
+
+    const submittedLocalChallenge = Boolean(
+      captchaRequired && (captchaMode === "local" || !captchaSiteKey) && captchaChallenge?.token,
+    );
+    postInFlightRef.current = true;
     setBusy(true);
     setError("");
     setSuccess("");
+    setFormError("");
+    setFormSuccess("");
+    setTranslationMessage("");
     try {
       const response = await apiFetch(`/comments/lessons/${encodeURIComponent(lessonId)}`, token, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           content: draft,
-          language: normalizeCommentLanguage(language),
+          language: submittedLanguage,
           parentId: replyTo ?? undefined,
           captchaToken: captchaToken || undefined,
           captchaChallengeToken: captchaMode === "local" || !captchaSiteKey ? captchaChallenge?.token : undefined,
@@ -766,37 +828,56 @@ export default function LessonComments({
       setReplyTo(null);
       setMentionQuery(null);
       setMentionSuggestions([]);
+      setMentionLoading(false);
+      setCaptchaRequired(false);
       setCaptchaToken("");
       setCaptchaAnswer("");
+      setCaptchaChallenge(null);
       if (captchaMode === "local" || !captchaSiteKey) {
-        setCaptchaChallenge(null);
         setCaptchaReload((current) => current + 1);
       }
       if (captchaWidget.current && window.turnstile) window.turnstile.reset(captchaWidget.current);
-      setLanguage((current) => normalizeCommentLanguage(current));
-      setSuccess(response.message ?? "Comment submitted for moderator review.");
+      setLanguage((current) => {
+        const trimmed = current.trim();
+        return trimmed.toLowerCase() === "auto" || trimmed.toLowerCase() === "und" ? current : normalizeCommentLanguage(current);
+      });
+      setFormSuccess(response.message ?? "Comment submitted for moderator review.");
       if (isModerator) void loadModerationQueue();
-      void loadComments().catch((cause: unknown) => setError(cause instanceof Error ? `Comment submitted, but the list could not refresh: ${cause.message}` : "Comment submitted, but the list could not refresh."));
+      void loadComments().catch((cause: unknown) => setFormError(cause instanceof Error ? `Comment submitted, but the list could not refresh: ${cause.message}` : "Comment submitted, but the list could not refresh."));
     } catch (cause) {
       let message = cause instanceof Error ? cause.message : "Unable to submit comment.";
       if (message === "CAPTCHA_REQUIRED") {
         setCaptchaRequired(true);
         if (!captchaSiteKey) setCaptchaMode("local");
-        message = "Complete the security check to continue posting.";
+        setFormError("");
+        return;
+      }
+      if (message === "CAPTCHA_STORAGE_UNAVAILABLE") {
+        message = "The security check is temporarily unavailable. Please try again later.";
       } else if (message === "CAPTCHA_UNAVAILABLE") {
         setCaptchaMode("local");
         setCaptchaToken("");
+        setCaptchaChallenge(null);
         setCaptchaReload((current) => current + 1);
         message = "Use the built-in check to continue posting.";
       } else if (message === "CAPTCHA_INVALID") {
         setCaptchaToken("");
         setCaptchaAnswer("");
+        setCaptchaChallenge(null);
         if (captchaMode === "local" || !captchaSiteKey) setCaptchaReload((current) => current + 1);
         if (captchaWidget.current && window.turnstile) window.turnstile.reset(captchaWidget.current);
         message = "The security check expired or could not be verified. Please try it again.";
+      } else if (submittedLocalChallenge) {
+        // Server consumes a valid challenge nonce atomically before duplicate/parent checks, so reload a fresh one.
+        setCaptchaAnswer("");
+        setCaptchaChallenge(null);
+        setCaptchaReload((current) => current + 1);
       }
-      setError(message);
-    } finally { setBusy(false); }
+      setFormError(message);
+    } finally {
+      postInFlightRef.current = false;
+      setBusy(false);
+    }
   };
 
   // ─── Optimistic Reaction Handler ──────────────────────────────────────────
@@ -850,13 +931,23 @@ export default function LessonComments({
 
   const saveCommentEdit = async (event: FormEvent, comment: LessonComment) => {
     event.preventDefault();
+    if (editInFlightRef.current) return;
+    const submittedLanguage = resolveSubmittedCommentLanguage(editLanguage);
+    if (!submittedLanguage) {
+      setCommentActionErrors((current) => ({
+        ...current,
+        [comment.id]: "Use a valid BCP 47 language tag (for example: en, kn, hi, or zh-Hans).",
+      }));
+      return;
+    }
+    editInFlightRef.current = true;
     setCommentActionBusyId(comment.id);
     setCommentActionErrors((current) => ({ ...current, [comment.id]: "" }));
     setCommentActionStatuses((current) => ({ ...current, [comment.id]: "" }));
     try {
       const response = await apiFetch(`/comments/${encodeURIComponent(comment.id)}`, token, {
         method: "PATCH", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: editDraft, language: normalizeCommentLanguage(editLanguage) }),
+        body: JSON.stringify({ content: editDraft, language: submittedLanguage }),
       }) as { message?: string };
       setEditingCommentId(null);
       setCommentActionStatuses((current) => ({ ...current, [comment.id]: response.message ?? "Comment updated and sent for review." }));
@@ -884,13 +975,17 @@ export default function LessonComments({
       }
       setCommentActionErrors((current) => ({ ...current, [comment.id]: message }));
     } finally {
+      editInFlightRef.current = false;
       setCommentActionBusyId(null);
     }
   };
 
   const deleteOwnComment = async (comment: LessonComment) => {
+    if (deleteInFlightRef.current) return;
+    deleteInFlightRef.current = true;
     setCommentActionBusyId(comment.id);
     setSuccess("");
+    setTranslationMessage("");
     setCommentActionErrors((current) => ({ ...current, [comment.id]: "" }));
     setCommentActionStatuses((current) => ({ ...current, [comment.id]: "" }));
     const isSelfDelete = comment.userId === userId;
@@ -910,6 +1005,7 @@ export default function LessonComments({
     } catch (cause) {
       setCommentActionErrors((current) => ({ ...current, [comment.id]: cause instanceof Error ? cause.message : "Unable to delete comment." }));
     } finally {
+      deleteInFlightRef.current = false;
       setCommentActionBusyId(null);
     }
   };
@@ -962,8 +1058,9 @@ export default function LessonComments({
   };
 
   const translateVisibleComments = async (targetLanguage: string) => {
-    const candidates = getCommentsNeedingTranslation(comments, targetLanguage, userId, translations);
-    const targetLabel = translationLanguages.find(({ code }) => code.toLowerCase() === targetLanguage.toLowerCase())?.label ?? targetLanguage;
+    const effectiveTarget = getPreferredCommentLanguage(targetLanguage, translationLanguages);
+    const candidates = getCommentsNeedingTranslation(comments, effectiveTarget, userId, translations);
+    const targetLabel = translationLanguages.find(({ code }) => code.toLowerCase() === effectiveTarget.toLowerCase())?.label ?? effectiveTarget;
     setTranslationMessage("");
     setTranslationError("");
     if (candidates.length === 0) {
@@ -973,21 +1070,36 @@ export default function LessonComments({
 
     setTranslationBatchProgress({ completed: 0, total: candidates.length });
     setError("");
+    let translatedCount = 0;
+    let failedCount = 0;
+    let lastFailureMessage = "";
     try {
       for (let index = 0; index < candidates.length; index += 1) {
         const comment = candidates[index];
         setTranslatingId(comment.id);
-        const response = await apiFetch(`/comments/lessons/${encodeURIComponent(lessonId)}/${encodeURIComponent(comment.id)}/translate`, token, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ targetLanguage }),
-        }) as { data: { translatedText: string } };
-        setTranslations((current) => ({ ...current, [`${comment.id}:${targetLanguage}`]: response.data.translatedText }));
-        setShowingOriginal((current) => ({ ...current, [comment.id]: false }));
+        try {
+          const response = await apiFetch(`/comments/lessons/${encodeURIComponent(lessonId)}/${encodeURIComponent(comment.id)}/translate`, token, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ targetLanguage: effectiveTarget }),
+          }) as { data: { translatedText: string } };
+          setTranslations((current) => ({ ...current, [`${comment.id}:${effectiveTarget}`]: response.data.translatedText }));
+          setShowingOriginal((current) => ({ ...current, [comment.id]: false }));
+          translatedCount += 1;
+        } catch (cause) {
+          failedCount += 1;
+          lastFailureMessage = cause instanceof Error ? cause.message : "Unable to translate comments.";
+        }
         setTranslationBatchProgress({ completed: index + 1, total: candidates.length });
       }
-      setTranslationMessage(`Translated ${candidates.length} comments to ${targetLabel}.`);
-    } catch (cause) {
-      setTranslationError(cause instanceof Error ? cause.message : "Unable to translate comments.");
+      if (failedCount > 0) {
+        setTranslationError(
+          translatedCount > 0
+            ? `Translated ${translatedCount} comments, but ${failedCount} could not be translated: ${lastFailureMessage}`
+            : lastFailureMessage || "Unable to translate comments.",
+        );
+      } else if (translatedCount > 0) {
+        setTranslationMessage(`Translated ${translatedCount} ${translatedCount === 1 ? "comment" : "comments"} to ${targetLabel}.`);
+      }
     } finally {
       setTranslatingId(null);
       setTranslationBatchProgress(null);
@@ -995,18 +1107,28 @@ export default function LessonComments({
   };
 
   const translate = async (comment: LessonComment) => {
+    if (translatingRef.current) return;
+    const effectiveTarget = getPreferredCommentLanguage(translationLanguage, translationLanguages);
+    translatingRef.current = comment.id;
     setTranslatingId(comment.id);
-    setError("");
+    setTranslationError("");
+    setCommentActionErrors((current) => ({ ...current, [comment.id]: "" }));
     try {
       const response = await apiFetch(`/comments/lessons/${encodeURIComponent(lessonId)}/${encodeURIComponent(comment.id)}/translate`, token, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ targetLanguage: translationLanguage }),
+        body: JSON.stringify({ targetLanguage: effectiveTarget }),
       }) as { data: { translatedText: string } };
-      setTranslations((current) => ({ ...current, [`${comment.id}:${translationLanguage}`]: response.data.translatedText }));
+      setTranslations((current) => ({ ...current, [`${comment.id}:${effectiveTarget}`]: response.data.translatedText }));
       setShowingOriginal((prev) => ({ ...prev, [comment.id]: false }));
-      setError("");
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "Translation failed."); }
-    finally { setTranslatingId(null); }
+      setTranslationError("");
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Translation failed.";
+      setTranslationError(message);
+      setCommentActionErrors((current) => ({ ...current, [comment.id]: message }));
+    } finally {
+      translatingRef.current = null;
+      setTranslatingId(null);
+    }
   };
 
   useEffect(() => {
@@ -1171,11 +1293,29 @@ export default function LessonComments({
     }
   }
 
+  for (const list of repliesByParentId.values()) {
+    list.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  }
+
   // Handle any orphan replies whose parent is not present in rootComments
   const rootIds = new Set(rootComments.map((c) => c.id));
   const orphanReplies = comments.filter((c) => c.parentId && !rootIds.has(c.parentId));
 
-  const renderCommentCard = (comment: LessonComment, isReply = false) => {
+  const renderCommentText = (text: string, mentions?: CommentMentionEntry[]) => (
+    <>
+      {tokenizeVerifiedMentions(text, mentions).map((segment, index) =>
+        segment.verifiedUsername ? (
+          <span key={`${index}:${segment.verifiedUsername}`} className="comment-mention" data-verified-mention="true">
+            {segment.text}
+          </span>
+        ) : (
+          segment.text
+        ),
+      )}
+    </>
+  );
+
+  const renderCommentCard = (comment: LessonComment, isReply = false, isOrphan = false) => {
     const translationKey = `${comment.id}:${translationLanguage}`;
     const translatedText = translations[translationKey];
     const isShowingOriginal = showingOriginal[comment.id] ?? false;
@@ -1183,9 +1323,14 @@ export default function LessonComments({
     const childReplies = repliesByParentId.get(comment.id) ?? [];
     const isReactionBusy = reactionBusyId === comment.id;
     const reportTriggerRef = getReportTriggerRef(comment.id);
+    const canInteract = canInteractWithComment(comment);
+    const targetBase = translationLanguage.trim().toLowerCase().split("-")[0];
+    const sourceBase = comment.language.trim().toLowerCase().split("-")[0];
+    const canTranslateComment = Boolean(!comment.deletedAt && (comment.status === "APPROVED" || comment.userId === userId) && (sourceBase === "und" || sourceBase !== targetBase));
 
     return (
-      <article className={`lesson-comment${isReply || comment.parentId ? " lesson-comment-reply" : ""}`} key={comment.id}>
+      <article className={`lesson-comment${isReply || comment.parentId ? " lesson-comment-reply" : ""}${isOrphan ? " lesson-comment-orphan" : ""}`} key={comment.id}>
+        {isOrphan && <div className="reply-parent-context">Reply to an earlier comment</div>}
         <header className="lesson-comment-header">
           <span className="comment-avatar" aria-hidden="true">
             {comment.user.name.trim().charAt(0).toUpperCase() || "U"}
@@ -1212,7 +1357,7 @@ export default function LessonComments({
         <p lang={hasTranslation && !isShowingOriginal ? translationLanguage : comment.language === "und" ? undefined : comment.language}>
           {comment.deletedAt
             ? (comment.content === "[hidden by moderation]" ? "[hidden by moderation]" : "[comment deleted]")
-            : (hasTranslation && !isShowingOriginal ? translatedText : comment.content)}
+            : renderCommentText(hasTranslation && !isShowingOriginal ? translatedText : comment.content, comment.mentions)}
         </p>
         {comment.status === "PENDING" && <small>Awaiting moderator review</small>}
         {comment.status === "REJECTED" && <small>Not approved by a moderator</small>}
@@ -1222,36 +1367,50 @@ export default function LessonComments({
           <label htmlFor={`edit-comment-${comment.id}`}>Edit comment</label>
           <textarea id={`edit-comment-${comment.id}`} value={editDraft} maxLength={2000} rows={3} required onChange={(event) => setEditDraft(event.target.value)} />
           <label htmlFor={`edit-comment-language-${comment.id}`}>Comment language (BCP 47 code)</label>
-          <input id={`edit-comment-language-${comment.id}`} value={editLanguage} maxLength={35} onChange={(event) => setEditLanguage(event.target.value)} />
+          <input id={`edit-comment-language-${comment.id}`} list="comment-language-options" value={editLanguage} maxLength={35} onChange={(event) => setEditLanguage(event.target.value)} />
           <div className="comment-actions">
             <button type="submit" disabled={commentActionBusyId !== null || !editDraft.trim()}>{commentActionBusyId === comment.id ? "Saving..." : "Save edit"}</button>
             <button type="button" disabled={commentActionBusyId !== null} onClick={() => setEditingCommentId(null)}>Cancel</button>
           </div>
         </form>}
-        {!comment.deletedAt && (comment.status === "APPROVED" || comment.userId === userId) && <div className="comment-actions">
-          {/* Like button — optimistic */}
-          <button
-            type="button"
-            aria-pressed={comment.myReaction === "LIKE"}
-            aria-label={formatReactionAriaLabel("LIKE", comment.likes, comment.myReaction === "LIKE")}
-            disabled={isReactionBusy}
-            onClick={() => void handleReaction(comment, "LIKE")}
-            style={{ minWidth: 44, minHeight: 44 }}
-          >
-            {isReactionBusy && comment.myReaction !== "DISLIKE" ? "…" : `Like ${comment.likes}`}
-          </button>
-          {/* Dislike button — optimistic */}
-          <button
-            type="button"
-            aria-pressed={comment.myReaction === "DISLIKE"}
-            aria-label={formatReactionAriaLabel("DISLIKE", comment.dislikes, comment.myReaction === "DISLIKE")}
-            disabled={isReactionBusy}
-            onClick={() => void handleReaction(comment, "DISLIKE")}
-            style={{ minWidth: 44, minHeight: 44 }}
-          >
-            {isReactionBusy && comment.myReaction !== "LIKE" ? "…" : `Dislike ${comment.dislikes}`}
-          </button>
-          <button type="button" style={{ minHeight: 44 }} onClick={() => { setReplyTo(comment.id); draftTextareaRef.current?.focus(); }}>Reply</button>
+        {!comment.deletedAt && (canInteract || (comment.userId === userId && (hasTranslation || canTranslateComment))) && <div className="comment-actions">
+          {canInteract && <>
+            {/* Like button — optimistic */}
+            <button
+              type="button"
+              aria-pressed={comment.myReaction === "LIKE"}
+              aria-label={formatReactionAriaLabel("LIKE", comment.likes, comment.myReaction === "LIKE")}
+              disabled={isReactionBusy}
+              onClick={() => void handleReaction(comment, "LIKE")}
+              style={{ minWidth: 44, minHeight: 44 }}
+            >
+              {isReactionBusy && comment.myReaction !== "DISLIKE" ? "…" : `Like ${comment.likes}`}
+            </button>
+            {/* Dislike button — optimistic */}
+            <button
+              type="button"
+              aria-pressed={comment.myReaction === "DISLIKE"}
+              aria-label={formatReactionAriaLabel("DISLIKE", comment.dislikes, comment.myReaction === "DISLIKE")}
+              disabled={isReactionBusy}
+              onClick={() => void handleReaction(comment, "DISLIKE")}
+              style={{ minWidth: 44, minHeight: 44 }}
+            >
+              {isReactionBusy && comment.myReaction !== "LIKE" ? "…" : `Dislike ${comment.dislikes}`}
+            </button>
+            <button
+              type="button"
+              style={{ minHeight: 44 }}
+              onClick={() => {
+                setReplyTo(comment.id);
+                setFormError("");
+                setFormSuccess("");
+                commentsFormRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                draftTextareaRef.current?.focus();
+              }}
+            >
+              Reply
+            </button>
+          </>}
           {hasTranslation ? (
             <button
               type="button"
@@ -1263,11 +1422,13 @@ export default function LessonComments({
               {isShowingOriginal ? "Show Translation" : "Show Original"}
             </button>
           ) : (
-            <button type="button" style={{ minHeight: 44 }} disabled={translatingId === comment.id} onClick={() => void translate(comment)}>
-              {translatingId === comment.id ? "Translating…" : "Translate"}
-            </button>
+            canTranslateComment && (
+              <button type="button" style={{ minHeight: 44 }} disabled={translatingId === comment.id} onClick={() => void translate(comment)}>
+                {translatingId === comment.id ? "Translating…" : "Translate"}
+              </button>
+            )
           )}
-          {comment.userId !== userId && (
+          {canInteract && comment.userId !== userId && (
             !shouldShowReportButton(comment.userId, userId, comment.hasReported) ? (
               <span className="comment-reported-tag" style={{ fontSize: 13, color: "var(--muted)", fontStyle: "italic", alignSelf: "center", minHeight: 44, display: "inline-flex", alignItems: "center" }}>
                 You have already reported this comment.
@@ -1337,7 +1498,7 @@ export default function LessonComments({
 
         {/* 2-Level Discussion Threading: Render child replies directly under their root parent */}
         {!isReply && childReplies.length > 0 && (
-          <div className="comment-replies" style={{ marginLeft: "clamp(12px, 3.5vw, 28px)", borderLeft: "2px solid var(--border)", paddingLeft: "12px", marginTop: "12px" }}>
+          <div className="comment-replies">
             <div className="reply-count-badge" style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8, fontWeight: 500 }}>
               💬 {childReplies.length} {childReplies.length === 1 ? "reply" : "replies"}
             </div>
@@ -1362,7 +1523,7 @@ export default function LessonComments({
         </label>
         <label htmlFor="translation-language">Translate to
           <select id="translation-language" value={translationLanguage} disabled={!translationPreferenceLoaded || languageSaving || translationBatchProgress !== null} onChange={(event) => {
-            const value = event.target.value;
+            const value = getPreferredCommentLanguage(event.target.value, translationLanguages);
             setTranslationLanguage(value);
             setLanguageSaving(true);
             setLanguagePreferenceError("");
@@ -1393,7 +1554,7 @@ export default function LessonComments({
       {rootComments.map((comment) => renderCommentCard(comment, false))}
 
       {/* Render any orphan replies gracefully */}
-      {orphanReplies.map((comment) => renderCommentCard(comment, true))}
+      {orphanReplies.map((comment) => renderCommentCard(comment, true, true))}
       {commentPagination?.hasMore && (
         <button
           type="button"
@@ -1405,10 +1566,12 @@ export default function LessonComments({
         </button>
       )}
 
-      <form className="comments-form" onSubmit={(event) => void post(event)}>
+      <form ref={commentsFormRef} className="comments-form" onSubmit={(event) => void post(event)}>
         <label htmlFor="lesson-comment">{replyTo ? "Reply to comment" : "Add a comment"} (use @username to mention)</label>
+        {formError && <p role="alert">{formError}</p>}
+        {formSuccess && <p role="status">{formSuccess}</p>}
         {replyTo && (
-          <div className="replying-banner" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 12px", background: "var(--panel2)", borderRadius: 8, marginBottom: 4 }}>
+          <div className="replying-banner">
             <span>Replying to <strong>@{comments.find(({ id }) => id === replyTo)?.user.username ?? "comment"}</strong></span>
             <button type="button" onClick={() => setReplyTo(null)}>Cancel reply</button>
           </div>
@@ -1423,8 +1586,9 @@ export default function LessonComments({
             required
             onChange={(event) => handleDraftChange(event.target.value, event.target.selectionStart)}
             onKeyDown={handleTextareaKeyDown}
+            onBlur={() => setTimeout(() => { setMentionQuery(null); setMentionSuggestions([]); setMentionLoading(false); }, 150)}
           />
-          {mentionSuggestions.length > 0 && mentionQuery !== null && (
+          {mentionQuery !== null && (
             <div
               className="mention-suggestions"
               role="listbox"
@@ -1444,32 +1608,43 @@ export default function LessonComments({
                 zIndex: 30,
               }}
             >
-              {mentionSuggestions.map((user, idx) => (
-                <div
-                  key={user.id}
-                  role="option"
-                  aria-selected={idx === mentionActiveIndex}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    padding: "8px 12px",
-                    cursor: "pointer",
-                    background: idx === mentionActiveIndex ? "var(--panel2)" : "transparent",
-                  }}
-                  onMouseEnter={() => setMentionActiveIndex(idx)}
-                  onClick={() => insertMention(user.username)}
-                >
-                  <span className="comment-avatar" style={{ width: 24, height: 24, fontSize: 11 }}>
-                    {user.name.charAt(0).toUpperCase()}
-                    {user.avatarUrl && <img src={user.avatarUrl} alt="" width={24} height={24} />}
-                  </span>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <strong>{user.name}</strong> <small style={{ color: "var(--muted)" }}>@{user.username}</small>
-                    {user.isModerator && <small style={{ marginLeft: 6, color: "var(--accent, #6366f1)", fontWeight: 600 }}>Mod</small>}
-                  </div>
+              {mentionLoading && mentionSuggestions.length === 0 ? (
+                <div className="mention-suggestions-empty" role="status" style={{ padding: "8px 12px", color: "var(--muted)", fontSize: 13 }}>
+                  Searching users…
                 </div>
-              ))}
+              ) : mentionSuggestions.length === 0 ? (
+                <div className="mention-suggestions-empty" role="status" style={{ padding: "8px 12px", color: "var(--muted)", fontSize: 13 }}>
+                  No matching users
+                </div>
+              ) : (
+                mentionSuggestions.map((user, idx) => (
+                  <div
+                    key={user.id}
+                    role="option"
+                    aria-selected={idx === mentionActiveIndex}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "8px 12px",
+                      cursor: "pointer",
+                      background: idx === mentionActiveIndex ? "var(--panel2)" : "transparent",
+                    }}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onMouseEnter={() => setMentionActiveIndex(idx)}
+                    onClick={() => insertMention(user.username)}
+                  >
+                    <span className="comment-avatar" style={{ width: 24, height: 24, fontSize: 11 }}>
+                      {user.name.charAt(0).toUpperCase()}
+                      {user.avatarUrl && <img src={user.avatarUrl} alt="" width={24} height={24} />}
+                    </span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <strong>{user.name}</strong> <small style={{ color: "var(--muted)" }}>@{user.username}</small>
+                      {user.isModerator && <small className="mention-mod-badge" style={{ marginLeft: 6, color: "var(--accent, #6366f1)", fontWeight: 600 }}> Mod</small>}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           )}
         </div>
@@ -1493,7 +1668,7 @@ export default function LessonComments({
           )}
         </div>
         <section className="comment-location-sharing" aria-label="Location sharing for comments">
-          <p role="status">
+          <p className="comment-location-summary">
             {profileLocation
               ? `Sharing ${profileLocation} publicly beside your comments.`
               : "Your location is not shared beside comments."}
@@ -1531,7 +1706,11 @@ export default function LessonComments({
           )}
         </section>
         <label htmlFor="comment-language">Comment language (BCP 47 code)</label>
-        <input id="comment-language" value={language} maxLength={35} placeholder="en, hi, zh-Hans" onChange={(event) => setLanguage(event.target.value)} />
+        <input id="comment-language" list="comment-language-options" value={language} maxLength={35} placeholder="en, kn, hi, zh-Hans" onChange={(event) => setLanguage(event.target.value)} />
+        <datalist id="comment-language-options">
+          <option value="auto">Auto-detect language</option>
+          {translationLanguages.map(({ code, label }) => <option key={code} value={code}>{label}</option>)}
+        </datalist>
         {captchaRequired && <>
           <p role="status">Complete the security check to continue posting.</p>
           {captchaSiteKey && captchaMode === "turnstile" ? <>

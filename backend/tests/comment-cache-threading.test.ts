@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { prismaMock } = vi.hoisted(() => ({
-  prismaMock: {
+const { prismaMock, createCaptchaMock, verifyCaptchaMock, CaptchaStorageError } = vi.hoisted(() => {
+  class CaptchaStorageError extends Error {}
+  return {
+    createCaptchaMock: vi.fn(),
+    verifyCaptchaMock: vi.fn(),
+    CaptchaStorageError,
+    prismaMock: {
     lesson: { findFirst: vi.fn(), findUnique: vi.fn() },
     enrollment: { findUnique: vi.fn() },
     user: { findUnique: vi.fn(), findMany: vi.fn() },
@@ -34,10 +39,16 @@ const { prismaMock } = vi.hoisted(() => ({
     },
     $queryRaw: vi.fn(),
     $transaction: vi.fn(),
-  },
-}));
+    },
+  };
+});
 
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
+vi.mock("../src/services/comment-captcha.service.js", () => ({
+  CommentCaptchaStorageError: CaptchaStorageError,
+  createCommentCaptchaChallenge: createCaptchaMock,
+  verifyCommentCaptchaChallenge: verifyCaptchaMock,
+}));
 
 import {
   CommentAccessError,
@@ -60,6 +71,7 @@ import {
   renewNotificationLease,
   createLeaseHeartbeat,
 } from "../src/services/notification.service.js";
+import { createCommentCaptchaChallenge } from "../src/services/comment-captcha.service.js";
 
 describe("Phase 4: Persistent Translation Caching & Model/Provider Isolation", () => {
   const fetchMock = vi.fn();
@@ -255,6 +267,7 @@ describe("Phase 5: Threading, Mentions & Persisted Notifications", () => {
           }),
         }),
       );
+      expect(verifyCaptchaMock).not.toHaveBeenCalled();
     });
 
     it("attaches reply to root comment when parent is a root comment", async () => {
@@ -277,6 +290,130 @@ describe("Phase 5: Threading, Mentions & Persisted Notifications", () => {
           }),
         }),
       );
+      expect(verifyCaptchaMock).not.toHaveBeenCalled();
+    });
+
+    it("requires a challenge after repeated recent comments", async () => {
+      prismaMock.comment.findMany.mockResolvedValueOnce([
+        { content: "Recent comment one" },
+        { content: "Recent comment two" },
+        { content: "Recent comment three" },
+      ]);
+
+      await expect(createLessonComment("user-1", "lesson-1", "Rapid follow-up comment", "en"))
+        .rejects.toMatchObject({ message: "CAPTCHA_REQUIRED", statusCode: 429 });
+
+      expect(prismaMock.comment.create).not.toHaveBeenCalled();
+      expect(verifyCaptchaMock).not.toHaveBeenCalled();
+    });
+
+    it("persists a reply under its root after a valid arithmetic challenge", async () => {
+      const originalSecret = process.env.JWT_SECRET;
+      const originalAutoApprove = process.env.COMMENT_AUTO_APPROVE;
+      process.env.JWT_SECRET = "test-only-comment-captcha-secret-value-123456";
+      process.env.COMMENT_AUTO_APPROVE = "true";
+      createCaptchaMock.mockResolvedValue({ question: "Solve: 4 + 5 + 2 = ?", token: "signed-test-challenge" });
+      verifyCaptchaMock.mockResolvedValue(true);
+      prismaMock.comment.findFirst.mockResolvedValue({ id: "root-100", parentId: null });
+      prismaMock.comment.create.mockResolvedValue({
+        id: "c-reply-captcha",
+        userId: "user-1",
+        lessonId: "lesson-1",
+        content: "Reply after verification",
+        language: "en",
+        status: "APPROVED",
+        parentId: "root-100",
+      });
+      const challenge = await createCommentCaptchaChallenge("user-1");
+      const answer = "11";
+
+      try {
+        const reply = await createLessonComment(
+          "user-1",
+          "lesson-1",
+          "Reply after verification",
+          "en",
+          "root-100",
+          undefined,
+          true,
+          challenge.token,
+          answer,
+        );
+
+        expect(reply.parentId).toBe("root-100");
+        expect(prismaMock.comment.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ userId: "user-1", lessonId: "lesson-1", parentId: "root-100" }),
+          }),
+        );
+      } finally {
+        if (originalSecret === undefined) delete process.env.JWT_SECRET;
+        else process.env.JWT_SECRET = originalSecret;
+        if (originalAutoApprove === undefined) delete process.env.COMMENT_AUTO_APPROVE;
+        else process.env.COMMENT_AUTO_APPROVE = originalAutoApprove;
+      }
+    });
+
+    it("rejects an incorrect arithmetic challenge answer before persisting a reply", async () => {
+      const originalSecret = process.env.JWT_SECRET;
+      process.env.JWT_SECRET = "test-only-comment-captcha-secret-value-123456";
+      createCaptchaMock.mockResolvedValue({ question: "Solve: 4 + 5 + 2 = ?", token: "signed-test-challenge" });
+      verifyCaptchaMock.mockResolvedValue(false);
+      const challenge = await createCommentCaptchaChallenge("user-1");
+      const incorrectAnswer = "12";
+
+      try {
+        await expect(createLessonComment(
+          "user-1",
+          "lesson-1",
+          "Reply with a wrong answer",
+          "en",
+          "root-100",
+          undefined,
+          true,
+          challenge.token,
+          incorrectAnswer,
+        )).rejects.toMatchObject({ message: "CAPTCHA_INVALID", statusCode: 400 });
+        expect(prismaMock.comment.create).not.toHaveBeenCalled();
+      } finally {
+        if (originalSecret === undefined) delete process.env.JWT_SECRET;
+        else process.env.JWT_SECRET = originalSecret;
+      }
+    });
+
+    it("fails closed when shared CAPTCHA storage is unavailable", async () => {
+      const originalSecret = process.env.JWT_SECRET;
+      process.env.JWT_SECRET = "test-only-comment-captcha-secret-value-123456";
+      createCaptchaMock.mockResolvedValue({ question: "Solve: 4 + 5 + 2 = ?", token: "signed-test-challenge" });
+      verifyCaptchaMock.mockRejectedValue(new CaptchaStorageError());
+
+      try {
+        await expect(createLessonComment(
+          "user-1",
+          "lesson-1",
+          "Reply while CAPTCHA storage is unavailable",
+          "en",
+          "root-100",
+          undefined,
+          true,
+          "signed-test-challenge",
+          "11",
+        )).rejects.toMatchObject({ message: "CAPTCHA_STORAGE_UNAVAILABLE", statusCode: 503 });
+        expect(prismaMock.comment.create).not.toHaveBeenCalled();
+      } finally {
+        if (originalSecret === undefined) delete process.env.JWT_SECRET;
+        else process.env.JWT_SECRET = originalSecret;
+      }
+    });
+
+    it("rejects a repeated comment submission before a duplicate reply is inserted", async () => {
+      prismaMock.comment.findMany
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: "existing-reply", content: "Same reply text" }]);
+
+      await expect(createLessonComment("user-1", "lesson-1", "Same reply text", "en", "root-100"))
+        .rejects.toMatchObject({ statusCode: 409, message: "This comment was already posted recently." });
+      expect(prismaMock.comment.create).not.toHaveBeenCalled();
     });
 
     it("flattens reply to root parent when replying to an existing reply (enforcing 2-level limit)", async () => {

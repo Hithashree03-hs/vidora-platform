@@ -60,16 +60,16 @@ export const PERSONAL_INSULT_TERMS = [
   "scum", "disgrace", "failure", "ugly", "disgusting", "pig",
 
   // Hindi insults (Latin & Devanagari)
-  "bewakoof", "bevakoof", "bewkoof", "kamine", "kameene", "gadha", "gaddha", "ullu",
+  "bewakoof", "bevakoof", "bewkoof", "moorkh", "murkh", "kamine", "kameene", "gadha", "gaddha", "ullu",
   "nalayak", "pagal", "suar", "jahil", "kutta", "kutte", "neech", "badtameez", "kamina",
-  "\u092c\u0947\u0935\u0915\u0942\u092b", "\u0915\u092e\u0940\u0928\u0947", "\u0917\u0927\u093e", "\u0909\u0932\u094d\u0932\u0942",
+  "\u092c\u0947\u0935\u0915\u0942\u092b", "\u092e\u0942\u0930\u094d\u0916", "\u0915\u092e\u0940\u0928\u0947", "\u0917\u0927\u093e", "\u0909\u0932\u094d\u0932\u0942",
   "\u0928\u093e\u0932\u093e\u092f\u0915", "\u092a\u093e\u0917\u0932", "\u0938\u0941\u0905\u0930", "\u091c\u093e\u0939\u093f\u0932",
   "\u0915\u0941\u0924\u094d\u0924\u093e", "\u0915\u092e\u0940\u0928\u093e",
 
   // Kannada insults (Latin & Kannada script)
-  "bevarsi", "bevarsee", "huccha", "hucchi", "hucha", "sulla", "sullugara",
+  "bevarsi", "bevarsee", "huccha", "hucchi", "hucha", "moorkha", "murkha", "sulla", "sullugara",
   "lafoot", "nayee", "daridra", "holasu", "kettava", "thikka",
-  "\u0cac\u0cc7\u0cb5\u0cb0\u0ccd\u0cb8\u0cbf", "\u0cb9\u0cc1\u0c9a\u0ccd\u0c9a", "\u0cb9\u0cc1\u0c9a\u0ccd\u0c9a\u0cbf",
+  "\u0cac\u0cc7\u0cb5\u0cb0\u0ccd\u0cb8\u0cbf", "\u0cb9\u0cc1\u0c9a\u0ccd\u0c9a", "\u0cb9\u0cc1\u0c9a\u0ccd\u0c9a\u0cbf", "\u0cae\u0cc2\u0cb0\u0ccd\u0c96", "\u0cae\u0cc2\u0cb0\u0ccd\u0c96\u0ca8",
   "\u0cb8\u0cc1\u0cb3\u0ccd\u0cb3", "\u0cb8\u0cc1\u0cb3\u0ccd\u0cb3\u0cc1\u0c97\u0cbe\u0cb0",
   "\u0cb2\u0cab\u0cc2\u0c9f\u0ccd", "\u0ca8\u0cbe\u0caf\u0cbf", "\u0ca6\u0cb0\u0cbf\u0ca6\u0ccd\u0cb0", "\u0ca6\u0cbe\u0cb0\u0cbf\u0ca6\u0ccd\u0cb0\u0ccd\u0caf",
   "\u0cb9\u0cca\u0cb2\u0cb8\u0cc1", "\u0c95\u0cc6\u0c9f\u0ccd\u0c9f\u0cb5", "\u0ca4\u0cbf\u0c95\u0ccd\u0c95",
@@ -236,8 +236,8 @@ function containsTargetedInsult(sentence: string, terms: string[]): boolean {
 function containsTargetedHarassment(sentence: string, terms: string[]): boolean {
   const cleaned = normalizeForModeration(sentence);
   const collapsed = collapseRepeatedLetters(cleaned);
-  const words = cleaned.match(/[\p{L}\p{N}]+/gu) ?? [];
-  const collapsedWords = collapsed.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const words = cleaned.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+  const collapsedWords = collapsed.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
   if (!containsTermMatch(words.join(" "), cleaned, terms) &&
       !containsTermMatch(collapsedWords.join(" "), collapsed, terms)) {
     return false;
@@ -302,8 +302,8 @@ export function inspectCommentContent(
 
   const cleaned = normalizeForModeration(normalized);
   const collapsedCleaned = collapseRepeatedLetters(cleaned);
-  const words = cleaned.match(/[\p{L}\p{N}]+/gu) ?? [];
-  const collapsedWords = collapsedCleaned.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const words = cleaned.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+  const collapsedWords = collapsedCleaned.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
   const spaced = words.join(" ");
   const collapsedSpaced = collapsedWords.join(" ");
 
@@ -330,9 +330,9 @@ export function inspectCommentContent(
 
   // 4. Check repeated symbols and emoji flooding
   const visibleChars = characters.filter((character) => !/\s/u.test(character));
-  const unusualCount = visibleChars.filter((character) => /[^\p{L}\p{N}]/u.test(character)).length;
+  const unusualCount = visibleChars.filter((character) => /[^\p{L}\p{M}\p{N}]/u.test(character)).length;
   const repeatedCharacters = /(.)\1{7,}/u.test(normalized.replace(/\s/gu, ""));
-  const repeatedPunctuation = /([^\p{L}\p{N}\s])\1{5,}/u.test(normalized);
+  const repeatedPunctuation = /([^\p{L}\p{M}\p{N}\s])\1{5,}/u.test(normalized);
   const repeatedEmoji = /(\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)\1{3,}/u.test(normalized);
   const emojiCount = [...normalized.matchAll(/\p{Extended_Pictographic}/gu)].length;
   const excessiveEmoji = emojiCount >= 8 || (emojiCount >= 5 && emojiCount / Math.max(1, visibleChars.length) >= 0.5);

@@ -28,6 +28,7 @@ vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
 import {
   createLessonComment,
   editLessonComment,
+  extractMentionUsernames,
 } from "../src/services/comment.service.js";
 
 const createdComment = {
@@ -155,6 +156,34 @@ describe("comment mention records", () => {
         }),
       }),
     );
+  });
+
+  it.each([
+    "Hello @Alice",
+    "Thanks,@Alice",
+    "Hello!@Alice",
+    "Great.@Alice",
+    "Thanks;@Alice",
+    "(@Alice",
+  ])("resolves mentions after supported boundaries in %s", async (content) => {
+    await createLessonComment("author-1", "lesson-1", content, "en");
+
+    expect(prismaMock.user.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          username: { in: ["Alice"], mode: "insensitive" },
+        }),
+      }),
+    );
+  });
+
+  it.each([
+    ["Contact alice@example.com", []],
+    ["Contact first.last@example.com", []],
+    ["Contact word_@Alice", []],
+    ["Great.@Alice", ["Alice"]],
+  ])("parses backend mention boundaries consistently in %s", (content, expected) => {
+    expect(extractMentionUsernames(content)).toEqual(expected);
   });
 
   it("replaces mention recipients when an editable comment changes", async () => {
@@ -308,5 +337,41 @@ describe("comment mention records", () => {
     });
 
     expect(prismaMock.comment.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("scopes mention lookups to lesson participants or admins and ignores email addresses", async () => {
+    await createLessonComment(
+      "author-1",
+      "lesson-1",
+      "Email test@bob_fake.com but ask @alice please",
+      "en",
+    );
+
+    expect(prismaMock.user.findMany).toHaveBeenCalledWith({
+      where: {
+        username: { in: ["alice"], mode: "insensitive" },
+        OR: [
+          { enrollments: { some: { course: { lessons: { some: { id: "lesson-1" } } } } } },
+          { role: "ADMIN" },
+        ],
+      },
+      select: { id: true },
+    });
+  });
+
+  it("requires parent comments to be APPROVED before accepting replies", async () => {
+    prismaMock.comment.findFirst.mockResolvedValueOnce(null);
+
+    await expect(
+      createLessonComment("author-1", "lesson-1", "Replying to pending", "en", "pending-comment-1"),
+    ).rejects.toMatchObject({
+      statusCode: 404,
+      message: "Reply target not found for this lesson.",
+    });
+
+    expect(prismaMock.comment.findFirst).toHaveBeenCalledWith({
+      where: { id: "pending-comment-1", lessonId: "lesson-1", deletedAt: null, status: "APPROVED" },
+      select: { id: true, parentId: true },
+    });
   });
 });

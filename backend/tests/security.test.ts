@@ -172,4 +172,24 @@ describe("account security ownership", () => {
       expect(reload.body.data.preferences.theme).toBe(theme);
     }
   });
+
+  it("validates preferredLanguage with strict BCP 47 checks", async () => {
+    const server = app();
+
+    for (const invalidTag of ["und", "en-a", "de-1901-1901", "x"]) {
+      const res = await request(server).patch("/security/language")
+        .set("Authorization", bearer("user-a"))
+        .send({ preferredLanguage: invalidTag });
+      expect(res.status).toBe(400);
+      expect(prismaMock.user.update).not.toHaveBeenCalled();
+    }
+
+    for (const validTag of ["en", "fr-CA", "zh-Hans"]) {
+      prismaMock.user.update.mockResolvedValueOnce({ preferredLanguage: validTag });
+      const res = await request(server).patch("/security/language")
+        .set("Authorization", bearer("user-a"))
+        .send({ preferredLanguage: validTag });
+      expect(res.status).toBe(200);
+    }
+  });
 });

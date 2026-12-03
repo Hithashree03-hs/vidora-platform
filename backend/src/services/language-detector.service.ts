@@ -62,12 +62,19 @@ const SPANISH_DIACRITICS = /[áéíóúüñ¿¡]/iu;
 const FRENCH_DIACRITICS = /[àèùâêîôûëïçœæ]/iu;
 const GERMAN_DIACRITICS = /[äöüß]/iu;
 
-// Script Unicode regex matchers
+// Script Unicode regex matchers (global for counting occurrences via String.prototype.match)
 const KANNADA_CHARACTERS = /[\u0C80-\u0CFF]/gu;
 const DEVANAGARI_CHARACTERS = /[\u0900-\u097F]/gu;
 const HIRAGANA_CHARACTERS = /[\u3040-\u309F]/gu;
 const KATAKANA_CHARACTERS = /[\u30A0-\u30FF]/gu;
 const CJK_CHARACTERS = /[\u4E00-\u9FFF]/gu;
+
+// Stateless non-global matchers for .test() checks
+const HAS_KANNADA_CHARACTERS = new RegExp(KANNADA_CHARACTERS.source, "u");
+const HAS_DEVANAGARI_CHARACTERS = new RegExp(DEVANAGARI_CHARACTERS.source, "u");
+const HAS_HIRAGANA_CHARACTERS = new RegExp(HIRAGANA_CHARACTERS.source, "u");
+const HAS_KATAKANA_CHARACTERS = new RegExp(KATAKANA_CHARACTERS.source, "u");
+const HAS_CJK_CHARACTERS = new RegExp(CJK_CHARACTERS.source, "u");
 
 // Common Simplified Chinese distinctive characters (not used in Japanese or traditional)
 const SIMPLIFIED_CHINESE_MARKERS = /[这是一们个为和大课程很好谢谢说时会经过对学习]/u;
@@ -214,10 +221,10 @@ export function isScriptMismatch(text: string, declaredLanguage: string): boolea
   const norm = text.normalize("NFKC");
   const lang = declaredLanguage.toLowerCase().split("-")[0];
 
-  const hasKannada = KANNADA_CHARACTERS.test(norm);
-  const hasDevanagari = DEVANAGARI_CHARACTERS.test(norm);
-  const hasJapanese = HIRAGANA_CHARACTERS.test(norm) || KATAKANA_CHARACTERS.test(norm);
-  const hasCjk = CJK_CHARACTERS.test(norm);
+  const hasKannada = HAS_KANNADA_CHARACTERS.test(norm);
+  const hasDevanagari = HAS_DEVANAGARI_CHARACTERS.test(norm);
+  const hasJapanese = HAS_HIRAGANA_CHARACTERS.test(norm) || HAS_KATAKANA_CHARACTERS.test(norm);
+  const hasCjk = HAS_CJK_CHARACTERS.test(norm);
 
   if (hasKannada && lang !== "kn") return true;
   if (hasDevanagari && lang !== "hi") return true;

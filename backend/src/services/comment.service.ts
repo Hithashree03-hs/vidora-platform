@@ -1,9 +1,10 @@
 import { CommentReportReason, CommentStatus } from "@prisma/client";
 import prisma from "../config/prisma.js";
 import { detectLanguage, isScriptMismatch } from "./language-detector.service.js";
-import { verifyCommentCaptchaChallenge } from "./comment-captcha.service.js";
+import { CommentCaptchaStorageError, verifyCommentCaptchaChallenge } from "./comment-captcha.service.js";
+import { isWellFormedBcp47Tag } from "./comment-language.js";
 import { inspectCommentContent } from "./commentSafety.js";
-import { getActiveProviderIdentity, translateCommentText } from "./translation.service.js";
+import { getActiveProviderIdentity, isSupportedTranslationLanguage, translateCommentText } from "./translation.service.js";
 import {
   processNotificationOutbox,
   recordNotificationOutboxEvents,
@@ -58,6 +59,7 @@ const commentSelection = {
   createdAt: true,
   updatedAt: true,
   user: { select: { id: true, name: true, username: true, avatarUrl: true, location: true } },
+  mentions: { select: { user: { select: { id: true, username: true, name: true } } } },
 } as const;
 
 function validateCommentContent(content: string): string {
@@ -81,10 +83,24 @@ function normalizeForDuplicateCheck(content: string) {
   return content.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/gu, " ");
 }
 
-async function findMentionedUsers(content: string) {
-  const names = [...new Set([...content.matchAll(/@([\p{L}\p{N}_]{2,32})/gu)].map((match) => match[1]))];
+const MENTION_USERNAME_REGEX = /(?<![\p{L}\p{N}_])@([\p{L}\p{N}_]{2,32})/gu;
+
+export function extractMentionUsernames(content: string): string[] {
+  return [...new Set([...content.matchAll(MENTION_USERNAME_REGEX)].map((match) => match[1]))];
+}
+
+async function findMentionedUsers(content: string, lessonId?: string) {
+  const names = extractMentionUsernames(content);
   return names.length
-    ? prisma.user.findMany({ where: { username: { in: names, mode: "insensitive" } }, select: { id: true } })
+    ? prisma.user.findMany({
+        where: {
+          username: { in: names, mode: "insensitive" },
+          ...(lessonId
+            ? { OR: [{ enrollments: { some: { course: { lessons: { some: { id: lessonId } } } } } }, { role: "ADMIN" }] }
+            : {}),
+        },
+        select: { id: true },
+      })
     : [];
 }
 
@@ -406,7 +422,7 @@ export async function createLessonComment(
   let finalLanguage: string = detected;
   if (language && language !== "und" && language !== "auto") {
     const trimmedLang = language.trim();
-    if (!/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/u.test(trimmedLang)) {
+    if (!isWellFormedBcp47Tag(trimmedLang)) {
       throw new CommentAccessError("Use a valid BCP 47 language tag.", 400);
     }
     if (isScriptMismatch(normalized, trimmedLang)) {
@@ -422,8 +438,15 @@ export async function createLessonComment(
   });
   if (captchaRequired || recent.length >= 3) {
     if (captchaChallengeToken) {
-      if (!verifyCommentCaptchaChallenge(userId, captchaChallengeToken, captchaAnswer ?? "")) {
-        throw new CommentAccessError("CAPTCHA_INVALID", 400);
+      try {
+        if (!await verifyCommentCaptchaChallenge(userId, captchaChallengeToken, captchaAnswer ?? "")) {
+          throw new CommentAccessError("CAPTCHA_INVALID", 400);
+        }
+      } catch (error) {
+        if (error instanceof CommentCaptchaStorageError) {
+          throw new CommentAccessError("CAPTCHA_STORAGE_UNAVAILABLE", 503);
+        }
+        throw error;
       }
     } else if (captchaToken) {
       const secret = process.env.TURNSTILE_SECRET_KEY;
@@ -459,7 +482,7 @@ export async function createLessonComment(
   let resolvedParentId: string | undefined = undefined;
   if (parentId) {
     const parent = await prisma.comment.findFirst({
-      where: { id: parentId, lessonId, deletedAt: null },
+      where: { id: parentId, lessonId, deletedAt: null, status: CommentStatus.APPROVED },
       select: { id: true, parentId: true },
     });
     if (!parent) throw new CommentAccessError("Reply target not found for this lesson.", 404);
@@ -467,7 +490,7 @@ export async function createLessonComment(
     resolvedParentId = parent.parentId ?? parent.id;
   }
 
-  const mentionedUsers = await findMentionedUsers(normalized);
+  const mentionedUsers = await findMentionedUsers(normalized, lessonId);
   const created = await prisma.$transaction(async (tx) => {
     // Serialize the duplicate check and insert for this author/lesson pair.
     await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${userId}), hashtext(${lessonId}))::text`;
@@ -561,7 +584,7 @@ export async function editLessonComment(userId: string, commentId: string, conte
   let finalLanguage: string = detected;
   if (language && language !== "und" && language !== "auto") {
     const trimmedLang = language.trim();
-    if (!/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/u.test(trimmedLang)) {
+    if (!isWellFormedBcp47Tag(trimmedLang)) {
       throw new CommentAccessError("Use a valid BCP 47 language tag.", 400);
     }
     if (isScriptMismatch(normalized, trimmedLang)) {
@@ -570,7 +593,7 @@ export async function editLessonComment(userId: string, commentId: string, conte
       finalLanguage = trimmedLang;
     }
   }
-  const mentionedUsers = await findMentionedUsers(normalized);
+  const mentionedUsers = await findMentionedUsers(normalized, comment.lessonId ?? undefined);
   const edited = await prisma.$transaction(async (tx) => {
     const inspection = inspectCommentContent(normalized);
     const requiresReview = inspection.requiresReview;
@@ -1062,7 +1085,11 @@ export async function getCommentTranslation(
   const preference = requestedTargetLanguage
     ? null
     : await prisma.user.findUnique({ where: { id: userId }, select: { preferredLanguage: true } });
-  const targetLanguage = requestedTargetLanguage ?? preference?.preferredLanguage ?? "en";
+  const rawPreferenceLanguage = preference?.preferredLanguage?.trim();
+  const normalizedPreferenceLanguage = rawPreferenceLanguage && !isSupportedTranslationLanguage(rawPreferenceLanguage) && rawPreferenceLanguage.includes("-")
+    ? (isSupportedTranslationLanguage(rawPreferenceLanguage.split("-")[0].toLowerCase()) ? rawPreferenceLanguage.split("-")[0].toLowerCase() : rawPreferenceLanguage)
+    : rawPreferenceLanguage;
+  const targetLanguage = requestedTargetLanguage ?? normalizedPreferenceLanguage ?? "en";
 
   const providerIdentity = getActiveProviderIdentity();
 

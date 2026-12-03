@@ -293,4 +293,14 @@ describe("Task 4 Phase 3: Translation Service Architecture", () => {
     expect(result.translatedText).toBe("[MOCK:de] Testing provider");
     expect(result.provider).toBe("custom-mock");
   });
+
+  it("checks script mismatch statelessly across repeated calls", () => {
+    for (let i = 0; i < 4; i += 1) {
+      expect(isScriptMismatch("ಕನ್ನಡ", "en")).toBe(true);
+      expect(isScriptMismatch("हिंदी", "en")).toBe(true);
+      expect(isScriptMismatch("こんにちは", "en")).toBe(true);
+      expect(isScriptMismatch("你好", "en")).toBe(true);
+      expect(isScriptMismatch("ಕನ್ನಡ", "kn")).toBe(false);
+    }
+  });
 });

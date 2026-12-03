@@ -3,7 +3,8 @@ import type { Response } from "express";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { randomUUID } from "node:crypto";
 import { getSafeCommentServerError } from "../services/safe-comment-error.js";
-import { createCommentCaptchaChallenge } from "../services/comment-captcha.service.js";
+import { CommentCaptchaStorageError, createCommentCaptchaChallenge } from "../services/comment-captcha.service.js";
+import { isWellFormedBcp47Tag } from "../services/comment-language.js";
 import { listSupportedTranslationLanguages } from "../services/translation.service.js";
 import {
   CommentAccessError,
@@ -30,7 +31,7 @@ const languageSchema = z
   .string()
   .trim()
   .max(35)
-  .regex(/^(und|[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*)$/, "Use a valid BCP 47 language tag.");
+  .refine((value) => isWellFormedBcp47Tag(value), "Use a valid BCP 47 language tag.");
 const createSchema = z.object({
   content: z.string().trim().min(1).max(2000).refine(
     (value) => !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u.test(value),
@@ -81,14 +82,18 @@ function sendError(res: Response, error: unknown, fallback: string) {
   });
 }
 
-export function getCommentCaptchaChallenge(req: AuthenticatedRequest, res: Response) {
+export async function getCommentCaptchaChallenge(req: AuthenticatedRequest, res: Response) {
   if (!req.userId) {
     res.status(401).json({ success: false, message: "Authentication required." });
     return;
   }
   try {
-    res.json({ success: true, data: createCommentCaptchaChallenge(req.userId) });
+    res.json({ success: true, data: await createCommentCaptchaChallenge(req.userId) });
   } catch (error) {
+    if (error instanceof CommentCaptchaStorageError) {
+      res.status(503).json({ success: false, message: "CAPTCHA_STORAGE_UNAVAILABLE" });
+      return;
+    }
     sendError(res, error, "Unable to create a comment security check.");
   }
 }

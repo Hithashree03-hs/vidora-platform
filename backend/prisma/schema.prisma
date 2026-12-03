@@ -101,6 +101,7 @@ model User {
   subscriptions Subscription[]
   downloads     Download[]
   sessions      Session[]
+  captchaChallenges CommentCaptchaChallenge[]
   securityNotifications SecurityNotification[]
   receivedNotifications Notification[] @relation("ReceivedNotifications")
   triggeredNotifications Notification[] @relation("TriggeredNotifications")
@@ -457,6 +458,19 @@ model Session {
   @@index([userId, expiresAt])
   @@index([userId, revokedAt])
   @@index([expiresAt])
+}
+
+model CommentCaptchaChallenge {
+  nonce      String   @id @db.Uuid
+  userId     String
+  answerHash String   @db.VarChar(64)
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@index([userId, expiresAt])
 }
 
 model SecurityNotification {

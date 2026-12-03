@@ -1,4 +1,5 @@
 import { z, ZodError } from "zod";
+import { isWellFormedBcp47Tag } from "../services/comment-language.js";
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import {
@@ -87,8 +88,10 @@ export async function setThemePreference(req: AuthenticatedRequest, res: Respons
 
 export async function setLanguagePreference(req: AuthenticatedRequest, res: Response) {
   if (!req.userId) return void res.status(401).json({ success: false, message: "Authentication required." });
-  const language = z.string().trim().max(35).regex(/^(und|[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*)$/u).safeParse(req.body?.preferredLanguage);
-  if (!language.success || language.data === "und") return void res.status(400).json({ success: false, message: "Choose a valid preferred language tag." });
+  const language = z.string().trim().max(35).safeParse(req.body?.preferredLanguage);
+  if (!language.success || !isWellFormedBcp47Tag(language.data) || language.data.toLowerCase() === "und") {
+    return void res.status(400).json({ success: false, message: "Choose a valid preferred language tag." });
+  }
   try { res.json({ success: true, data: await updatePreferredLanguage(req.userId, language.data) }); }
   catch (error) { console.error("Language preference error:", error); res.status(500).json({ success: false, message: "Unable to save language preference." }); }
 }
