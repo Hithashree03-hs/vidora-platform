@@ -249,6 +249,23 @@ describe("Call Reliability, Network Recovery & Security", () => {
 
       expect(["error", "close:1006"]).toContain(result);
     });
+
+    it("rejects WebSocket upgrade and eligibility check for an outsider who has not joined an unlocked room", async () => {
+      const meeting = await createMeeting("user-host", "Unlocked Private Room");
+      await expect(checkParticipantEligibility("user-outsider", meeting.id)).rejects.toMatchObject({ statusCode: 403 });
+
+      const outsiderToken = jwt.sign({ sub: "user-outsider", roomId: meeting.id }, TEST_SECRET, { expiresIn: "1h" });
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/api/v1/calls/ws?token=${outsiderToken}&roomId=${meeting.id}`,
+      );
+      const result = await new Promise<string>((resolve) => {
+        ws.on("error", () => resolve("error"));
+        ws.on("close", (code) => resolve(`close:${code}`));
+        ws.on("open", () => resolve("open"));
+      });
+      expect(["error", "close:1006"]).toContain(result);
+      expect(getActiveSocketCount(meeting.id)).toBe(0);
+    });
   });
 
   describe("Host Succession & Room Ownership", () => {

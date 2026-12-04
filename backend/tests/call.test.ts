@@ -4,7 +4,7 @@ import { createCipheriv, createHmac, randomBytes } from "node:crypto";
 const { prismaMock } = vi.hoisted(() => ({ prismaMock: { user: { findUnique: vi.fn() } } }));
 vi.mock("../src/config/prisma.js", () => ({ default: { user: prismaMock.user } }));
 
-import { createMeeting, getCallIceConfig, getCallSignals, getMeetingState, hostControl, joinMeeting, leaveMeeting, sendCallSignal, setParticipantScreenSharing } from "../src/services/call.service.js";
+import { buildMeetingInvitationLink, createMeeting, generateParticipantMeetingToken, getCallIceConfig, getCallSignals, getMeetingState, hostControl, joinMeeting, leaveMeeting, sendCallSignal, setParticipantScreenSharing, touchParticipantActivity } from "../src/services/call.service.js";
 
 function encryptedChat(plaintext: string): string {
   const key = randomBytes(32);
@@ -41,6 +41,23 @@ afterEach(() => {
 });
 
 describe("call signal permissions", () => {
+  it("builds production invitation links on the canonical Vercel frontend", () => {
+    const previousNodeEnv = process.env.NODE_ENV;
+    const previousFrontendUrl = process.env.FRONTEND_URL;
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.FRONTEND_URL = "http://127.0.0.1:5173";
+      expect(buildMeetingInvitationLink("ROOM-42")).toBe(
+        "https://vidora-platform-umber.vercel.app/?meeting=ROOM-42",
+      );
+    } finally {
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previousNodeEnv;
+      if (previousFrontendUrl === undefined) delete process.env.FRONTEND_URL;
+      else process.env.FRONTEND_URL = previousFrontendUrl;
+    }
+  });
+
   it("allows only the host to send mute requests", async () => {
     const room = await createMeeting("host", "Test meeting");
     await joinMeeting("guest", room.id);
@@ -268,5 +285,90 @@ describe("call signal permissions", () => {
 
     await hostControl("host", room.id, "ALLOW_SCREEN_SHARING");
     expect(setParticipantScreenSharing("guest", room.id, true).sharing).toBe(true);
+  });
+
+  it("keeps participant presence active from WebSocket heartbeats when backgrounded", async () => {
+    vi.useFakeTimers();
+    const room = await createMeeting("host", "Background WS presence");
+    await joinMeeting("guest", room.id);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(touchParticipantActivity(room.id, "host")).toBe(true);
+    expect(touchParticipantActivity(room.id, "guest")).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(getMeetingState("host", room.id).participants.map((p) => p.userId).sort()).toEqual(["guest", "host"]);
+  });
+
+  it("handles TURN env credentials safely and returns STUN-only when TURN credentials are incomplete", async () => {
+    const prevTtl = process.env.TURN_CREDENTIAL_TTL_SECONDS;
+    const prevUser = process.env.TURN_USERNAME;
+    const prevCred = process.env.TURN_CREDENTIAL;
+    const prevLkUrl = process.env.LIVEKIT_URL;
+    const prevLkKey = process.env.LIVEKIT_API_KEY;
+    const prevLkSecret = process.env.LIVEKIT_API_SECRET;
+    const prevJwt = process.env.JWT_SECRET;
+    try {
+      const room = await createMeeting("host", "ICE fallback test");
+
+      // Missing shared secret / credentials -> STUN only even when TURN_URLS is set.
+      process.env.TURN_URLS = "turn:turn.example.com:3478?transport=udp";
+      delete process.env.TURN_SHARED_SECRET;
+      delete process.env.TURN_USERNAME;
+      delete process.env.TURN_CREDENTIAL;
+      expect(getCallIceConfig("host", room.id).iceServers).toEqual([{ urls: "stun:stun.l.google.com:19302" }]);
+
+      // Coturn HMAC with custom TTL and whitespace-trimmed secret.
+      const secret = "turn-shared-secret-value-at-least-32-bytes";
+      process.env.TURN_SHARED_SECRET = `  ${secret}  `;
+      process.env.TURN_CREDENTIAL_TTL_SECONDS = "7200";
+      const hmacConfig = getCallIceConfig("host", room.id);
+      const turnEntry = hmacConfig.iceServers.find((entry) => Array.isArray(entry.urls));
+      expect(turnEntry?.username).toContain(":host");
+      const [expiresAt] = (turnEntry?.username ?? "").split(":");
+      expect(Number(expiresAt)).toBeGreaterThan(Math.floor(Date.now() / 1000) + 7000);
+      expect(turnEntry?.credential).toBe(createHmac("sha1", secret).update(turnEntry!.username!).digest("base64"));
+
+      // Static env credential fallback when TURN_SHARED_SECRET is absent.
+      delete process.env.TURN_SHARED_SECRET;
+      process.env.TURN_USERNAME = "env-turn-user";
+      process.env.TURN_CREDENTIAL = "env-turn-pass";
+      const staticConfig = getCallIceConfig("host", room.id);
+      expect(staticConfig.iceServers.find((entry) => Array.isArray(entry.urls))).toEqual({
+        urls: ["turn:turn.example.com:3478?transport=udp"],
+        username: "env-turn-user",
+        credential: "env-turn-pass",
+      });
+
+      // Token provider switches consistently between LiveKit SFU and WebRTC signaling fallback.
+      process.env.JWT_SECRET = "jwt-signing-secret-with-at-least-32-characters";
+      delete process.env.LIVEKIT_URL;
+      delete process.env.LIVEKIT_API_KEY;
+      delete process.env.LIVEKIT_API_SECRET;
+      const p2pToken = await generateParticipantMeetingToken("host", room.id);
+      expect(p2pToken.provider).toBe("webrtc-signaling");
+
+      process.env.LIVEKIT_URL = "wss://livekit.example.com";
+      process.env.LIVEKIT_API_KEY = "lk-key-123";
+      process.env.LIVEKIT_API_SECRET = "livekit-secret-at-least-16";
+      const lkToken = await generateParticipantMeetingToken("host", room.id);
+      expect(lkToken.provider).toBe("livekit");
+      expect(lkToken.serverUrl).toBe("wss://livekit.example.com");
+    } finally {
+      if (prevTtl === undefined) delete process.env.TURN_CREDENTIAL_TTL_SECONDS;
+      else process.env.TURN_CREDENTIAL_TTL_SECONDS = prevTtl;
+      if (prevUser === undefined) delete process.env.TURN_USERNAME;
+      else process.env.TURN_USERNAME = prevUser;
+      if (prevCred === undefined) delete process.env.TURN_CREDENTIAL;
+      else process.env.TURN_CREDENTIAL = prevCred;
+      if (prevLkUrl === undefined) delete process.env.LIVEKIT_URL;
+      else process.env.LIVEKIT_URL = prevLkUrl;
+      if (prevLkKey === undefined) delete process.env.LIVEKIT_API_KEY;
+      else process.env.LIVEKIT_API_KEY = prevLkKey;
+      if (prevLkSecret === undefined) delete process.env.LIVEKIT_API_SECRET;
+      else process.env.LIVEKIT_API_SECRET = prevLkSecret;
+      if (prevJwt === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwt;
+    }
   });
 });

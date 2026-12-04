@@ -1,13 +1,25 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   claimP2PCameraRecoveryAttempt,
   createAndSendOffer,
+  createPeerRecoveryController,
+  createSerialTaskQueue,
+  findRtpSenderByKind,
+  flushPendingIceCandidates,
   getCallElapsedSeconds,
+  getEffectivePeerState,
+  ICE_DISCONNECTED_GRACE_MS,
+  ICE_RESTART_WAIT_MS,
+  isTrackEnded,
   MAX_ICE_RESTART_ATTEMPTS,
+  replaceOutgoingTrackByKind,
   resetP2PCameraRecoveryAttempt,
+  shouldAcceptIncomingOffer,
   shouldAttemptIceRestart,
   shouldAutoJoinMeeting,
+  shouldDispatchUnloadLeave,
+  shouldReconcileMissingPeer,
 } from "./callRecovery";
 
 const callsPageSource = readFileSync(new URL("./CallsPage.tsx", import.meta.url), "utf8");
@@ -128,5 +140,260 @@ describe("call refresh recovery", () => {
     expect(recoverySource).toContain("Camera recovery is ready. Review your devices to rejoin the call.");
     expect(callsPageSource).toContain("disabled={busy || p2pCameraRecoveryAttemptedRef.current}");
     expect(callsPageSource).toContain("{p2pCameraRecoveryRequired && meeting && (");
+  });
+
+  it("uses resolved HTTPS/WSS signaling URLs and preserves meeting creation when local camera/mic are unavailable", () => {
+    const startLocalStart = callsPageSource.indexOf("const startLocalMedia =");
+    const syncStateStart = callsPageSource.indexOf("const syncLocalDeviceState =", startLocalStart);
+    const startLocalSource = callsPageSource.slice(startLocalStart, syncStateStart);
+
+    expect(startLocalSource).toContain("acquireWithBusyRetry");
+    expect(startLocalSource).toContain("stream = new MediaStream()");
+    expect(callsPageSource).toContain("resolveApiWebSocketUrl(`/calls/ws?roomId=${encodeURIComponent(meeting.id)}`, API_BASE_URL)");
+    expect(callsPageSource).toContain("dispatchUnloadBeacon(meeting.id, token, API_BASE_URL)");
+  });
+});
+
+describe("mobile & WebRTC P2P connection resilience", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function createStatefulMockPeer(overrides: Partial<RTCPeerConnection> = {}) {
+    const peer = {
+      signalingState: "stable" as RTCSignalingState,
+      connectionState: "connected" as RTCPeerConnectionState,
+      iceConnectionState: "connected" as RTCIceConnectionState,
+      remoteDescription: null as RTCSessionDescription | null,
+      localDescription: { type: "offer", sdp: "ice-restart-sdp" } as RTCSessionDescription,
+      restartIce: vi.fn(),
+      setConfiguration: vi.fn(),
+      createOffer: vi.fn().mockResolvedValue({ type: "offer", sdp: "ice-restart-sdp" }),
+      setLocalDescription: vi.fn().mockImplementation(async (desc) => {
+        if (desc?.type === "offer") {
+          peer.signalingState = "have-local-offer";
+        } else if (desc?.type === "rollback") {
+          peer.signalingState = "stable";
+        }
+      }),
+      addIceCandidate: vi.fn().mockResolvedValue(undefined),
+      getSenders: vi.fn().mockReturnValue([]),
+      ...overrides,
+    };
+    return peer as unknown as RTCPeerConnection & {
+      signalingState: RTCSignalingState;
+      connectionState: RTCPeerConnectionState;
+      iceConnectionState: RTCIceConnectionState;
+      remoteDescription: RTCSessionDescription | null;
+    };
+  }
+
+  it("ignores transient disconnects that self-heal within the grace window", async () => {
+    vi.useFakeTimers();
+    const peer = createStatefulMockPeer();
+    const sendOffer = vi.fn().mockResolvedValue(undefined);
+    const states: string[] = [];
+    const controller = createPeerRecoveryController({
+      getPeer: (id) => (id === "peer-1" ? peer : undefined),
+      refreshIceConfig: vi.fn().mockResolvedValue(undefined),
+      sendOffer,
+      onConnectionStateChange: (_id, state) => states.push(state),
+      onRemoteStreamCleared: vi.fn(),
+      onNotice: vi.fn(),
+      onFailure: vi.fn(),
+    });
+
+    peer.connectionState = "disconnected";
+    peer.iceConnectionState = "disconnected";
+    controller.syncPeerState("peer-1", peer);
+    expect(states.at(-1)).toBe("reconnecting");
+
+    await vi.advanceTimersByTimeAsync(ICE_DISCONNECTED_GRACE_MS - 500);
+    expect(sendOffer).not.toHaveBeenCalled();
+
+    peer.connectionState = "connected";
+    peer.iceConnectionState = "connected";
+    controller.syncPeerState("peer-1", peer);
+    await vi.advanceTimersByTimeAsync(ICE_DISCONNECTED_GRACE_MS + ICE_RESTART_WAIT_MS);
+
+    expect(sendOffer).not.toHaveBeenCalled();
+    expect(controller.getAttempts("peer-1")).toBe(0);
+    expect(states.at(-1)).toBe("connected");
+    controller.clearAll();
+  });
+
+  it("holds single-flight ICE restart lock across connecting states and allows two bounded retries before failing", async () => {
+    vi.useFakeTimers();
+    const peer = createStatefulMockPeer();
+    const sendOffer = vi.fn().mockResolvedValue(undefined);
+    const onFailure = vi.fn();
+    const controller = createPeerRecoveryController({
+      getPeer: (id) => (id === "peer-1" ? peer : undefined),
+      refreshIceConfig: vi.fn().mockResolvedValue(undefined),
+      sendOffer,
+      onConnectionStateChange: vi.fn(),
+      onRemoteStreamCleared: vi.fn(),
+      onNotice: vi.fn(),
+      onFailure,
+    });
+
+    peer.connectionState = "failed";
+    peer.iceConnectionState = "failed";
+    controller.syncPeerState("peer-1", peer);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sendOffer).toHaveBeenCalledTimes(1);
+    expect(controller.isRecovering("peer-1")).toBe(true);
+    expect(controller.getAttempts("peer-1")).toBe(1);
+
+    // Rapid intermediate state events must not immediately exhaust attempt 2.
+    peer.connectionState = "connecting";
+    controller.syncPeerState("peer-1", peer);
+    peer.connectionState = "disconnected";
+    controller.syncPeerState("peer-1", peer);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sendOffer).toHaveBeenCalledTimes(1);
+
+    // Simulate remote peer finishing answer back to stable before retry 2 fires.
+    peer.signalingState = "stable";
+    peer.connectionState = "disconnected";
+    await vi.advanceTimersByTimeAsync(ICE_RESTART_WAIT_MS);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sendOffer).toHaveBeenCalledTimes(2);
+    expect(controller.getAttempts("peer-1")).toBe(2);
+    expect(onFailure).not.toHaveBeenCalled();
+
+    peer.signalingState = "stable";
+    peer.connectionState = "failed";
+    await vi.advanceTimersByTimeAsync(ICE_RESTART_WAIT_MS);
+
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure.mock.calls[0]?.[1]).toContain("Could not restore a participant connection after two ICE restart attempts");
+    controller.clearAll();
+  });
+
+  it("defers ICE restart without wasting an attempt when signaling is non-stable and triggers on stable", async () => {
+    vi.useFakeTimers();
+    const peer = createStatefulMockPeer({ signalingState: "have-local-offer" });
+    const sendOffer = vi.fn().mockResolvedValue(undefined);
+    const controller = createPeerRecoveryController({
+      getPeer: (id) => (id === "peer-1" ? peer : undefined),
+      refreshIceConfig: vi.fn().mockResolvedValue(undefined),
+      sendOffer,
+      onConnectionStateChange: vi.fn(),
+      onRemoteStreamCleared: vi.fn(),
+      onNotice: vi.fn(),
+      onFailure: vi.fn(),
+    });
+
+    peer.connectionState = "failed";
+    peer.iceConnectionState = "failed";
+    controller.syncPeerState("peer-1", peer);
+    expect(sendOffer).not.toHaveBeenCalled();
+    expect(controller.getAttempts("peer-1")).toBe(0);
+
+    peer.signalingState = "stable";
+    controller.handleSignalingStable("peer-1", peer);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sendOffer).toHaveBeenCalledTimes(1);
+    expect(controller.getAttempts("peer-1")).toBe(1);
+    controller.clearAll();
+  });
+
+  it("detects ICE-only failure and evaluates offer glare cleanly", () => {
+    expect(getEffectivePeerState({ connectionState: "connecting", iceConnectionState: "failed" })).toBe("failed");
+    expect(getEffectivePeerState({ connectionState: "new", iceConnectionState: "completed" })).toBe("connected");
+    expect(getEffectivePeerState({ connectionState: "connecting", iceConnectionState: "connected" })).toBe("connecting");
+
+    expect(shouldAcceptIncomingOffer({ signalingState: "stable", connectionState: "connected" }, false)).toBe("accept");
+    expect(shouldAcceptIncomingOffer({ signalingState: "have-local-offer", connectionState: "connecting" }, true)).toBe("rollback");
+    expect(shouldAcceptIncomingOffer({ signalingState: "have-local-offer", connectionState: "connecting" }, false)).toBe("ignore");
+    expect(shouldAcceptIncomingOffer({ signalingState: "have-local-offer", connectionState: "failed" }, false)).toBe("reset-and-accept");
+    expect(shouldAcceptIncomingOffer({ signalingState: "have-local-offer", connectionState: "closed" }, false)).toBe("reset-and-accept");
+  });
+
+  it("serializes async signaling tasks and drains buffered ICE candidates safely", async () => {
+    const order: string[] = [];
+    const queue = createSerialTaskQueue();
+    let releaseFirst: (() => void) | undefined;
+
+    const first = queue.enqueue(
+      () => new Promise<void>((resolve) => {
+        releaseFirst = () => {
+          order.push("offer");
+          resolve();
+        };
+      }),
+    );
+    const second = queue.enqueue(async () => {
+      throw new Error("transient signal failure");
+    });
+    const third = queue.enqueue(async () => {
+      order.push("ice");
+    });
+
+    await Promise.resolve();
+    releaseFirst?.();
+    await Promise.all([first, second, third]);
+    expect(order).toEqual(["offer", "ice"]);
+
+    const peer = createStatefulMockPeer({ remoteDescription: { type: "offer", sdp: "sdp" } as RTCSessionDescription });
+    const pending = new Map<string, RTCIceCandidateInit[]>([
+      ["peer-2", [{ candidate: "candidate:1" }, { candidate: "candidate:2" }]],
+    ]);
+    await flushPendingIceCandidates(peer, pending, "peer-2");
+    expect(peer.addIceCandidate).toHaveBeenCalledTimes(2);
+    expect(pending.has("peer-2")).toBe(false);
+  });
+
+  it("renders a clickable production invitation and copies the same URL without logging its encryption fragment", () => {
+    expect(callsPageSource).toContain('href={getMeetingInviteUrl()}');
+    expect(callsPageSource).toContain('await navigator.clipboard.writeText(invitationUrl)');
+    expect(callsPageSource).toContain('getMeetingInviteBaseUrl(window.location.href, import.meta.env.PROD)');
+    expect(callsPageSource).toContain('referrerPolicy="no-referrer"');
+    expect(callsPageSource).not.toMatch(/console\.(?:log|info|debug)\([^\n]*(?:meetingEncryptionKey|invitationUrl)/u);
+  });
+
+  it("distinguishes mobile bfcache suspension from unload departure and replaces interrupted tracks across peers", async () => {
+    expect(shouldDispatchUnloadLeave({ persisted: true })).toBe(false);
+    expect(shouldDispatchUnloadLeave({ persisted: false })).toBe(true);
+    expect(shouldDispatchUnloadLeave()).toBe(true);
+
+    const oldTrack = { kind: "audio", readyState: "ended" } as MediaStreamTrack;
+    const newTrack = { kind: "audio", readyState: "live" } as MediaStreamTrack;
+    expect(isTrackEnded(oldTrack)).toBe(true);
+    expect(isTrackEnded(newTrack)).toBe(false);
+
+    const activeSender = { track: oldTrack, replaceTrack: vi.fn().mockResolvedValue(undefined) } as unknown as RTCRtpSender;
+    const transceiverSender = { track: null, replaceTrack: vi.fn().mockResolvedValue(undefined) } as unknown as RTCRtpSender;
+    const activePeer = {
+      signalingState: "stable",
+      connectionState: "connected",
+      getSenders: () => [activeSender],
+    } as unknown as RTCPeerConnection;
+    const transceiverPeer = {
+      signalingState: "stable",
+      connectionState: "connected",
+      getSenders: () => [transceiverSender],
+      getTransceivers: () => [{ sender: transceiverSender, receiver: { track: { kind: "audio" } } }],
+    } as unknown as RTCPeerConnection;
+    const closedPeer = {
+      signalingState: "closed",
+      connectionState: "closed",
+      getSenders: () => [{ track: oldTrack, replaceTrack: vi.fn() }],
+    } as unknown as RTCPeerConnection;
+
+    expect(findRtpSenderByKind(transceiverPeer, "audio")).toBe(transceiverSender);
+    const replaced = await replaceOutgoingTrackByKind([activePeer, transceiverPeer, closedPeer], "audio", newTrack);
+    expect(replaced).toBe(2);
+    expect(activeSender.replaceTrack).toHaveBeenCalledWith(newTrack);
+    expect(transceiverSender.replaceTrack).toHaveBeenCalledWith(newTrack);
+
+    expect(shouldReconcileMissingPeer({ localUserId: "a", remoteUserId: "b", missingSinceMs: 1_000, nowMs: 3_500 })).toBe(true);
+    expect(shouldReconcileMissingPeer({ localUserId: "b", remoteUserId: "a", missingSinceMs: 1_000, nowMs: 3_500 })).toBe(false);
+    expect(shouldReconcileMissingPeer({ localUserId: "b", remoteUserId: "a", missingSinceMs: 1_000, nowMs: 7_000 })).toBe(true);
   });
 });

@@ -1,5 +1,73 @@
 import { describe, expect, it } from "vitest";
-import { apiFetch, resolveApiToken } from "./api";
+import { apiFetch, resolveApiBaseUrl, resolveApiToken, resolveApiWebSocketUrl } from "./api";
+
+describe("API URL and WebSocket origin resolution", () => {
+  it("defaults production API requests to the deployed backend when no Vite API URL is configured", () => {
+    expect(resolveApiBaseUrl("", {
+      isDev: false,
+      origin: "https://vidora-platform-umber.vercel.app",
+      hostname: "vidora-platform-umber.vercel.app",
+    })).toBe("https://vidora-platform.onrender.com/api/v1");
+  });
+
+  it("routes local loopback dev API config through same-origin Vite proxy on HTTPS tunnels and 127.0.0.1", () => {
+    expect(
+      resolveApiBaseUrl("http://localhost:5000/api/v1", {
+        isDev: true,
+        origin: "https://vidora-dev.trycloudflare.com",
+        hostname: "vidora-dev.trycloudflare.com",
+      }),
+    ).toBe("https://vidora-dev.trycloudflare.com/api/v1");
+
+    expect(
+      resolveApiBaseUrl("http://localhost:5000/api/v1", {
+        isDev: true,
+        origin: "http://127.0.0.1:5173",
+        hostname: "127.0.0.1",
+      }),
+    ).toBe("http://127.0.0.1:5173/api/v1");
+
+    expect(
+      resolveApiBaseUrl("http://localhost:5000/api/v1", {
+        isDev: true,
+        origin: "http://localhost:5173",
+        hostname: "localhost",
+      }),
+    ).toBe("http://localhost:5000/api/v1");
+  });
+
+  it("preserves explicit remote API origins and production configuration unchanged", () => {
+    expect(
+      resolveApiBaseUrl("https://api.vidora.example/api/v1/", {
+        isDev: false,
+        origin: "https://vidora.example",
+        hostname: "vidora.example",
+      }),
+    ).toBe("https://api.vidora.example/api/v1");
+
+    expect(
+      resolveApiBaseUrl("https://backend-tunnel.trycloudflare.com/api/v1", {
+        isDev: true,
+        origin: "https://frontend-tunnel.trycloudflare.com",
+        hostname: "frontend-tunnel.trycloudflare.com",
+      }),
+    ).toBe("https://backend-tunnel.trycloudflare.com/api/v1");
+  });
+
+  it("resolves WebSocket origins matching HTTPS tunnels and HTTP localhost", () => {
+    expect(
+      resolveApiWebSocketUrl("/calls/ws?roomId=ROOM12", "https://vidora-dev.trycloudflare.com/api/v1"),
+    ).toBe("wss://vidora-dev.trycloudflare.com/api/v1/calls/ws?roomId=ROOM12");
+
+    expect(
+      resolveApiWebSocketUrl("/calls/ws?roomId=ROOM12", "http://localhost:5000/api/v1"),
+    ).toBe("ws://localhost:5000/api/v1/calls/ws?roomId=ROOM12");
+
+    expect(
+      resolveApiWebSocketUrl("/calls/ws?roomId=ROOM12", "/api/v1", "https://vidora-dev.trycloudflare.com"),
+    ).toBe("wss://vidora-dev.trycloudflare.com/api/v1/calls/ws?roomId=ROOM12");
+  });
+});
 
 describe("API authentication token resolution", () => {
   it("uses the current session token used by the sign-in flow", () => {

@@ -11,7 +11,7 @@ import securityRoutes from "./routes/security.routes.js";
 import callRoutes from "./routes/call.routes.js";
 import notificationRoutes from "./routes/notification.routes.js";
 import videoRoutes from "./routes/video.routes.js";
-import { resolveCorsOrigins } from "./config/cors.js";
+import { createCorsOriginValidator } from "./config/cors.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import { CLOUDFLARE_PROXY_CIDRS } from "./services/geolocation.service.js";
 
@@ -81,9 +81,13 @@ app.use((_req, res, next) => {
 });
 
 
-const allowedOrigins = resolveCorsOrigins(process.env.FRONTEND_URL, process.env.NODE_ENV);
+const originValidator = createCorsOriginValidator(
+  process.env.FRONTEND_URL,
+  process.env.NODE_ENV,
+  process.env.FRONTEND_URLS,
+);
 app.use(cors({
-  origin: allowedOrigins,
+  origin: originValidator,
   exposedHeaders: ["Content-Range", "Content-Length", "Accept-Ranges"],
 }));
 

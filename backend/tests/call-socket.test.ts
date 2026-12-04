@@ -10,7 +10,7 @@ const { prismaMock } = vi.hoisted(() => ({
 }));
 vi.mock("../src/config/prisma.js", () => ({ default: { user: prismaMock.user } }));
 
-import { createMeeting, joinMeeting, sendCallSignal } from "../src/services/call.service.js";
+import { createMeeting, getMeetingState, joinMeeting, sendCallSignal } from "../src/services/call.service.js";
 import { setupCallWebSocketServer, getActiveSocketCount, pushSignalToUser } from "../src/services/call-socket.service.js";
 
 const TEST_SECRET = "super-secret-jwt-key-with-at-least-32-chars-long";
@@ -145,5 +145,39 @@ describe("WebRTC WebSocket Signaling Server", () => {
     expect(response).toEqual({ type: "PONG" });
 
     ws.close();
+  });
+
+  it("refreshes participant liveness via WebSocket PING when HTTP polling pauses", async () => {
+    const prevTimeout = process.env.CALL_PARTICIPANT_TIMEOUT_MS;
+    process.env.CALL_PARTICIPANT_TIMEOUT_MS = "30000";
+    let offsetMs = 0;
+    const realNow = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
+    try {
+      const meeting = await createMeeting("user-host-ws", "WS Liveness Room");
+      const token = createToken("user-host-ws");
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/calls/ws?token=${token}&roomId=${meeting.id}`);
+
+      await new Promise<void>((res) => ws.on("open", () => res()));
+      offsetMs += 20_000;
+      const pongPromise = new Promise<void>((res) => {
+        ws.on("message", (raw) => {
+          const parsed = JSON.parse(raw.toString()) as { type?: string };
+          if (parsed.type === "PONG") res();
+        });
+      });
+      ws.send(JSON.stringify({ type: "PING" }));
+      await pongPromise;
+
+      offsetMs += 20_000;
+      const state = getMeetingState("user-host-ws", meeting.id);
+      expect(state.participants.map((p) => p.userId)).toEqual(["user-host-ws"]);
+      expect(getActiveSocketCount(meeting.id)).toBe(1);
+      ws.close();
+    } finally {
+      vi.restoreAllMocks();
+      if (prevTimeout === undefined) delete process.env.CALL_PARTICIPANT_TIMEOUT_MS;
+      else process.env.CALL_PARTICIPANT_TIMEOUT_MS = prevTimeout;
+    }
   });
 });

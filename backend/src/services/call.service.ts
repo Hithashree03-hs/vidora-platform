@@ -61,7 +61,18 @@ const ENDED_ROOM_GRACE_MS = 60_000;
 const DEFAULT_PARTICIPANT_TIMEOUT_MS = 60_000;
 const MIN_PARTICIPANT_TIMEOUT_MS = 30_000;
 const UNLOAD_REFRESH_GRACE_MS = 15_000;
-const TURN_CREDENTIAL_TTL_SECONDS = 60 * 60;
+const DEFAULT_TURN_CREDENTIAL_TTL_SECONDS = 60 * 60;
+const MIN_TURN_CREDENTIAL_TTL_SECONDS = 60;
+const MAX_TURN_CREDENTIAL_TTL_SECONDS = 24 * 60 * 60;
+
+function turnCredentialTtlSeconds(): number {
+  const configured = Number(process.env.TURN_CREDENTIAL_TTL_SECONDS);
+  return Number.isSafeInteger(configured) &&
+    configured >= MIN_TURN_CREDENTIAL_TTL_SECONDS &&
+    configured <= MAX_TURN_CREDENTIAL_TTL_SECONDS
+    ? configured
+    : DEFAULT_TURN_CREDENTIAL_TTL_SECONDS;
+}
 
 const participantLastReaction = new Map<string, number>();
 export const ALLOWED_REACTION_EMOJIS = new Set(["❤️", "👍", "👏", "🎉", "🔥", "😂"]);
@@ -272,6 +283,19 @@ function participantOrThrow(room: Room, userId: string): Participant {
   return participant;
 }
 
+/**
+ * Refreshes participant liveness from active WebSocket heartbeats so mobile
+ * browsers whose background HTTP timers are throttled are not evicted as stale.
+ */
+export function touchParticipantActivity(roomId: string, userId: string): boolean {
+  const room = rooms.get(roomId.trim().toUpperCase());
+  if (!room || room.ended || !room.participants.has(userId)) {
+    return false;
+  }
+  room.lastSeenAt.set(userId, Date.now());
+  return true;
+}
+
 function participantList(room: Room): Participant[] {
   return [...room.participants.values()];
 }
@@ -355,7 +379,9 @@ export function generateMeetingCode(): string {
 }
 
 export function buildMeetingInvitationLink(code: string): string {
-  const base = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/u, "");
+  const base = process.env.NODE_ENV?.trim().toLowerCase() === "production"
+    ? "https://vidora-platform-umber.vercel.app"
+    : (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/u, "");
   return `${base}/?meeting=${encodeURIComponent(code)}`;
 }
 
@@ -1194,17 +1220,30 @@ export function getCallIceConfig(userId: string, roomId: string) {
   if (room.ended) throw new CallError("This meeting has ended.", 410);
   participantOrThrow(room, userId);
 
-  const configuredStun = process.env.CALL_STUN_URL?.trim() ?? "";
-  const stunUrl = /^stuns?:[^\s,]+$/iu.test(configuredStun) ? configuredStun : "stun:stun.l.google.com:19302";
-  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [{ urls: stunUrl }];
-  const turnUrls = (process.env.TURN_URLS ?? "").split(",").map((url) => url.trim()).filter((url) => /^turns?:[^\s,@]+$/iu.test(url));
-  const sharedSecret = process.env.TURN_SHARED_SECRET;
+  const configuredStunUrls = (process.env.CALL_STUN_URL ?? "")
+    .split(",")
+    .map((url) => url.trim())
+    .filter((url) => /^stuns?:[^\s,@]+$/iu.test(url));
+  const stunEntry = configuredStunUrls.length > 1
+    ? { urls: configuredStunUrls }
+    : { urls: configuredStunUrls[0] ?? "stun:stun.l.google.com:19302" };
+
+  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [stunEntry];
+  const turnUrls = (process.env.TURN_URLS ?? "")
+    .split(",")
+    .map((url) => url.trim())
+    .filter((url) => /^turns?:[^\s,@]+$/iu.test(url));
+  const sharedSecret = process.env.TURN_SHARED_SECRET?.trim();
+  const staticUsername = process.env.TURN_USERNAME?.trim();
+  const staticCredential = process.env.TURN_CREDENTIAL?.trim();
 
   if (turnUrls.length && sharedSecret && sharedSecret.length >= 32) {
-    const expiresAt = Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_TTL_SECONDS;
+    const expiresAt = Math.floor(Date.now() / 1000) + turnCredentialTtlSeconds();
     const username = `${expiresAt}:${userId}`;
     const credential = createHmac("sha1", sharedSecret).update(username).digest("base64");
     iceServers.push({ urls: turnUrls, username, credential });
+  } else if (turnUrls.length && staticUsername && staticCredential) {
+    iceServers.push({ urls: turnUrls, username: staticUsername, credential: staticCredential });
   }
   return { iceServers };
 }

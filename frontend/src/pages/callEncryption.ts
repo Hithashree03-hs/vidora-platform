@@ -1,5 +1,6 @@
 export const MEETING_ENCRYPTION_FRAGMENT_KEY = "e2ee";
 export const ENCRYPTED_MEETING_TEXT_PREFIX = "enc:v1:";
+export const PRODUCTION_MEETING_APP_URL = "https://vidora-platform-umber.vercel.app/";
 const ENCRYPTED_FILE_MAGIC = new Uint8Array([0x56, 0x44, 0x46, 0x31]); // VDF1
 const GCM_IV_BYTES = 12;
 
@@ -7,6 +8,10 @@ export type MeetingInviteParts = {
   roomCode: string;
   encryptionKey: string | null;
 };
+
+export function getMeetingInviteBaseUrl(currentUrl: string, isProduction: boolean): string {
+  return isProduction ? PRODUCTION_MEETING_APP_URL : currentUrl;
+}
 
 export function createMeetingEncryptionKey(cryptoProvider: Crypto = globalThis.crypto): string {
   if (!cryptoProvider?.getRandomValues) throw new Error("Secure random number generation is unavailable in this browser.");

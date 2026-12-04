@@ -7,6 +7,7 @@ import {
   decryptMeetingText,
   encryptMeetingFile,
   encryptMeetingText,
+  getMeetingInviteBaseUrl,
   isEncryptedMeetingFile,
   parseMeetingInvite,
   readMeetingEncryptionKey,
@@ -15,6 +16,19 @@ import {
 const cryptoProvider = webcrypto as unknown as Crypto;
 
 describe("meeting encryption invites", () => {
+  it("uses the canonical deployed frontend origin for production invitations", () => {
+    const inviteBaseUrl = getMeetingInviteBaseUrl("http://127.0.0.1:5173/calls", true);
+    const invite = new URL(buildMeetingInviteUrl(inviteBaseUrl, "ROOM-42", "A".repeat(43)));
+
+    expect(invite.origin).toBe("https://vidora-platform-umber.vercel.app");
+    expect(invite.searchParams.get("meeting")).toBe("ROOM-42");
+    expect(invite.hash).toBe(`#e2ee=${"A".repeat(43)}`);
+  });
+
+  it("keeps local invitation links on the active development origin", () => {
+    expect(getMeetingInviteBaseUrl("https://tunnel.example/calls", false)).toBe("https://tunnel.example/calls");
+  });
+
   it("creates a 256-bit URL-safe room key", () => {
     const cryptoProvider = {
       getRandomValues(bytes: Uint8Array) {

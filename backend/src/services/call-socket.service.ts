@@ -7,6 +7,7 @@ import {
   setParticipantState,
   getMeetingState,
   checkParticipantEligibility,
+  touchParticipantActivity,
   CallError,
 } from "./call.service.js";
 
@@ -239,6 +240,7 @@ export function setupCallWebSocketServer(server: HttpServer): WebSocketServer {
     const meta: SocketMeta = { userId, roomId, isAlive: true };
     socketMetaMap.set(ws, meta);
     addSocket(roomId, userId, ws);
+    touchParticipantActivity(roomId, userId);
 
     // Send connection ACK
     ws.send(JSON.stringify({
@@ -251,10 +253,12 @@ export function setupCallWebSocketServer(server: HttpServer): WebSocketServer {
     ws.on("pong", () => {
       const currentMeta = socketMetaMap.get(ws);
       if (currentMeta) currentMeta.isAlive = true;
+      touchParticipantActivity(roomId, userId);
     });
 
     ws.on("message", (raw: string | Buffer) => {
       try {
+        touchParticipantActivity(roomId, userId);
         const message = JSON.parse(raw.toString()) as {
           type?: string;
           toUserId?: string;

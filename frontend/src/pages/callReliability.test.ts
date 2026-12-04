@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   saveActiveMeetingSession,
   getActiveMeetingSession,
@@ -111,11 +112,11 @@ describe("Call Reliability & Session Recovery", () => {
   });
 
   describe("Page Unload Beacon Dispatch", () => {
-    it("dispatches keepalive fetch when supported", () => {
+    it("dispatches keepalive fetch to relative /api/v1 when no external API base URL is configured", () => {
       const fetchSpy = vi.fn().mockResolvedValue(new Response());
       (window as any).fetch = fetchSpy;
 
-      const dispatched = dispatchUnloadBeacon("ROOM-BEACON", "jwt-token-123");
+      const dispatched = dispatchUnloadBeacon("ROOM-BEACON", "jwt-token-123", "");
       expect(dispatched).toBe(true);
       expect(fetchSpy).toHaveBeenCalledWith(
         "/api/v1/calls/ROOM-BEACON/leave",
@@ -125,6 +126,21 @@ describe("Call Reliability & Session Recovery", () => {
           headers: expect.objectContaining({
             Authorization: "Bearer jwt-token-123",
           }),
+        }),
+      );
+    });
+
+    it("dispatches keepalive fetch to the configured backend API origin when set", () => {
+      const fetchSpy = vi.fn().mockResolvedValue(new Response());
+      (window as any).fetch = fetchSpy;
+
+      const dispatched = dispatchUnloadBeacon("ROOM-BEACON", "jwt-token-123", "https://api.vidora.example/api/v1/");
+      expect(dispatched).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "https://api.vidora.example/api/v1/calls/ROOM-BEACON/leave",
+        expect.objectContaining({
+          method: "POST",
+          keepalive: true,
         }),
       );
     });
@@ -164,6 +180,19 @@ describe("Call Reliability & Session Recovery", () => {
       const start = Date.now() - 45_000;
       expect(getCallElapsedSeconds(start)).toBe(45);
       expect(getCallElapsedSeconds(Date.now() + 10_000)).toBe(0);
+    });
+  });
+
+  describe("CallsPage reliability and security regression checks", () => {
+    it("sets callConnectionReady after browser refresh recovery and handles polite WebRTC glare", () => {
+      const callsSource = readFileSync(new URL("./CallsPage.tsx", import.meta.url), "utf8");
+      const refreshSection = callsSource.slice(
+        callsSource.indexOf("// Browser refresh recovery on mount"),
+        callsSource.indexOf("}, []);", callsSource.indexOf("// Browser refresh recovery on mount")),
+      );
+      expect(refreshSection).toContain("setCallConnectionReady(true)");
+      expect(callsSource).toContain('peer.setLocalDescription({ type: "rollback" })');
+      expect(callsSource).toContain("WebRTC DTLS-SRTP encryption");
     });
   });
 });
