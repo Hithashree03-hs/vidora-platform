@@ -35,6 +35,7 @@ export function ParticipantTile({
   isPresenterStage?: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
   const previewControllerRef = useRef<AbortController | null>(null);
   const reportedVideoStateRef = useRef<ParticipantVideoState>("inactive");
   const [videoState, setVideoState] = useState<ParticipantVideoState>("inactive");
@@ -58,7 +59,38 @@ export function ParticipantTile({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    if (audioRef.current) {
+      audioRef.current.srcObject = null;
+    }
   }, []);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || isLocal) return;
+
+    const syncRemoteAudio = () => {
+      const audioTracks = stream?.getAudioTracks().filter((track) => track.readyState !== "ended") ?? [];
+      if (audioTracks.length === 0) {
+        if (audio.srcObject !== null) audio.srcObject = null;
+        return;
+      }
+      const existing = audio.srcObject instanceof MediaStream ? audio.srcObject.getAudioTracks() : [];
+      const unchanged = existing.length === audioTracks.length && existing.every((t, i) => t === audioTracks[i]);
+      if (!unchanged) {
+        audio.srcObject = new MediaStream(audioTracks);
+        void audio.play().catch(() => undefined);
+      }
+    };
+
+    syncRemoteAudio();
+    if (!stream || typeof stream.addEventListener !== "function") return;
+    stream.addEventListener("addtrack", syncRemoteAudio);
+    stream.addEventListener("removetrack", syncRemoteAudio);
+    return () => {
+      stream.removeEventListener("addtrack", syncRemoteAudio);
+      stream.removeEventListener("removetrack", syncRemoteAudio);
+    };
+  }, [stream, isLocal]);
 
   useEffect(() => {
     let active = true;
@@ -196,13 +228,16 @@ export function ParticipantTile({
       data-user-id={userId}
       aria-label={`${name} ${isLocal ? "(You)" : ""}`}
     >
+      {/* Remote audio playback stays mounted even when camera is off */}
+      {!isLocal && <audio ref={audioRef} autoPlay playsInline className="participant-audio" />}
+
       {/* Video element when camera is on */}
       {!isCameraOff && (
         <video
           ref={videoRef}
           autoPlay
           playsInline
-          muted={isLocal}
+          muted
           className="participant-video"
         />
       )}

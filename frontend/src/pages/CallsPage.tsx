@@ -114,6 +114,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const [connectionStates, setConnectionStates] = useState<Record<string, string>>({});
   const [sharedFiles, setSharedFiles] = useState<SharedFile[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
+  const [wsReconnectAttempt, setWsReconnectAttempt] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [layoutMode, setLayoutMode] = useState<"grid" | "presenter">("grid");
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
@@ -141,6 +142,13 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const livekitSessionRef = useRef<LiveKitCallSession | null>(null);
   const callProviderRef = useRef<"livekit" | "p2p">("p2p");
   const gridContainerRef = useRef<HTMLDivElement>(null);
+  const meetingRef = useRef<Meeting | null>(null);
+  meetingRef.current = meeting;
+  const meetingEncryptionKeyRef = useRef(meetingEncryptionKey);
+  meetingEncryptionKeyRef.current = meetingEncryptionKey;
+  const isChatExpandedRef = useRef(isChatExpanded);
+  isChatExpandedRef.current = isChatExpanded;
+  const handleSignalRef = useRef<(signal: Signal) => Promise<void>>(async () => undefined);
 
   const isCallModerator = Boolean(meeting?.host || meeting?.coHostUserIds?.includes(userId));
   const participantChatBlocked = isParticipantFeatureBlocked(Boolean(meeting?.chatRestricted), isCallModerator);
@@ -291,8 +299,23 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     return cleanup ?? undefined;
   }, [localStream, meeting?.id]);
 
+  useEffect(() => {
+    if (!meeting || callProvider !== "p2p") return;
+    const cleanups: Array<() => void> = [];
+    for (const [remoteUserId, stream] of Object.entries(remoteStreams)) {
+      const cleanup = createAudioActivityMonitor(stream, (speaking) => {
+        setSpeakingByUser((current) => current[remoteUserId] === speaking ? current : { ...current, [remoteUserId]: speaking });
+      });
+      if (cleanup) cleanups.push(cleanup);
+    }
+    return () => {
+      cleanups.forEach((cleanup) => cleanup());
+    };
+  }, [remoteStreams, meeting?.id, callProvider]);
+
   const postSignal = async (toUserId: string, kind: string, payload: unknown) => {
-    if (!meeting) return;
+    const activeMeeting = meetingRef.current;
+    if (!activeMeeting) return;
     const ws = socketRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
@@ -302,7 +325,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         // Fallback to HTTP
       }
     }
-    await apiFetch(`/calls/${meeting.id}/signals`, token, {
+    await apiFetch(`/calls/${activeMeeting.id}/signals`, token, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ toUserId, kind, payload }),
     });
@@ -328,12 +351,18 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (peerConnections.current.get(remoteUserId) !== peer || recoveringPeers.current.has(remoteUserId)) return;
     const previousAttempts = iceRestartAttempts.current.get(remoteUserId) ?? 0;
     if (!shouldAttemptIceRestart(peer.connectionState, previousAttempts)) return;
+    const existingTimer = recoveryTimers.current.get(remoteUserId);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      recoveryTimers.current.delete(remoteUserId);
+    }
     const attempt = previousAttempts + 1;
     iceRestartAttempts.current.set(remoteUserId, attempt);
     recoveringPeers.current.add(remoteUserId);
     setConnectionStates((current) => ({ ...current, [remoteUserId]: "reconnecting" }));
     void (async () => {
-      if (meeting?.id) await loadIceConfiguration(meeting.id);
+      const activeRoomId = meetingRef.current?.id;
+      if (activeRoomId) await loadIceConfiguration(activeRoomId);
       if (peerConnections.current.get(remoteUserId) !== peer) return false;
       try { peer.setConfiguration({ iceServers: iceServersRef.current }); }
       catch { setNotice("Could not refresh ICE server settings; retrying with the current connection settings."); }
@@ -427,6 +456,14 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       if (track.kind !== "video" || !screenTrack) peer.addTrack(track, localStream);
     });
     if (screenTrack && displayStreamRef.current) peer.addTrack(screenTrack, displayStreamRef.current);
+    if (typeof peer.addTransceiver === "function") {
+      if (!localStream?.getAudioTracks().length && !peer.getSenders().some((sender) => sender.track?.kind === "audio")) {
+        peer.addTransceiver("audio", { direction: "sendrecv" });
+      }
+      if (!screenTrack && !localStream?.getVideoTracks().length && !peer.getSenders().some((sender) => sender.track?.kind === "video")) {
+        peer.addTransceiver("video", { direction: "sendrecv" });
+      }
+    }
     peer.onicecandidate = (event) => {
       if (event.candidate) void postSignal(remoteUserId, "ICE", event.candidate.toJSON()).catch(() => {
         setError("A call connection update could not be sent. Check your connection and rejoin if media does not connect.");
@@ -478,25 +515,50 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error("Camera and microphone access requires HTTPS or localhost and a compatible browser.");
     }
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: settings?.audioDeviceId ? { deviceId: { exact: settings.audioDeviceId } } : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: settings?.videoDeviceId ? { deviceId: { exact: settings.videoDeviceId } } : { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: cameraFacing } },
-      });
+    const audioConstraint = settings?.audioDeviceId
+      ? { deviceId: { exact: settings.audioDeviceId } }
+      : { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    const videoConstraint = settings?.videoDeviceId
+      ? { deviceId: { exact: settings.videoDeviceId } }
+      : { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: cameraFacing } };
 
-      if (settings?.microphoneEnabled === false) {
-        stream.getAudioTracks().forEach((track) => { track.enabled = false; });
+    let stream: MediaStream;
+    let cameraUnavailable = settings?.cameraEnabled === false;
+    if (settings?.cameraEnabled === false) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+      } catch {
+        stream = new MediaStream();
+        setNotice("Microphone was not accessible; joined without active microphone. You can turn it on once permissions allow.");
       }
-      if (settings?.cameraEnabled === false) {
-        stream.getVideoTracks().forEach((track) => { track.enabled = false; });
+    } else {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: videoConstraint });
+      } catch {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+          cameraUnavailable = true;
+          setNotice("Camera was not available or permission was denied; continuing with microphone only.");
+        } catch {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraint });
+            setNotice("Microphone was not available or permission was denied; continuing with camera only.");
+          } catch (cause) {
+            throw new Error(getMediaAccessError(cause));
+          }
+        }
       }
-    } catch (cause) {
-      throw new Error(getMediaAccessError(cause));
+    }
+
+    if (settings?.microphoneEnabled === false) {
+      stream.getAudioTracks().forEach((track) => { track.enabled = false; });
+    }
+    if (settings?.cameraEnabled === false) {
+      stream.getVideoTracks().forEach((track) => { track.enabled = false; });
     }
     localStreamRef.current = stream;
     let initialVideoTrack: MediaStreamTrack | null = stream.getVideoTracks()[0] ?? null;
-    if (settings?.cameraEnabled !== false) {
+    if (settings?.cameraEnabled !== false && initialVideoTrack) {
       const cameraReady = await waitForCameraTrackReady(initialVideoTrack);
       const frameReady = cameraReady && initialVideoTrack
         ? await waitForVideoTrackFrame(initialVideoTrack)
@@ -506,6 +568,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         if (initialVideoTrack) stream.removeTrack(initialVideoTrack);
         initialVideoTrack = null;
         setLocalCameraEnabled(false);
+        pendingP2pCameraSwitchRef.current = true;
         setError("Camera access succeeded, but the camera did not produce video frames. Continue without video or turn the camera on again to retry.");
       } else {
         setLocalCameraEnabled(true);
@@ -517,7 +580,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     syncSelectedCameraState(initialVideoTrack, cameraFacing, settings?.videoDeviceId);
     const initialAudioDeviceId = stream.getAudioTracks()[0]?.getSettings?.().deviceId ?? settings?.audioDeviceId;
     if (initialAudioDeviceId) setActiveMicId(initialAudioDeviceId);
-    pendingP2pCameraSwitchRef.current = false;
+    setLocalMicrophoneEnabled(getLocalTrackEnabled(stream, "audio") === true);
+    pendingP2pCameraSwitchRef.current = cameraUnavailable || !initialVideoTrack;
     pendingP2pDisallowDeviceIdRef.current = undefined;
     pendingP2pSourceFacingRef.current = null;
     void enumerateCallDevices().then(setAvailableDevices);
@@ -547,128 +611,127 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     }
   };
 
-  const initializeCallConnection = async (roomId: string, settings?: PreJoinSettings, encryptionKey = meetingEncryptionKey) => {
+  const initializeCallConnection = async (roomId: string, settings?: PreJoinSettings, encryptionKey = meetingEncryptionKeyRef.current) => {
     resetP2PCameraRecoveryAttempt(p2pCameraRecoveryAttemptedRef);
     // 1. Fetch meeting access token from backend
-    try {
-      const tokenResponse = await apiFetch(`/calls/${roomId}/token`, token) as {
-        data: {
-          token: string;
-          provider: "livekit" | "webrtc-signaling";
-          serverUrl: string;
-          roomCode: string;
-          role: string;
-        };
+    const tokenResponse = await apiFetch(`/calls/${roomId}/token`, token) as {
+      data: {
+        token: string;
+        provider: "livekit" | "webrtc-signaling";
+        serverUrl: string;
+        roomCode: string;
+        role: string;
       };
+    };
 
-      // 2. If LiveKit SFU provider is returned, connect via LiveKit SFU Client
-      if (tokenResponse.data.provider === "livekit" && tokenResponse.data.serverUrl) {
-        // Prevent concurrently arriving signaling events from starting a P2P
-        // peer while the LiveKit connection is still being established.
-        callProviderRef.current = "livekit";
-        try {
-          const session = new LiveKitCallSession({
-            onStreamsChanged: (streams) => setRemoteStreams({ ...streams }),
-            onActiveSpeakersChanged: (speakerIds) => {
-              const activeSpeakers = new Set(speakerIds);
-              setSpeakingByUser((current) => {
-                const participantIds = new Set([...Object.keys(current), ...speakerIds]);
-                return Object.fromEntries([...participantIds].map((id) => [id, activeSpeakers.has(id)]));
-              });
-              setLocalSpeaking(activeSpeakers.has(userId));
-            },
-            onTrackMuteChanged: (participantId, kind, muted) => {
-              setMeeting((current) => current ? {
-                ...current,
-                participants: current.participants.map((participant) => participant.userId === participantId
-                  ? { ...participant, ...(kind === "audio" ? { muted } : { cameraOff: muted }) }
-                  : participant),
-              } : current);
-            },
-            onLocalCameraStateChanged: (enabled) => {
-              if (cameraSwitchBusyRef.current) return;
-              setLocalCameraEnabled(enabled);
-              refreshLiveKitLocalStream();
-            },
-            onScreenShareChanged: (isSharing) => {
-              setSharing(isSharing);
-              refreshLiveKitLocalStream();
-              if (!livekitSessionRef.current) return;
-              void updateScreenSharingState(roomId, isSharing).catch(async (cause) => {
-                if (isSharing) {
-                  await livekitSessionRef.current?.setScreenShareEnabled(false);
-                  refreshLiveKitLocalStream();
-                  setSharing(false);
-                }
-                setError(cause instanceof Error ? `Screen sharing state could not be synchronized: ${cause.message}` : "Screen sharing state could not be synchronized.");
-              });
-            },
-            onConnectionStateChanged: (state) => {
-              if (state === "connected") setNotice(encryptionKey
-                ? "LiveKit media, chat, and shared files are end-to-end encrypted. Keep the full invite link private."
-                : "LiveKit media is encrypted in transit. Join with the full invite link to enable end-to-end encryption.");
-              else if (state === "reconnecting") setNotice("Network interrupted. Reconnecting to call…");
-              else if (state === "disconnected") setNotice("Disconnected from media server.");
-            },
-            onReconnected: () => {
-              setNotice("Reconnected to call.");
-              void loadMeetingChatAndFiles(roomId, encryptionKey);
-            },
-            onConnectionQualityChanged: (participantId, quality) => {
-              const mapped = mapLiveKitQuality(quality);
-              setConnectionStates((current) => ({ ...current, [participantId]: mapped }));
-              if (participantId === userId && (mapped === "poor" || mapped === "lost")) {
-                setNotice("Your network connection is unstable. Video quality has been adapted.");
+    // 2. If LiveKit SFU provider is returned, connect via LiveKit SFU Client
+    if (tokenResponse.data.provider === "livekit" && tokenResponse.data.serverUrl) {
+      // Prevent concurrently arriving signaling events from starting a P2P
+      // peer while the LiveKit connection is still being established.
+      callProviderRef.current = "livekit";
+      try {
+        const session = new LiveKitCallSession({
+          onStreamsChanged: (streams) => setRemoteStreams({ ...streams }),
+          onActiveSpeakersChanged: (speakerIds) => {
+            const activeSpeakers = new Set(speakerIds);
+            setSpeakingByUser((current) => {
+              const participantIds = new Set([...Object.keys(current), ...speakerIds]);
+              return Object.fromEntries([...participantIds].map((id) => [id, activeSpeakers.has(id)]));
+            });
+            setLocalSpeaking(activeSpeakers.has(userId));
+          },
+          onTrackMuteChanged: (participantId, kind, muted) => {
+            setMeeting((current) => current ? {
+              ...current,
+              participants: current.participants.map((participant) => participant.userId === participantId
+                ? { ...participant, ...(kind === "audio" ? { muted } : { cameraOff: muted }) }
+                : participant),
+            } : current);
+          },
+          onLocalCameraStateChanged: (enabled) => {
+            if (cameraSwitchBusyRef.current) return;
+            setLocalCameraEnabled(enabled);
+            refreshLiveKitLocalStream();
+          },
+          onScreenShareChanged: (isSharing) => {
+            setSharing(isSharing);
+            refreshLiveKitLocalStream();
+            if (!livekitSessionRef.current) return;
+            void updateScreenSharingState(roomId, isSharing).catch(async (cause) => {
+              if (isSharing) {
+                await livekitSessionRef.current?.setScreenShareEnabled(false);
+                refreshLiveKitLocalStream();
+                setSharing(false);
               }
-            },
-            onError: (err) => setError(err.message),
-          });
-
-          await session.connect(tokenResponse.data.serverUrl, tokenResponse.data.token, {
-            cameraEnabled: settings?.cameraEnabled,
-            microphoneEnabled: settings?.microphoneEnabled,
-            videoDeviceId: settings?.videoDeviceId,
-            audioDeviceId: settings?.audioDeviceId,
-            encryptionKey,
-          });
-
-          if (settings?.cameraEnabled !== false) {
-            const initialCameraTrack = session.getActiveVideoTrack();
-            const cameraReady = await waitForCameraTrackReady(initialCameraTrack);
-            const frameReady = cameraReady && initialCameraTrack
-              ? await waitForVideoTrackFrame(initialCameraTrack)
-              : false;
-            if (!frameReady) {
-              await session.setCameraEnabled(false);
-              setLocalCameraEnabled(false);
-              setError("Camera access succeeded, but the camera did not produce video frames. Continue without video or turn the camera on again to retry.");
-            } else {
-              setLocalCameraEnabled(true);
+              setError(cause instanceof Error ? `Screen sharing state could not be synchronized: ${cause.message}` : "Screen sharing state could not be synchronized.");
+            });
+          },
+          onConnectionStateChanged: (state) => {
+            if (state === "connected") setNotice(encryptionKey
+              ? "LiveKit SFU E2EE media, WSS/HTTPS signaling, and encrypted chat/files are active. Keep the full invite link private."
+              : "LiveKit SFU media is encrypted in transit (DTLS-SRTP/WSS). Join with the full invite link to enable E2EE.");
+            else if (state === "reconnecting") setNotice("Network interrupted. Reconnecting to call…");
+            else if (state === "disconnected") setNotice("Disconnected from media server.");
+          },
+          onReconnected: () => {
+            setNotice("Reconnected to call.");
+            void loadMeetingChatAndFiles(roomId, encryptionKey);
+          },
+          onConnectionQualityChanged: (participantId, quality) => {
+            const mapped = mapLiveKitQuality(quality);
+            setConnectionStates((current) => ({ ...current, [participantId]: mapped }));
+            if (participantId === userId && (mapped === "poor" || mapped === "lost")) {
+              setNotice("Your network connection is unstable. Video quality has been adapted.");
             }
-          } else {
-            setLocalCameraEnabled(false);
-          }
+          },
+          onError: (err) => setError(err.message),
+        });
 
-          livekitSessionRef.current = session;
-          callProviderRef.current = "livekit";
-          setCallProvider("livekit");
-          refreshLiveKitLocalStream();
-          syncSelectedCameraState(session.getActiveVideoTrack(), cameraFacing, settings?.videoDeviceId);
-          if (settings?.audioDeviceId) setActiveMicId(settings.audioDeviceId);
-          void enumerateCallDevices().then(setAvailableDevices);
-          await syncLocalDeviceState(roomId, session.isMicrophoneEnabled(), session.isCameraEnabled());
-          setNotice(encryptionKey
-            ? "LiveKit media, chat, and shared files are end-to-end encrypted. Keep the full invite link private."
-            : "LiveKit media is encrypted in transit. Join with the full invite link to enable end-to-end encryption.");
-          return;
-        } catch {
-          // If LiveKit server connection failed, fall through to P2P fallback
-          callProviderRef.current = "p2p";
-          setNotice("LiveKit could not connect, so this call is using the peer-to-peer fallback. Large group calls and some networks require LiveKit and TURN to be configured.");
+        await session.connect(tokenResponse.data.serverUrl, tokenResponse.data.token, {
+          cameraEnabled: settings?.cameraEnabled,
+          microphoneEnabled: settings?.microphoneEnabled,
+          videoDeviceId: settings?.videoDeviceId,
+          audioDeviceId: settings?.audioDeviceId,
+          encryptionKey,
+        });
+
+        if (settings?.cameraEnabled !== false) {
+          const initialCameraTrack = session.getActiveVideoTrack();
+          const cameraReady = await waitForCameraTrackReady(initialCameraTrack);
+          const frameReady = cameraReady && initialCameraTrack
+            ? await waitForVideoTrackFrame(initialCameraTrack)
+            : false;
+          if (!frameReady) {
+            await session.setCameraEnabled(false);
+            setLocalCameraEnabled(false);
+            setError("Camera access succeeded, but the camera did not produce video frames. Continue without video or turn the camera on again to retry.");
+          } else {
+            setLocalCameraEnabled(true);
+          }
+        } else {
+          setLocalCameraEnabled(false);
         }
+
+        livekitSessionRef.current = session;
+        callProviderRef.current = "livekit";
+        setCallProvider("livekit");
+        refreshLiveKitLocalStream();
+        syncSelectedCameraState(session.getActiveVideoTrack(), cameraFacing, settings?.videoDeviceId);
+        if (settings?.audioDeviceId) setActiveMicId(settings.audioDeviceId);
+        void enumerateCallDevices().then(setAvailableDevices);
+        await syncLocalDeviceState(roomId, session.isMicrophoneEnabled(), session.isCameraEnabled());
+        setNotice(encryptionKey
+          ? "LiveKit SFU E2EE media, WSS/HTTPS signaling, and encrypted chat/files are active. Keep the full invite link private."
+          : "LiveKit SFU media is encrypted in transit (DTLS-SRTP/WSS). Join with the full invite link to enable E2EE.");
+        return;
+      } catch (sfuCause) {
+        // If LiveKit server connection failed, fall through to P2P fallback
+        callProviderRef.current = "p2p";
+        const fallbackReason = sfuCause instanceof Error && sfuCause.message
+          ? ` (${sfuCause.message})`
+          : "";
+        setNotice(`LiveKit could not connect${fallbackReason}; using WebRTC peer-to-peer mode.`);
       }
-    } catch {
-      // In development or mock environments, proceed to P2P fallback
     }
 
     // 3. Fallback: Local P2P WebRTC mesh with STUN/TURN
@@ -682,9 +745,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     );
     const turnAvailable = await loadIceConfiguration(roomId);
     if (!turnAvailable) {
-      setNotice("Using P2P Development Mode (Max 4 participants recommended - LiveKit SFU not configured).");
+      setNotice((prev) => prev || "Using WebRTC P2P mode (STUN configured; no TURN relay configured).");
     } else {
-      setNotice("P2P Development Mode with TURN relay.");
+      setNotice((prev) => prev || "Using WebRTC P2P mode with STUN/TURN relay.");
     }
   };
 
@@ -718,10 +781,12 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }) as { data: Meeting };
       cameraOperationsRef.current.activateSession(response.data.id);
       cameraVerificationRef.current = null;
+      meetingEncryptionKeyRef.current = encryptionKey;
       setMeetingEncryptionKey(encryptionKey);
 
       resetSignalCursor(response.data.signalCursor ?? 0);
       setCallConnectionReady(false);
+      meetingRef.current = response.data;
       setMeeting(response.data);
       saveActiveMeetingSession(response.data);
       setMeetingCode(response.data.id);
@@ -754,11 +819,13 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       const response = await apiFetch(`/calls/${encodeURIComponent(meetingCode.trim())}/join`, token, { method: "POST" }) as { data: Meeting };
       cameraOperationsRef.current.activateSession(response.data.id);
       cameraVerificationRef.current = null;
-      const encryptionKey = readMeetingEncryptionKey(window.location.hash) ?? meetingEncryptionKey;
+      const encryptionKey = readMeetingEncryptionKey(window.location.hash) ?? meetingEncryptionKeyRef.current;
+      meetingEncryptionKeyRef.current = encryptionKey;
       setMeetingEncryptionKey(encryptionKey);
 
       resetSignalCursor(response.data.signalCursor ?? 0);
       setCallConnectionReady(false);
+      meetingRef.current = response.data;
       setMeeting(response.data);
       saveActiveMeetingSession(response.data);
       setMessages(await revealChatHistory(response.data.chat ?? [], encryptionKey));
@@ -782,6 +849,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (seenSignals.current.has(signal.seq)) return;
     seenSignals.current.add(signal.seq);
     cursor.current = Math.max(cursor.current, signal.seq);
+    const activeMeeting = meetingRef.current;
+    const activeEncryptionKey = meetingEncryptionKeyRef.current;
 
     if (signal.kind === "PARTICIPANT_JOINED") {
       const joinedId = signal.fromUserId;
@@ -795,27 +864,48 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         if (!recovered) setError("A participant rejoined, but media negotiation failed. Ask them to leave and rejoin the meeting.");
       }
     } else if (signal.kind === "OFFER" && callProviderRef.current === "p2p") {
-      const peer = getPeer(signal.fromUserId);
-      await peer.setRemoteDescription(signal.payload as RTCSessionDescriptionInit);
-      for (const candidate of pendingCandidates.current.get(signal.fromUserId) ?? []) await peer.addIceCandidate(candidate);
-      pendingCandidates.current.delete(signal.fromUserId);
-      const answer = await peer.createAnswer(); await peer.setLocalDescription(answer);
-      await postSignal(signal.fromUserId, "ANSWER", peer.localDescription);
-    } else if (signal.kind === "ANSWER" && callProviderRef.current === "p2p") {
-      const peer = getPeer(signal.fromUserId);
-      if (peer.signalingState === "have-local-offer") {
+      try {
+        const peer = getPeer(signal.fromUserId);
+        const isPolite = userId < signal.fromUserId;
+        if (peer.signalingState !== "stable") {
+          if (!isPolite) return;
+          await peer.setLocalDescription({ type: "rollback" });
+        }
         await peer.setRemoteDescription(signal.payload as RTCSessionDescriptionInit);
-        for (const candidate of pendingCandidates.current.get(signal.fromUserId) ?? []) await peer.addIceCandidate(candidate);
+        for (const candidate of pendingCandidates.current.get(signal.fromUserId) ?? []) {
+          await peer.addIceCandidate(candidate).catch(() => undefined);
+        }
         pendingCandidates.current.delete(signal.fromUserId);
+        const answer = await peer.createAnswer(); await peer.setLocalDescription(answer);
+        await postSignal(signal.fromUserId, "ANSWER", peer.localDescription);
+      } catch {
+        setNotice("Media renegotiation is retrying after a transient signaling conflict.");
+      }
+    } else if (signal.kind === "ANSWER" && callProviderRef.current === "p2p") {
+      try {
+        const peer = getPeer(signal.fromUserId);
+        if (peer.signalingState === "have-local-offer") {
+          await peer.setRemoteDescription(signal.payload as RTCSessionDescriptionInit);
+          for (const candidate of pendingCandidates.current.get(signal.fromUserId) ?? []) {
+            await peer.addIceCandidate(candidate).catch(() => undefined);
+          }
+          pendingCandidates.current.delete(signal.fromUserId);
+        }
+      } catch {
+        // Ignore stale answer from superseded offer generation
       }
     } else if (signal.kind === "ICE" && callProviderRef.current === "p2p") {
-      const peer = getPeer(signal.fromUserId);
-      if (peer.remoteDescription) await peer.addIceCandidate(signal.payload as RTCIceCandidateInit);
-      else pendingCandidates.current.set(signal.fromUserId, [...(pendingCandidates.current.get(signal.fromUserId) ?? []), signal.payload as RTCIceCandidateInit]);
+      try {
+        const peer = getPeer(signal.fromUserId);
+        if (peer.remoteDescription) await peer.addIceCandidate(signal.payload as RTCIceCandidateInit);
+        else pendingCandidates.current.set(signal.fromUserId, [...(pendingCandidates.current.get(signal.fromUserId) ?? []), signal.payload as RTCIceCandidateInit]);
+      } catch {
+        // Ignore stale ICE candidate from previous connection generation
+      }
     } else if (signal.kind === "CHAT") {
-      const message = await revealChatMessage(signal.payload as ChatMessage, meetingEncryptionKey);
+      const message = await revealChatMessage(signal.payload as ChatMessage, activeEncryptionKey);
       setMessages((current) => current.some((item) => item.id === message.id) ? current : [...current, message]);
-      if (!isChatExpanded) {
+      if (!isChatExpandedRef.current) {
         setUnreadChatCount((count) => count + 1);
       }
     } else if (signal.kind === "REACTION") {
@@ -837,7 +927,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       const file = signal.payload as ServerMeetingFile;
       if (file?.id) {
         setServerFiles((curr) => curr.some((f) => f.id === file.id) ? curr : [file, ...curr]);
-        setNotice(`New file shared: ${file.fileName} by ${file.uploaderName}`);
+        if (file.uploaderId !== userId) {
+          setNotice(`New encrypted file shared by ${file.uploaderName}.`);
+        }
       }
     } else if (signal.kind === "PARTICIPANT_LEFT") {
       closePeerConnection(signal.fromUserId);
@@ -863,7 +955,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         await session.setScreenShareEnabled(false);
         refreshLiveKitLocalStream();
         setSharing(false);
-        if (meeting) void updateScreenSharingState(meeting.id, false).catch(() => undefined);
+        if (activeMeeting) void updateScreenSharingState(activeMeeting.id, false).catch(() => undefined);
       } else {
         const screen = displayStreamRef.current;
         if (screen && stopScreenShareRef.current) await stopScreenShareRef.current(screen);
@@ -874,15 +966,19 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     } else if (signal.kind === "MUTE_REQUEST") {
       localStreamRef.current?.getAudioTracks().forEach((track) => { track.enabled = false; });
       setLocalMicrophoneEnabled(false);
+      setMeeting((current) => current ? {
+        ...current,
+        participants: current.participants.map((item) => item.userId === userId ? { ...item, muted: true } : item),
+      } : current);
       if (livekitSessionRef.current) {
         void livekitSessionRef.current.setMicrophoneEnabled(false);
       }
-      if (meeting) {
-        void apiFetch(`/calls/${meeting.id}/state`, token, {
+      if (activeMeeting && signal.payload?.forced !== true) {
+        void apiFetch(`/calls/${activeMeeting.id}/state`, token, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ muted: true }),
-        });
+        }).catch(() => undefined);
       }
       setNotice(signal.payload?.forced ? "The host muted your microphone." : "The host requested that you mute your microphone.");
     } else if (signal.kind === "REMOVED" || signal.kind === "MEETING_ENDED") {
@@ -890,6 +986,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       void leaveLocalRef.current?.(false, exitMessage);
     }
   };
+  handleSignalRef.current = handleSignal;
 
   useEffect(() => {
     if (!meeting?.id || !token || !callConnectionReady) {
@@ -903,12 +1000,14 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
     let active = true;
     let pingInterval: number | null = null;
+    let reconnectTimer: number | null = null;
     let ws: WebSocket | null = null;
 
     try {
-      const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const apiBase = import.meta.env.VITE_API_BASE_URL || "http://localhost:5000/api/v1";
-      const host = new URL(apiBase, window.location.origin).host;
+      const parsedApi = new URL(apiBase, window.location.origin);
+      const wsProtocol = parsedApi.protocol === "https:" ? "wss:" : "ws:";
+      const host = parsedApi.host;
       const wsUrl = `${wsProtocol}//${host}/api/v1/calls/ws?roomId=${encodeURIComponent(meeting.id)}`;
 
       try {
@@ -935,12 +1034,15 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
             type?: string;
             signal?: Signal;
             state?: Meeting;
+            message?: string;
           };
           if (data.type === "SIGNAL" && data.signal) {
-            void handleSignal(data.signal);
+            void handleSignalRef.current(data.signal);
           } else if (data.type === "STATE" && data.state) {
             setMeeting(data.state);
-            void revealChatHistory(data.state.chat ?? [], meetingEncryptionKey).then(setMessages);
+            void revealChatHistory(data.state.chat ?? [], meetingEncryptionKeyRef.current).then(setMessages);
+          } else if (data.type === "ERROR" && data.message) {
+            setError(data.message);
           }
         } catch {
           // Ignore malformed WS payload
@@ -957,6 +1059,12 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         } else if (event?.code === 1000 && event.reason === "Meeting ended") {
           clearActiveMeetingSession();
           void leaveLocalRef.current?.(false, "The meeting was ended by the host.");
+        } else if (active && reconnectTimer === null) {
+          const delayMs = Math.min(1500 * Math.pow(2, Math.min(wsReconnectAttempt, 3)), 8000);
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            if (active) setWsReconnectAttempt((attempt) => attempt + 1);
+          }, delayMs);
         }
       };
 
@@ -971,12 +1079,13 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     return () => {
       active = false;
       if (pingInterval) clearInterval(pingInterval);
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       if (ws) {
         ws.close();
         if (socketRef.current === ws) socketRef.current = null;
       }
     };
-  }, [meeting?.id, meetingEncryptionKey, token, callConnectionReady]);
+  }, [meeting?.id, meetingEncryptionKey, token, callConnectionReady, wsReconnectAttempt]);
 
   useEffect(() => {
     if (!meeting || !callConnectionReady) return;
@@ -992,7 +1101,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         }
         if (active) {
           const state = await apiFetch(`/calls/${meeting.id}/state`, token) as { data: Meeting };
-          setMeeting(state.data); setMessages(await revealChatHistory(state.data.chat ?? [], meetingEncryptionKey));
+          setMeeting(state.data); setMessages(await revealChatHistory(state.data.chat ?? [], meetingEncryptionKeyRef.current));
         }
       } catch (cause) {
         if (active && cause instanceof Error && cause.message === "Join this meeting first.") {
@@ -1000,7 +1109,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
             const response = await apiFetch(`/calls/${meeting.id}/join`, token, { method: "POST" }) as { data: Meeting };
             const turnAvailable = await loadIceConfiguration(response.data.id);
             resetSignalCursor(response.data.signalCursor ?? 0);
-            setMeeting(response.data); setMessages(await revealChatHistory(response.data.chat ?? [], meetingEncryptionKey));
+            meetingRef.current = response.data;
+            setMeeting(response.data); setMessages(await revealChatHistory(response.data.chat ?? [], meetingEncryptionKeyRef.current));
+            setWsReconnectAttempt((attempt) => attempt + 1);
             setError("");
             setNotice(turnAvailable ? "Connection restored. Reconnecting to participants…" : "Connection restored using STUN. A TURN relay is required for some networks.");
           } catch (recoveryCause) {
@@ -1124,28 +1235,39 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       clearActiveMeetingSession();
       return;
     }
+    let active = true;
     setMeetingCode(saved.id);
     setPrejoinState(null);
     setNotice("Resuming active call session…");
-    const encryptionKey = readMeetingEncryptionKey(window.location.hash) ?? meetingEncryptionKey;
+    const encryptionKey = readMeetingEncryptionKey(window.location.hash) ?? meetingEncryptionKeyRef.current;
+    meetingEncryptionKeyRef.current = encryptionKey;
     setMeetingEncryptionKey(encryptionKey);
     void (async () => {
       try {
         const response = await apiFetch(`/calls/${encodeURIComponent(saved.id)}/join`, token, { method: "POST" }) as { data: Meeting };
+        if (!active) return;
         cameraOperationsRef.current.activateSession(response.data.id);
         cameraVerificationRef.current = null;
         resetSignalCursor(response.data.signalCursor ?? 0);
+        setCallConnectionReady(false);
+        meetingRef.current = response.data;
         setMeeting(response.data);
         setMessages(await revealChatHistory(response.data.chat ?? [], encryptionKey));
         saveActiveMeetingSession(response.data);
         await initializeCallConnection(response.data.id, undefined, encryptionKey);
+        if (!active) return;
+        setCallConnectionReady(true);
         void loadMeetingChatAndFiles(response.data.id, encryptionKey);
         setNotice("Reconnected to meeting.");
       } catch (err) {
+        if (!active) return;
         clearActiveMeetingSession();
         setError(err instanceof Error ? err.message : "Could not reconnect to active call.");
       }
     })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => () => {
@@ -1179,7 +1301,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       socketRef.current = null;
     }
     setWsConnected(false);
-    const roomId = notify ? meeting?.id : undefined;
+    const roomId = notify ? (meetingRef.current?.id ?? meeting?.id) : undefined;
     if (linkCopiedTimer.current !== null) { window.clearTimeout(linkCopiedTimer.current); linkCopiedTimer.current = null; }
     const displayStream = displayStreamRef.current;
     displayStreamRef.current = null;
@@ -1203,7 +1325,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     setCameraFacing("user");
     setActiveCameraId("");
     setActiveMicId("");
-    setLocalStream(null); setRemoteStreams({}); setSpeakingByUser({}); setLocalSpeaking(null); setMeeting(null); setCallConnectionReady(false); setMessages([]); setSeconds(0); setTurnRelayAvailable(false); setIceConfigLoaded(false); iceServersRef.current = fallbackIceServers;
+    setLocalStream(null); setRemoteStreams({}); setSpeakingByUser({}); setLocalSpeaking(null); meetingRef.current = null; setMeeting(null); setCallConnectionReady(false); setWsReconnectAttempt(0); setMessages([]); setSeconds(0); setTurnRelayAvailable(false); setIceConfigLoaded(false); iceServersRef.current = fallbackIceServers;
     setIsFullscreen(false);
     setShowDeviceSettings(false);
     setFloatingReactions([]);
@@ -1215,6 +1337,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (!exitMessage) setNotice("You left the call.");
     clearActiveMeetingSession();
     const url = new URL(window.location.href); url.searchParams.delete("meeting"); url.hash = ""; window.history.replaceState({}, "", url);
+    meetingEncryptionKeyRef.current = "";
     setMeetingEncryptionKey("");
     if (roomId) {
       void apiFetch(`/calls/${roomId}/leave`, token, { method: "POST" }).catch((cause: unknown) => {
@@ -1499,6 +1622,37 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       ? (kind === "audio" ? session.isMicrophoneEnabled() : session.isCameraEnabled())
       : (getLocalTrackEnabled(localStreamRef.current, kind) ?? (kind === "video" && pendingP2pCameraSwitchRef.current ? false : null));
     if (currentEnabled === null) {
+      if (kind === "audio" && navigator.mediaDevices?.getUserMedia && !session) {
+        try {
+          const nextAudioStream = await navigator.mediaDevices.getUserMedia({
+            audio: activeMicId ? { deviceId: { exact: activeMicId } } : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false,
+          });
+          const nextTrack = nextAudioStream.getAudioTracks()[0];
+          if (nextTrack) {
+            for (const peer of peerConnections.current.values()) {
+              const sender = peer.getSenders().find((item) => item.track?.kind === "audio")
+                ?? peer.getTransceivers?.().find((t) => t.sender && (t.receiver?.track?.kind === "audio" || t.sender?.track?.kind === "audio"))?.sender;
+              if (sender) {
+                await sender.replaceTrack(nextTrack);
+              } else if (localStreamRef.current) {
+                peer.addTrack(nextTrack, localStreamRef.current);
+              }
+            }
+            const combined = new MediaStream([nextTrack, ...(localStreamRef.current?.getVideoTracks() ?? [])]);
+            localStreamRef.current = combined;
+            setLocalStream(combined);
+            setLocalMicrophoneEnabled(true);
+            if (nextTrack.getSettings?.().deviceId) setActiveMicId(nextTrack.getSettings().deviceId!);
+            if (meetingRef.current) await syncLocalDeviceState(meetingRef.current.id, true, localCameraEnabled);
+            setNotice("Microphone on.");
+            return;
+          }
+        } catch (micErr) {
+          setError(getMediaAccessError(micErr));
+          return;
+        }
+      }
       setError(`No active ${kind === "audio" ? "microphone" : "camera"} track is available. Select a device or leave and rejoin the call.`);
       return;
     }
@@ -1943,11 +2097,20 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }
       if (screenStateRequested) void updateScreenSharingState(meeting.id, false).catch(() => undefined);
       setSharing(false);
-      setError(cause instanceof VideoTrackReplacementError
-        ? cause.allSendersDetached
+      if (cause instanceof VideoTrackReplacementError) {
+        setError(cause.allSendersDetached
           ? "Screen sharing could not be synchronized. Camera video was turned off for everyone; you can turn it back on to retry."
-          : "Screen sharing could not be synchronized to every participant. Leave and rejoin the call."
-        : cause instanceof Error ? cause.message : "Screen sharing was not available.");
+          : "Screen sharing could not be synchronized to every participant. Leave and rejoin the call.");
+      } else {
+        const errName = cause && typeof cause === "object" && "name" in cause ? String(cause.name) : "";
+        if (errName === "NotAllowedError" || errName === "AbortError") {
+          setNotice("Screen sharing was cancelled or permission was denied.");
+        } else if (errName === "NotFoundError") {
+          setError("No screen or window source was found to share.");
+        } else {
+          setError(cause instanceof Error ? cause.message : "Screen sharing was not available.");
+        }
+      }
     }
   };
 
@@ -2025,7 +2188,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       return;
     }
     const DANGEROUS_EXTENSIONS = [".exe", ".bat", ".cmd", ".sh", ".scr", ".msi", ".vbs", ".ps1", ".com", ".jar"];
-    const ext = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
+    const trimmedName = file.name.trim();
+    const dotIndex = trimmedName.lastIndexOf(".");
+    const ext = dotIndex > 0 ? trimmedName.slice(dotIndex).toLowerCase() : "";
     if (DANGEROUS_EXTENSIONS.includes(ext)) {
       setError("Executable and script files (.exe, .bat, .cmd, .sh, etc.) cannot be shared.");
       return;
@@ -2074,7 +2239,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       const response = await fetch(new URL(file.downloadUrl, API_BASE_URL), {
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!response.ok) throw new Error("Could not download this meeting file.");
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => null) as { message?: string } | null;
+        throw new Error(errBody?.message || "Could not download this meeting file.");
+      }
       const bytes = new Uint8Array(await response.arrayBuffer());
       let fileName = file.fileName;
       let mimeType = file.mimeType || "application/octet-stream";
@@ -2293,7 +2461,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
                   onChange={(event) => {
                     const invite = parseMeetingInvite(event.target.value);
                     setMeetingCode(invite.roomCode.toUpperCase());
-                    setMeetingEncryptionKey(invite.encryptionKey ?? "");
+                    setMeetingEncryptionKey(invite.encryptionKey ?? readMeetingEncryptionKey(window.location.hash) ?? "");
                   }}
                   maxLength={512}
                   placeholder="Paste a meeting code or full invite link"
@@ -2314,14 +2482,14 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           <p>
             Call duration: {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")} · Room {meeting.locked ? "locked" : "open"} · Mode: {callProvider === "livekit" ? "LiveKit SFU" : "P2P Mesh"}
           </p>
-          {localStream && <p role="status" className="call-encryption-status">
+          {callConnectionReady && <p role="status" className="call-encryption-status">
             {meetingEncryptionKey
               ? callProvider === "livekit"
-                ? "🔒 End-to-end encryption is active for media, chat, and shared files. Keep the complete invite link private."
-                : "🔒 Chat and shared files are end-to-end encrypted. Peer media uses WebRTC transport encryption."
+                ? "🔒 LiveKit frame E2EE for media and client E2EE for chat/files are active (HTTPS/WSS signaling). Keep the complete invite link private."
+                : "🔒 Chat and shared files are client end-to-end encrypted (AES-256-GCM). Peer media uses WebRTC DTLS-SRTP encryption over HTTPS/WSS signaling."
               : callProvider === "livekit"
-                ? "🔐 Media is encrypted in transit. Use the complete invite link to enable end-to-end encryption and unlock chat/files."
-                : "🔐 Peer media uses WebRTC transport encryption. Use the complete invite link to unlock end-to-end encrypted chat and files."}
+                ? "🔐 Media uses LiveKit transport encryption (DTLS-SRTP) and HTTPS/WSS signaling. Join with the complete invite link to enable frame E2EE and chat/files."
+                : "🔐 Peer media uses WebRTC DTLS-SRTP encryption over HTTPS/WSS signaling. Join with the complete invite link to unlock E2EE chat and files."}
           </p>}
 
           {iceConfigLoaded && callProvider === "p2p" && (
@@ -2646,7 +2814,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
                     <p key={file.id} style={{ margin: "6px 0", fontSize: "13px" }}>
                       📄 <strong>Encrypted file</strong> ({(file.fileSize / 1024).toFixed(1)} KB) · from {file.uploaderName} ·{" "}
                       <button type="button" className="call-secondary-button" disabled={downloadingFileId !== null} onClick={() => void downloadServerFile(file)}>
-                        {downloadingFileId === file.id ? "Decrypting…" : "Download &amp; decrypt"}
+                        {downloadingFileId === file.id ? "Decrypting…" : "Download & decrypt"}
                       </button>
                     </p>
                   ))}

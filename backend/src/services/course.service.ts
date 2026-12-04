@@ -16,6 +16,7 @@ import { hasCurrentPaidSubscriptionAccess } from "./subscription-access.js";
 import { loadLessonSubtitleOptions } from "./subtitle.service.js";
 import { getPlanEntitlements, isQualityAllowedForPlan } from "./plan-entitlements.js";
 import { getWatchUsageForUser, recordWatchActivity } from "./watch-usage.service.js";
+import { getPlanRank } from "./plan-catalog.js";
 
 export class CourseAccessError extends Error {
   constructor(
@@ -27,7 +28,6 @@ export class CourseAccessError extends Error {
   }
 }
 
-const planRank: Record<string, number> = { FREE: 0, BRONZE: 1, SILVER: 2, GOLD: 3 };
 const INTERNAL_TEST_COURSE_TITLE = "Vidora Download Test - Cloudinary Sample MP4";
 
 function isInternalTestCourse(title: string): boolean {
@@ -57,7 +57,7 @@ export async function getEffectiveUserPlan(userId: string) {
 }
 
 function hasPlanAccess(userPlan: string, minimumPlan: string) {
-  return (planRank[userPlan] ?? 0) >= (planRank[minimumPlan] ?? Number.MAX_SAFE_INTEGER);
+  return (getPlanRank(userPlan) ?? 0) >= (getPlanRank(minimumPlan) ?? Number.MAX_SAFE_INTEGER);
 }
 
 export function isMultiRenditionCloudinaryUrl(videoUrl: string | null): boolean {
@@ -110,7 +110,7 @@ export function getAvailableQualitiesForLesson(
 ): VideoQualityOption[] {
   if (!videoUrl) return [];
 
-  if (isMultiRenditionCloudinaryUrl(videoUrl)) {
+  if (isMultiRenditionCloudinaryUrl(videoUrl) && !(process.env.VIDORA_PREFER_LOCAL_MEDIA === "1" && getLocalVideoRenditionsForLesson(lessonId).length > 0)) {
     const available: VideoQualityOption[] = [
       { id: "auto", label: "Auto", src: createLessonStreamUrl(userId, lessonId, "auto") },
       { id: "1080p", label: "1080p", resolution: "1920x1080", src: createLessonStreamUrl(userId, lessonId, "1080p") },
@@ -397,11 +397,17 @@ export async function getAuthorizedLessonStream(
   const localPath = getLocalVideoPathForLesson(lesson.id);
   const entitlements = getPlanEntitlements(plan);
   const requestedHeight = quality === "auto" ? entitlements.maxStreamingHeight : Number(quality.slice(0, -1));
+  const preferLocalMedia = process.env.VIDORA_PREFER_LOCAL_MEDIA === "1";
 
-  if (!isMultiRenditionCloudinaryUrl(lesson.videoUrl) && localPath) {
+  if ((!isMultiRenditionCloudinaryUrl(lesson.videoUrl) || preferLocalMedia) && localPath) {
     const renditionPath = getLocalVideoPathAtMaxHeight(lesson.id, requestedHeight);
     if (!renditionPath) {
-      throw new CourseAccessError("A video rendition at or below your plan's resolution limit is not available yet.", 503);
+      throw new CourseAccessError(
+        quality === "auto"
+          ? "A video rendition at or below your plan's resolution limit is not available yet."
+          : `Requested video quality (${quality}) is unavailable for this lesson.`,
+        503,
+      );
     }
     return { upstream: createLocalFileStreamResponse(renditionPath, rangeHeader), title: lesson.title };
   }
@@ -488,7 +494,16 @@ export async function getAuthorizedLessonStream(
     return { upstream, title: lesson.title };
   } catch {
     if (localPath) {
-      const upstream = createLocalFileStreamResponse(localPath, rangeHeader);
+      const renditionPath = getLocalVideoPathAtMaxHeight(lesson.id, requestedHeight);
+      if (!renditionPath) {
+        throw new CourseAccessError(
+          quality === "auto"
+            ? "A video rendition at or below your plan's resolution limit is not available yet."
+            : `Requested video quality (${quality}) is unavailable locally.`,
+          503,
+        );
+      }
+      const upstream = createLocalFileStreamResponse(renditionPath, rangeHeader);
       return { upstream, title: lesson.title };
     }
     throw new CourseAccessError(
@@ -547,95 +562,117 @@ export async function getAuthorizedLessonThumbnail(token: string, timeSeconds: n
   };
 }
 
+const progressWriteQueues = new Map<string, Promise<unknown>>();
+
+function serializeLessonProgressWrite<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = progressWriteQueues.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  const cleanup = next.catch(() => undefined).then(() => {
+    if (progressWriteQueues.get(key) === cleanup) {
+      progressWriteQueues.delete(key);
+    }
+  });
+  progressWriteQueues.set(key, cleanup);
+  return next;
+}
+
 export async function saveLessonProgress(
   userId: string,
   lessonId: string,
   watchedSeconds: number,
   mediaDurationSeconds?: number,
 ) {
-  const lesson = await prisma.lesson.findUnique({
-    where: { id: lessonId },
-    select: {
-      id: true,
-      courseId: true,
-      durationSec: true,
-      course: { select: { published: true, title: true } },
-    },
+  return serializeLessonProgressWrite(`${userId}\u0000${lessonId}`, async () => {
+    const lesson = await prisma.lesson.findUnique({
+      where: { id: lessonId },
+      select: {
+        id: true,
+        courseId: true,
+        durationSec: true,
+        course: { select: { published: true, title: true } },
+      },
+    });
+
+    if (!lesson || !lesson.course.published || isInternalTestCourse(lesson.course.title)) {
+      throw new CourseAccessError("Lesson not found or unavailable.", 404);
+    }
+
+    const enrollment = await prisma.enrollment.findUnique({
+      where: { userId_courseId: { userId, courseId: lesson.courseId } },
+      select: { id: true },
+    });
+
+    if (!enrollment) {
+      throw new CourseAccessError("Enroll in this course to save lesson progress.", 403);
+    }
+
+    const clampedClientDuration = Number.isFinite(mediaDurationSeconds) && (mediaDurationSeconds ?? 0) > 0
+      ? Math.min(Math.floor(mediaDurationSeconds!), 86_400)
+      : 0;
+    const progressDuration = lesson.durationSec > 0
+      ? Math.max(lesson.durationSec, clampedClientDuration)
+      : clampedClientDuration;
+    const position = Math.max(
+      0,
+      Math.min(
+        Math.floor(watchedSeconds),
+        progressDuration > 0 ? progressDuration : Math.floor(watchedSeconds),
+      ),
+    );
+    const plan = await getEffectiveUserPlan(userId);
+    const watchQuota = await recordWatchActivity(userId, plan, position);
+
+    const runUpsert = async (db: typeof prisma | Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => {
+      const previousProgress = await db.lessonProgress.findUnique({
+        where: { userId_lessonId: { userId, lessonId } },
+        select: { watchedSeconds: true, completed: true },
+      });
+
+      const coveredSeconds = lessonProgressCoverage.record(
+        userId,
+        lessonId,
+        position,
+        progressDuration,
+      );
+      const completionReached = hasReachedLessonCompletionThreshold(
+        coveredSeconds,
+        progressDuration,
+        getLessonCompletionThresholdPercent(),
+      );
+      const now = new Date();
+
+      return db.lessonProgress.upsert({
+        where: { userId_lessonId: { userId, lessonId } },
+        create: {
+          userId,
+          lessonId,
+          watchedSeconds: position,
+          completed: completionReached,
+          lastWatchedAt: now,
+        },
+        update: {
+          watchedSeconds: position,
+          ...(completionReached ? { completed: true } : {}),
+          lastWatchedAt: now,
+        },
+        select: {
+          lessonId: true,
+          watchedSeconds: true,
+          completed: true,
+          lastWatchedAt: true,
+        },
+      });
+    };
+
+    const progress = typeof prisma.$transaction === "function"
+      ? await prisma.$transaction(async (tx) => {
+          if (typeof tx.$queryRaw === "function") {
+            await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${userId}), hashtext(${lessonId}))::text`;
+          }
+          return runUpsert(tx);
+        })
+      : await runUpsert(prisma);
+
+    return { ...progress, watchQuota };
   });
-
-  if (!lesson || !lesson.course.published || isInternalTestCourse(lesson.course.title)) {
-    throw new CourseAccessError("Lesson not found or unavailable.", 404);
-  }
-
-  const enrollment = await prisma.enrollment.findUnique({
-    where: { userId_courseId: { userId, courseId: lesson.courseId } },
-    select: { id: true },
-  });
-
-  if (!enrollment) {
-    throw new CourseAccessError("Enroll in this course to save lesson progress.", 403);
-  }
-
-  const previousProgress = await prisma.lessonProgress.findUnique({
-    where: { userId_lessonId: { userId, lessonId } },
-    select: { watchedSeconds: true, completed: true },
-  });
-
-  const progressDuration = Number.isFinite(mediaDurationSeconds) && (mediaDurationSeconds ?? 0) > 0
-    ? Math.min(Math.floor(mediaDurationSeconds!), 86_400)
-    : lesson.durationSec;
-  const position = Math.max(
-    0,
-    Math.min(
-      Math.floor(watchedSeconds),
-      progressDuration > 0 ? progressDuration : Math.floor(watchedSeconds),
-    ),
-  );
-  const plan = await getEffectiveUserPlan(userId);
-  const watchQuota = await recordWatchActivity(userId, plan, position);
-  const coveredSeconds = lessonProgressCoverage.record(
-    userId,
-    lessonId,
-    position,
-    progressDuration,
-  );
-  const completionReached = hasReachedLessonCompletionThreshold(
-    coveredSeconds,
-    progressDuration,
-    getLessonCompletionThresholdPercent(),
-  ) || (
-    hasReachedLessonCompletionThreshold(
-      previousProgress?.watchedSeconds ?? 0,
-      progressDuration,
-      getLessonCompletionThresholdPercent(),
-    ) && hasReachedLessonCompletionThreshold(
-      position,
-      progressDuration,
-      getLessonCompletionThresholdPercent(),
-    )
-  );
-  const now = new Date();
-
-  const progress = await prisma.lessonProgress.upsert({
-    where: { userId_lessonId: { userId, lessonId } },
-    create: {
-      userId,
-      lessonId,
-      watchedSeconds: position,
-      completed: completionReached,
-      lastWatchedAt: now,
-    },
-    update: {
-      watchedSeconds: position,
-      ...(completionReached ? { completed: true } : {}),
-      lastWatchedAt: now,
-    },
-    select: {
-      lessonId: true,
-      watchedSeconds: true,
-      completed: true,
-      lastWatchedAt: true,
-    },
-  });
-  return { ...progress, watchQuota };
 }

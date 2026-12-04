@@ -47,7 +47,7 @@ const moderationSchema = z.object({ status: z.enum(["APPROVED", "REJECTED"]) });
 const editSchema = createSchema;
 const reactionSchema = z.object({ type: z.enum(["LIKE", "DISLIKE"]) });
 const reportSchema = z.object({
-  reason: z.enum(["SPAM", "HARASSMENT", "OFFENSIVE", "OTHER"]),
+  reason: z.enum(["SPAM", "HARASSMENT", "HATE_SPEECH", "OFFENSIVE", "IMPERSONATION", "MISINFORMATION", "OTHER"]),
   details: z.string().trim().max(500).optional(),
 });
 const translationSchema = z.object({ targetLanguage: languageSchema.refine((value) => value !== "und").optional() });

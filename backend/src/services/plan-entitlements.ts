@@ -1,20 +1,28 @@
-export type SubscriptionPlanKey = "FREE" | "BRONZE" | "SILVER" | "GOLD";
+import { PLAN_CATALOG, type PlanCatalogKey } from "./plan-catalog.js";
+
+export type SubscriptionPlanKey = PlanCatalogKey;
 
 export type PlanEntitlements = {
   maxStreamingQuality: "480p" | "720p" | "1080p";
   maxStreamingHeight: 480 | 720 | 1080;
   dailyWatchMinutes: number | null;
   dailyWatchSeconds: number | null;
-  priorityContent: boolean;
   adFree: true;
 };
 
-const DEFAULT_ENTITLEMENTS: Record<SubscriptionPlanKey, PlanEntitlements> = {
-  FREE: { maxStreamingQuality: "480p", maxStreamingHeight: 480, dailyWatchMinutes: 120, dailyWatchSeconds: 7_200, priorityContent: false, adFree: true },
-  BRONZE: { maxStreamingQuality: "720p", maxStreamingHeight: 720, dailyWatchMinutes: 240, dailyWatchSeconds: 14_400, priorityContent: true, adFree: true },
-  SILVER: { maxStreamingQuality: "1080p", maxStreamingHeight: 1080, dailyWatchMinutes: 480, dailyWatchSeconds: 28_800, priorityContent: true, adFree: true },
-  GOLD: { maxStreamingQuality: "1080p", maxStreamingHeight: 1080, dailyWatchMinutes: null, dailyWatchSeconds: null, priorityContent: true, adFree: true },
-};
+const DEFAULT_ENTITLEMENTS = Object.fromEntries(
+  (Object.keys(PLAN_CATALOG) as SubscriptionPlanKey[]).map((plan) => {
+    const catalogEntry = PLAN_CATALOG[plan];
+    const dailyWatchMinutes = catalogEntry.dailyWatchMinutes;
+    return [plan, {
+      maxStreamingQuality: catalogEntry.maxStreamingQuality,
+      maxStreamingHeight: catalogEntry.maxStreamingHeight,
+      dailyWatchMinutes,
+      dailyWatchSeconds: dailyWatchMinutes === null ? null : dailyWatchMinutes * 60,
+      adFree: catalogEntry.adFree,
+    }];
+  }),
+) as Record<SubscriptionPlanKey, PlanEntitlements>;
 
 function getConfiguredDailyWatchMinutes(plan: SubscriptionPlanKey): number | null {
   const configured = process.env[`DAILY_WATCH_MINUTES_${plan}`]?.trim();

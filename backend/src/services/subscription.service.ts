@@ -25,8 +25,9 @@ const {
 } = razorpayService;
 
 import { hasCurrentPaidSubscriptionAccess } from "./subscription-access.js";
-import { getMonthlyDownloadLimit } from "./download.service.js";
+import { getDailyDownloadLimit, getMonthlyDownloadLimit } from "./download.service.js";
 import { getPlanEntitlements } from "./plan-entitlements.js";
+import { PLAN_CATALOG } from "./plan-catalog.js";
 
 
 
@@ -36,57 +37,7 @@ import { getPlanEntitlements } from "./plan-entitlements.js";
 
 
 
-export const SUBSCRIPTION_PLANS = {
-
-  FREE: {
-
-    name: "Free",
-
-    amountPaise: 0,
-
-    durationDays: 0,
-
-    downloadsPerDay: 1,
-
-  },
-
-  BRONZE: {
-
-    name: "Bronze",
-
-    amountPaise: 19900,
-
-    durationDays: 30,
-
-    downloadsPerDay: 5,
-
-  },
-
-  SILVER: {
-
-    name: "Silver",
-
-    amountPaise: 39900,
-
-    durationDays: 30,
-
-    downloadsPerDay: 15,
-
-  },
-
-  GOLD: {
-
-    name: "Gold",
-
-    amountPaise: 69900,
-
-    durationDays: 30,
-
-    downloadsPerDay: null,
-
-  },
-
-} as const;
+export const SUBSCRIPTION_PLANS = PLAN_CATALOG;
 
 
 
@@ -124,15 +75,15 @@ export function addBillingMonths(start: Date, months: number): Date {
 
   const result = new Date(start);
 
-  const day = result.getDate();
+  const day = result.getUTCDate();
 
-  result.setDate(1);
+  result.setUTCDate(1);
 
-  result.setMonth(result.getMonth() + months);
+  result.setUTCMonth(result.getUTCMonth() + months);
 
-  const finalDay = new Date(result.getFullYear(), result.getMonth() + 1, 0).getDate();
+  const finalDay = new Date(Date.UTC(result.getUTCFullYear(), result.getUTCMonth() + 1, 0)).getUTCDate();
 
-  result.setDate(Math.min(day, finalDay));
+  result.setUTCDate(Math.min(day, finalDay));
 
   return result;
 
@@ -144,6 +95,7 @@ export async function getSubscriptionPlans() {
 
   return Object.entries(SUBSCRIPTION_PLANS).map(([id, plan]) => {
 
+    const dailyDownloadLimit = getDailyDownloadLimit(id as keyof typeof SUBSCRIPTION_PLANS);
     const monthlyDownloadLimit = getMonthlyDownloadLimit(id as keyof typeof SUBSCRIPTION_PLANS);
     const entitlements = getPlanEntitlements(id);
 
@@ -153,10 +105,10 @@ export async function getSubscriptionPlans() {
 
     ...plan,
 
+    downloadsPerDay: Number.isFinite(dailyDownloadLimit) ? dailyDownloadLimit : null,
     downloadsPerMonth: Number.isFinite(monthlyDownloadLimit) ? monthlyDownloadLimit : null,
     dailyWatchMinutes: entitlements.dailyWatchMinutes,
     maxStreamingQuality: entitlements.maxStreamingQuality,
-    priorityContent: entitlements.priorityContent,
     adFree: entitlements.adFree,
 
     priceRupees: plan.amountPaise / 100,
@@ -1565,44 +1517,48 @@ export async function cancelSubscription(userId: string) {
 
 export async function expireSubscriptions(userId?: string) {
   const now = new Date();
-
-  // If userId is provided (integration tests), only process that user.
-  // If omitted (daily scheduler), process all users as before.
-  const expired = await prisma.subscription.updateMany({
-    where: {
-      ...(userId ? { userId } : {}),
-      status: {
-        in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.CANCELLED],
+  const expiredSubscriptions = await prisma.$transaction(async (tx) => {
+    // Serialize scheduler instances so an expiry notice is not emitted twice
+    // for the same subscription when multiple backend workers run the job.
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext('subscription-expiry'), hashtext('daily-job'))::text`;
+    const candidates = await tx.subscription.findMany({
+      where: {
+        ...(userId ? { userId } : {}),
+        status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.CANCELLED] },
+        expiresAt: { lte: now },
       },
-      expiresAt: { lte: now },
-    },
-    data: {
-      status: SubscriptionStatus.EXPIRED,
-    },
-  });
+      select: { id: true, userId: true, plan: true, expiresAt: true },
+    });
 
-  await prisma.user.updateMany({
-    where: {
-      ...(userId ? { id: userId } : {}),
-      plan: {
-        in: [
-          SubscriptionPlan.BRONZE,
-          SubscriptionPlan.SILVER,
-          SubscriptionPlan.GOLD,
-        ],
-      },
-      subscriptions: {
-        none: {
-          status: {
-            in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.CANCELLED],
+    if (candidates.length > 0) {
+      await tx.subscription.updateMany({
+        where: {
+          id: { in: candidates.map((subscription) => subscription.id) },
+          ...(userId ? { userId } : {}),
+          status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.CANCELLED] },
+          expiresAt: { lte: now },
+        },
+        data: { status: SubscriptionStatus.EXPIRED },
+      });
+    }
+
+    await tx.user.updateMany({
+      where: {
+        ...(userId ? { id: userId } : {}),
+        plan: { in: [SubscriptionPlan.BRONZE, SubscriptionPlan.SILVER, SubscriptionPlan.GOLD] },
+        subscriptions: {
+          none: {
+            status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.CANCELLED] },
+            expiresAt: { gt: now },
           },
-          expiresAt: { gt: now },
         },
       },
-    },
-    data: { plan: SubscriptionPlan.FREE },
+      data: { plan: SubscriptionPlan.FREE },
+    });
+
+    return candidates;
   });
 
-  return { expiredCount: expired.count };
+  return { expiredCount: expiredSubscriptions.length, expiredSubscriptions };
 }
 

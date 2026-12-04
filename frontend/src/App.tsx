@@ -6,6 +6,8 @@ import { API_BASE_URL, apiFetch, checkBackendHealth, getCourses } from "./servic
 import { getAuthorizedDownloadUrl } from "./services/downloadUrl";
 import { downloadLesson, triggerBrowserDownload } from "./services/downloadService";
 import { getCurrentPlanAction, isCurrentSubscriptionSnapshot, persistSubscriptionPlan } from "./services/subscriptionState";
+import { parseSubscriptionPlansResponse } from "./services/subscriptionPlans";
+import type { SubscriptionPlanView } from "./services/subscriptionPlans";
 import { abandonRazorpayTestOrder, createRazorpaySubscriptionCheckoutOptions, createSubscriptionCheckoutLifecycle, loadRazorpayCheckout, requestRazorpayTestOrder } from "./services/subscriptionCheckout";
 import AuthScreen from "./AuthScreen";
 import LessonComments from "./components/LessonComments";
@@ -18,7 +20,6 @@ import { isVerifiedMatchingYouTubeVideo } from "./components/video/youtube";
 import { getLessonDurationLabel } from "./components/video/mediaDuration";
 import { formatISTDateTime } from "./services/dateTimeFormat";
 import { canDownloadLesson, findLessonById, findNextPlayableLesson, findPreviousPlayableLesson, getDownloadUnavailableReason, getLessonContentAction } from "./components/video/lessonContent";
-import { defaultPlans } from "./pages/SubscriptionsPage";
 import ProjectDashboard from "./pages/ProjectDashboard";
 import SecurityPage from "./pages/SecurityPage";
 import { computeDashboardStats, formatWatchTime } from "./services/dashboardStats";
@@ -67,8 +68,6 @@ type Lesson = {
   };
 };
 
-type SubscriptionPlanView = { id: string; name: string; amountPaise: number; downloadsPerDay: number | null; downloadsPerMonth?: number | null; dailyWatchMinutes?: number | null; maxStreamingQuality?: "480p" | "720p" | "1080p"; priorityContent?: boolean; adFree?: boolean; billingOptions: Array<{ period: string; amountPaise: number; months: number }> };
-
 type WatchQuota = {
   plan: string;
   watchedSeconds: number;
@@ -78,8 +77,7 @@ type WatchQuota = {
 };
 
 function planDailyWatchMinutes(plan: SubscriptionPlanView): number | null {
-  if (plan.dailyWatchMinutes !== undefined) return plan.dailyWatchMinutes;
-  return plan.id === "GOLD" ? null : plan.id === "SILVER" ? 480 : plan.id === "BRONZE" ? 240 : 120;
+  return plan.dailyWatchMinutes;
 }
 
 function formatDailyWatchLimit(minutes: number | null): string {
@@ -282,17 +280,27 @@ export default function App() {
   const [themeError, setThemeError] = useState("");
   const [themeSaving, setThemeSaving] = useState(false);
   const [billingPeriod, setBillingPeriod] = useState<"MONTHLY" | "QUARTERLY" | "YEARLY">("MONTHLY");
-  const [plans, setPlans] = useState<SubscriptionPlanView[]>(defaultPlans);
+  const [plans, setPlans] = useState<SubscriptionPlanView[]>([]);
+  const [plansLoading, setPlansLoading] = useState(true);
+  const [plansError, setPlansError] = useState("");
+  const [plansRevision, setPlansRevision] = useState(0);
   useEffect(() => {
+    let active = true;
+    setPlans([]);
+    setPlansLoading(true);
+    setPlansError("");
     void apiFetch("/subscriptions/plans")
       .then((response) => {
-        const incoming = (response as { data?: SubscriptionPlanView[] })?.data;
-        if (Array.isArray(incoming) && incoming.length > 0) {
-          setPlans(incoming);
-        }
+        const incoming = parseSubscriptionPlansResponse(response);
+        if (!incoming) throw new Error("Invalid subscription plan response");
+        if (active) setPlans(incoming);
       })
-      .catch(() => undefined);
-  }, []);
+      .catch(() => {
+        if (active) setPlansError("Plan and price information is unavailable. Retry before choosing a plan.");
+      })
+      .finally(() => { if (active) setPlansLoading(false); });
+    return () => { active = false; };
+  }, [plansRevision]);
 
   const [backendStatus, setBackendStatus] =
 
@@ -319,6 +327,7 @@ export default function App() {
   useEffect(() => {
     if (themePreference !== "AUTO") return;
 
+    setCurrentTime(new Date());
     let timeoutId: number | undefined;
 
     const scheduleNextTransition = () => {
@@ -458,16 +467,19 @@ export default function App() {
   const dashboardStats = useMemo(() => computeDashboardStats(myCourses), [myCourses]);
   const [downloadingLessonId, setDownloadingLessonId] =
     useState<string | null>(null);
+  const [downloadHistoryRefreshKey, setDownloadHistoryRefreshKey] = useState(0);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
 const applyThemePreference = (preference: ThemePreference) => {
+  const now = new Date();
   themePreferenceRevisionRef.current += 1;
+  setCurrentTime(now);
   setThemePreference(preference);
   saveThemePreference(window.localStorage, preference);
-  applyThemePreferenceToDocument(document, preference, currentTime);
+  applyThemePreferenceToDocument(document, preference, now);
   if (auth) {
-    const updated = { ...auth, themePreference: preference, theme: resolveDarkMode(preference, currentTime) ? "DARK" as const : "LIGHT" as const };
+    const updated = { ...auth, themePreference: preference, theme: resolveDarkMode(preference, now) ? "DARK" as const : "LIGHT" as const };
     setAuth(updated);
     sessionStorage.setItem("vidora-auth", JSON.stringify(updated));
   }
@@ -730,11 +742,13 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
         : `Download started for "${result.filename}".`;
       setDownloadNotice(noticeMsg);
       setTimeout(() => setDownloadNotice(null), 8000);
+      setDownloadHistoryRefreshKey((revision) => revision + 1);
       await loadDownloadUsage(auth.token);
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : "Unable to download this lesson.";
       setDownloadError(errorMsg);
       window.alert(errorMsg);
+      setDownloadHistoryRefreshKey((revision) => revision + 1);
       await loadDownloadUsage(auth.token);
     } finally {
       setDownloadingLessonId(null);
@@ -992,6 +1006,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
             auth.token,
             {
               method: "PUT",
+              keepalive: true,
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 watchedSeconds: position,
@@ -1033,6 +1048,11 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
     if (checkoutPlan) return;
     if (!auth?.token) {
       setCheckoutError("Please log in first.");
+      return;
+    }
+    const selectedPlan = plans.find((candidate) => candidate.id === plan);
+    if (plansLoading || plansError || !selectedPlan || (plan !== "FREE" && !selectedPlan.billingOptions.some((option) => option.period === period))) {
+      setCheckoutError("Current plan and price information is unavailable. Retry the plan check before continuing.");
       return;
     }
 
@@ -1144,12 +1164,15 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
     <AuthScreen
 
       onAuthenticated={(result) => {
+        const now = new Date();
         const preference = normalizeThemePreference(result.themePreference) ?? normalizeThemePreference(result.theme) ?? "AUTO";
         const authenticated = { ...result, themePreference: preference };
+        setCurrentTime(now);
         setAuth(authenticated);
         sessionStorage.setItem("vidora-auth", JSON.stringify(authenticated));
         setThemePreference(preference);
         saveThemePreference(window.localStorage, preference);
+        applyThemePreferenceToDocument(document, preference, now);
       }}
 
     />
@@ -2254,7 +2277,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                   })}
                 </div>
               )}
-              {auth && <DownloadHistory token={auth.token} />}
+              {auth && <DownloadHistory token={auth.token} refreshKey={downloadHistoryRefreshKey} />}
             </section>
           )}
 {active === "Subscriptions" && (
@@ -2288,6 +2311,8 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
               {subscriptionSyncing && <p id="subscription-sync-status" role="status">Checking your current subscription before enabling plan selection.</p>}
               {checkoutPlan && <p id="checkout-progress" role="status" className="checkout-progress">Preparing secure checkout for your {checkoutPlan} plan.</p>}
               {checkoutError && <p role="alert" className="checkout-error">{checkoutError}</p>}
+              {plansLoading && <p role="status">Loading current plan and price information…</p>}
+              {plansError && <p role="alert">{plansError} <button type="button" onClick={() => setPlansRevision((revision) => revision + 1)}>Retry plans</button></p>}
               <div className="subscription-toolbar">
                 <p className="current-plan" aria-live="polite">
                   <span className="plan-current-indicator" aria-hidden="true" />
@@ -2295,7 +2320,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                 </p>
                 <label className="billing-period-control" htmlFor="billing-period">
                   <span>Billing period</span>
-                  <select id="billing-period" value={billingPeriod} onChange={(event) => {
+                  <select id="billing-period" value={billingPeriod} disabled={plansLoading || Boolean(plansError)} onChange={(event) => {
                     setBillingPeriod(event.target.value as "MONTHLY" | "QUARTERLY" | "YEARLY");
                     setCheckoutError("");
                   }}>
@@ -2307,13 +2332,10 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
               </div>
               <div className="plans-grid">
 
-                {plans.map((plan) => {
+                {!plansLoading && !plansError && plans.map((plan) => {
                   const billingOption = plan.billingOptions.find((option) => option.period === billingPeriod);
-                  const periodPrice = plan.id === "FREE" ? 0 : Math.round((billingOption?.amountPaise ?? 0) / 100);
-                  const monthlyDownloads = plan.downloadsPerMonth !== undefined
-                    ? plan.downloadsPerMonth
-                    : plan.downloadsPerDay === null ? null : plan.downloadsPerDay * 30;
-                  const tierRank: Record<string, number> = { FREE: 0, BRONZE: 1, SILVER: 2, GOLD: 3 };
+                  const periodPrice = plan.id === "FREE" ? 0 : billingOption ? Math.round(billingOption.amountPaise / 100) : null;
+                  const monthlyDownloads = plan.downloadsPerMonth;
                   const isFeaturedPlan = plan.id === "SILVER";
                   const isPlanCurrent = plan.id === currentSubscriptionPlan;
                   const currentPlanAction = getCurrentPlanAction(plan.id, currentSubscriptionPlan);
@@ -2329,7 +2351,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
 
                     <h3>
 
-                      ₹{periodPrice.toLocaleString("en-IN")}
+                      {periodPrice === null ? "Unavailable" : `₹${periodPrice.toLocaleString("en-IN")}`}
 
                       <small> / {billingPeriod.toLowerCase()}</small>
 
@@ -2339,9 +2361,8 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                       <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>{plan.downloadsPerDay === null ? "Unlimited daily downloads" : `${plan.downloadsPerDay} lesson downloads each day`}</span></li>
                       <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>{monthlyDownloads === null ? "Unlimited monthly downloads" : `${monthlyDownloads} lesson downloads each month`}</span></li>
                       <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>{formatDailyWatchLimit(planDailyWatchMinutes(plan))} daily watch time</span></li>
-                      <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Up to {plan.maxStreamingQuality ?? "1080p"} on adaptive streams</span></li>
+                      <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Up to {plan.maxStreamingQuality} on adaptive streams</span></li>
                       <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Courses through {plan.name} tier</span></li>
-                      {plan.priorityContent && <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Access to higher-tier courses</span></li>}
                       {plan.adFree !== false && <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Ad-free viewing</span></li>}
                       <li><span className="plan-feature-check" aria-hidden="true">✓</span><span>Download history saved to your profile</span></li>
                     </ul>
@@ -2351,7 +2372,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                       className={`continue-button${isFeaturedPlan && !isPlanCurrent ? " plan-primary-button" : ""}`}
 
                       onClick={() => void handleChoosePlan(plan.id)}
-                      disabled={subscriptionSyncing || Boolean(subscriptionSyncError) || checkoutPlan !== null || currentPlanAction.disabled}
+                      disabled={plansLoading || Boolean(plansError) || subscriptionSyncing || Boolean(subscriptionSyncError) || checkoutPlan !== null || currentPlanAction.disabled || (plan.id !== "FREE" && !billingOption)}
                       aria-busy={subscriptionSyncing}
                       aria-describedby={subscriptionSyncing
                         ? "subscription-sync-status"
@@ -2380,7 +2401,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
 
               </div>
 
-              <section className="panel plan-comparison" aria-labelledby="plan-comparison-title">
+              {!plansLoading && !plansError && plans.length > 0 && <section className="panel plan-comparison" aria-labelledby="plan-comparison-title">
                 <div className="section-heading">
                   <div><span className="downloads-kicker">AT A GLANCE</span><h2 id="plan-comparison-title">Compare membership benefits</h2></div>
                   <p>Every paid plan includes access to lower course tiers.</p>
@@ -2389,23 +2410,18 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
                   <table>
                     <thead><tr><th scope="col">Included</th>{plans.map((plan) => <th scope="col" key={plan.id}>{plan.name}</th>)}</tr></thead>
                     <tbody>
-                      <tr><th scope="row">Course library</th>{plans.map((plan) => <td key={plan.id}>{["Free", "Bronze", "Silver", "Gold"].slice(0, ({ FREE: 1, BRONZE: 2, SILVER: 3, GOLD: 4 }[plan.id] ?? 1)).join(" + ")}</td>)}</tr>
+                      <tr><th scope="row">Course library</th>{plans.map((plan) => <td key={plan.id}>{plans.filter((tier) => tier.rank <= plan.rank).map((tier) => tier.name).join(" + ")}</td>)}</tr>
                       <tr><th scope="row">Daily downloads</th>{plans.map((plan) => <td key={plan.id}>{plan.downloadsPerDay === null ? "Unlimited" : plan.downloadsPerDay}</td>)}</tr>
-                      <tr><th scope="row">Monthly downloads</th>{plans.map((plan) => {
-                        const monthlyDownloads = plan.downloadsPerMonth !== undefined
-                          ? plan.downloadsPerMonth
-                          : plan.downloadsPerDay === null ? null : plan.downloadsPerDay * 30;
-                        return <td key={plan.id}>{monthlyDownloads === null ? "Unlimited" : monthlyDownloads ?? "—"}</td>;
-                      })}</tr>
+                      <tr><th scope="row">Monthly downloads</th>{plans.map((plan) => <td key={plan.id}>{plan.downloadsPerMonth === null ? "Unlimited" : plan.downloadsPerMonth}</td>)}</tr>
                       <tr><th scope="row">Daily watch time</th>{plans.map((plan) => <td key={plan.id}>{formatDailyWatchLimit(planDailyWatchMinutes(plan))}</td>)}</tr>
-                      <tr><th scope="row">Adaptive stream ceiling</th>{plans.map((plan) => <td key={plan.id}>{plan.maxStreamingQuality ?? "1080p"}</td>)}</tr>
-                      <tr><th scope="row">Higher-tier course access</th>{plans.map((plan) => <td key={plan.id}>{plan.priorityContent ? "Included" : "Standard"}</td>)}</tr>
+                      <tr><th scope="row">Adaptive stream ceiling</th>{plans.map((plan) => <td key={plan.id}>{plan.maxStreamingQuality}</td>)}</tr>
+                      <tr><th scope="row">Premium course access</th>{plans.map((plan) => <td key={plan.id}>Through {plan.name}</td>)}</tr>
                       <tr><th scope="row">Ad-free viewing</th>{plans.map((plan) => <td key={plan.id}>{plan.adFree === false ? "Not included" : "Included"}</td>)}</tr>
                       <tr><th scope="row">Download history</th>{plans.map((plan) => <td key={plan.id}><span className="comparison-check" aria-label="Included">✓</span></td>)}</tr>
                     </tbody>
                   </table>
                 </div>
-              </section>
+              </section>}
 
               {auth && <SubscriptionHistory key={subscriptionRefreshKey} token={auth.token} />}
             </section>

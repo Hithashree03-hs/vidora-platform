@@ -42,7 +42,10 @@ enum CommentReactionType {
 enum CommentReportReason {
   SPAM
   HARASSMENT
+  HATE_SPEECH
   OFFENSIVE
+  IMPERSONATION
+  MISINFORMATION
   OTHER
 }
 

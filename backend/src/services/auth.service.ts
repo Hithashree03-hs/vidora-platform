@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import prisma from "../config/prisma.js";
 import { sendLoginOtp, sendPasswordResetOtp } from "./email.service.js";
-import { getEquivalentIpRepresentations, lookupIpLocation, normalizeIpAddress, type LocationResult } from "./geolocation.service.js";
+import { getEquivalentIpRepresentations, isPrivateOrLocalIp, lookupIpLocation, maskIpAddress, normalizeIpAddress, type LocationResult } from "./geolocation.service.js";
 import { createSecurityAlert, SecurityEventTypes } from "./security-notification.service.js";
 
 const otpDeliveryErrors = new WeakSet<object>();
@@ -169,17 +169,38 @@ function normalizeMetadata(metadata: LoginMetadata = {}): LoginMetadata {
   };
 }
 
-function parseLoginMetadata(metadata: LoginMetadata) {
-  const userAgent = metadata.userAgent ?? "";
-  const match = userAgent.match(/(Edg|Edge|Firefox|Chrome|CriOS|Safari)\/([\d.]+)/i);
-  const browser = match ? `${match[1]} ${match[2]}` : "Unknown";
+export function parseLoginMetadata(metadata: LoginMetadata) {
+  const userAgent = (metadata.userAgent ?? "").slice(0, 1024);
+  const edgeMatch = userAgent.match(/(?:EdgA|EdgiOS|Edg|Edge)\/([\d.]+)/i);
+  const operaMatch = userAgent.match(/(?:OPR|Opera)\/([\d.]+)/i);
+  const samsungMatch = userAgent.match(/SamsungBrowser\/([\d.]+)/i);
+  const firefoxMatch = userAgent.match(/(?:FxiOS|Firefox)\/([\d.]+)/i);
+  const chromeMatch = userAgent.match(/(?:HeadlessChrome|CriOS|Chrome)\/([\d.]+)/i);
+  const safariVersionMatch = /Safari\/[\d.]+/i.test(userAgent) ? userAgent.match(/Version\/([\d.]+)/i) : null;
+  const safariMatch = userAgent.match(/Safari\/([\d.]+)/i);
+  const browser = edgeMatch
+    ? `Edge ${edgeMatch[1]}`
+    : operaMatch
+      ? `Opera ${operaMatch[1]}`
+      : samsungMatch
+        ? `Samsung Browser ${samsungMatch[1]}`
+        : firefoxMatch
+          ? `Firefox ${firefoxMatch[1]}`
+          : chromeMatch
+            ? `Chrome ${chromeMatch[1]}`
+            : safariVersionMatch
+              ? `Safari ${safariVersionMatch[1]}`
+              : safariMatch
+                ? `Safari ${safariMatch[1]}`
+                : "Unknown";
   const operatingSystem = /Windows/i.test(userAgent) ? "Windows"
     : /Android/i.test(userAgent) ? "Android"
-      : /iPhone|iPad|iOS/i.test(userAgent) ? "iOS"
-        : /Mac OS/i.test(userAgent) ? "macOS"
-          : /Linux/i.test(userAgent) ? "Linux" : "Unknown";
-  const deviceType = /iPad|Tablet/i.test(userAgent) ? "Tablet"
-    : /Mobile|iPhone|Android/i.test(userAgent) ? "Mobile" : "Desktop";
+      : /iPhone|iPad|iPod|iOS/i.test(userAgent) ? "iOS"
+        : /CrOS/i.test(userAgent) ? "ChromeOS"
+          : /Mac OS/i.test(userAgent) ? "macOS"
+            : /Linux/i.test(userAgent) ? "Linux" : "Unknown";
+  const deviceType = /iPad|Tablet|SM-T|Silk|Kindle/i.test(userAgent) ? "Tablet"
+    : /Mobile|iPhone|iPod|Android/i.test(userAgent) ? "Mobile" : "Desktop";
   const userAgentModel = userAgent.match(/Android\s+[^;]+;\s*([^;)]+?)(?:\s+Build\/[^;)]+)?[;)]/iu)?.[1]?.trim();
   const hintedModel = metadata.deviceModel?.replace(/^"|"$/gu, "").trim();
   const deviceModel = (hintedModel || userAgentModel || "").slice(0, 100) || null;
@@ -263,15 +284,6 @@ export async function loginUser(input: unknown, rawMetadata: LoginMetadata = {})
   const deviceHashCandidates = createDeviceHashCandidates(rawMetadata.userAgent ?? "", rawMetadata.ipAddress ?? clientIp);
 
   const now = new Date();
-  const recentOtpCount = await prisma.loginRecord.count({
-    where: { userId: user.id, event: "OTP_SENT", createdAt: { gte: new Date(now.getTime() - 15 * 60_000) } },
-  });
-  if (recentOtpCount >= 5) throw new Error("OTP_RATE_LIMITED");
-  const recentOtp = await prisma.loginRecord.findFirst({
-    where: { userId: user.id, event: "OTP_SENT", createdAt: { gte: new Date(now.getTime() - 60_000) } },
-    select: { id: true },
-  });
-  if (recentOtp) throw new Error("OTP_COOLDOWN");
   const loginLocation = await lookupIpLocation(metadata.ipAddress);
   let trusted = await prisma.trustedDevice.findFirst({
     where: {
@@ -281,13 +293,18 @@ export async function loginUser(input: unknown, rawMetadata: LoginMetadata = {})
       trustedUntil: { gt: now },
     },
   });
-  if (trusted && (loginLocation.city || loginLocation.state || loginLocation.country)) {
+  const hasGeoData = Boolean(loginLocation.city || loginLocation.state || loginLocation.country);
+  const geoConfigured = Boolean(process.env.GEOLOCATION_API_URL?.trim());
+  if (trusted && !hasGeoData && geoConfigured && !isPrivateOrLocalIp(clientIp)) {
+    trusted = null;
+  }
+  if (trusted && hasGeoData) {
     const knownLocation = await prisma.loginRecord.findFirst({
       where: {
         userId: user.id,
         successful: true,
         city: loginLocation.city ?? null,
-        region: loginLocation.state ?? null,
+        state: loginLocation.state ?? null,
         country: loginLocation.country ?? null,
       },
       select: { id: true },
@@ -295,37 +312,38 @@ export async function loginUser(input: unknown, rawMetadata: LoginMetadata = {})
     if (!knownLocation) trusted = null;
   }
   if (trusted) {
+    const loc = loginLocation;
+    const priorLoc = loc.city && loc.country
+      ? await prisma.loginRecord.findFirst({
+          where: {
+            userId: user.id,
+            successful: true,
+            city: loc.city,
+            country: loc.country,
+          },
+          select: { id: true },
+        })
+      : { id: "skipped" };
+
     await prisma.trustedDevice.update({ where: { id: trusted.id }, data: { lastSeenAt: now } });
     await createLoginRecord(user.id, metadata, "TRUSTED_DEVICE_LOGIN", true, true, loginLocation);
     const { token } = await createUserSession(user.id, metadata);
 
-    const loc = loginLocation;
-    if (loc.city && loc.country) {
-      const priorLoc = await prisma.loginRecord.findFirst({
-        where: {
-          userId: user.id,
-          successful: true,
-          city: loc.city,
-          country: loc.country,
-          createdAt: { lt: new Date(now.getTime() - 5_000) },
-        },
+    if (loc.city && loc.country && !priorLoc) {
+      await createSecurityAlert({
+        userId: user.id,
+        type: SecurityEventTypes.NEW_LOCATION_LOGIN,
+        title: "Sign-in from a new location",
+        message: `A sign-in was detected from a new location: ${loc.city}${loc.state ? `, ${loc.state}` : ""}, ${loc.country}.`,
+        ipAddress: metadata.ipAddress,
+        browser: agent.browser,
+        operatingSystem: agent.operatingSystem,
+        deviceType: agent.deviceType,
+        city: loc.city,
+        state: loc.state,
+        country: loc.country,
+        deduplicateWithinMs: 60 * 60_000,
       });
-      if (!priorLoc) {
-        await createSecurityAlert({
-          userId: user.id,
-          type: SecurityEventTypes.NEW_LOCATION_LOGIN,
-          title: "Sign-in from a new location",
-          message: `A sign-in was detected from a new location: ${loc.city}${loc.state ? `, ${loc.state}` : ""}, ${loc.country}.`,
-          ipAddress: metadata.ipAddress,
-          browser: agent.browser,
-          operatingSystem: agent.operatingSystem,
-          deviceType: agent.deviceType,
-          city: loc.city,
-          state: loc.state,
-          country: loc.country,
-          deduplicateWithinMs: 60 * 60_000,
-        });
-      }
     }
 
     return {
@@ -336,6 +354,16 @@ export async function loginUser(input: unknown, rawMetadata: LoginMetadata = {})
       token,
     };
   }
+
+  const recentOtpCount = await prisma.loginRecord.count({
+    where: { userId: user.id, event: "OTP_SENT", createdAt: { gte: new Date(now.getTime() - 15 * 60_000) } },
+  });
+  if (recentOtpCount >= 5) throw new Error("OTP_RATE_LIMITED");
+  const recentOtp = await prisma.loginRecord.findFirst({
+    where: { userId: user.id, event: "OTP_SENT", createdAt: { gte: new Date(now.getTime() - 60_000) } },
+    select: { id: true },
+  });
+  if (recentOtp) throw new Error("OTP_COOLDOWN");
 
   const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, "0");
   const expiresAt = new Date(now.getTime() + 10 * 60_000);
@@ -430,7 +458,7 @@ export async function verifyLoginOtp(input: unknown, rawMetadata: LoginMetadata 
   const expected = Buffer.from(challenge.codeHash, "hex");
   const received = Buffer.from(getLoginOtpHash(data.code), "hex");
   if (expected.length !== received.length || !crypto.timingSafeEqual(expected, received)) {
-    await prisma.loginChallenge.update({ where: { id: challenge.id }, data: { attempts: { increment: 1 } } });
+    const updatedChallenge = await prisma.loginChallenge.update({ where: { id: challenge.id }, data: { attempts: { increment: 1 } } });
     await createLoginRecord(challenge.userId, metadata, "OTP_FAILED", false, false);
     const failedOtpCount = await prisma.loginRecord.count({
       where: {
@@ -455,6 +483,9 @@ export async function verifyLoginOtp(input: unknown, rawMetadata: LoginMetadata 
         country: loc.country,
         deduplicateWithinMs: 15 * 60_000,
       });
+    }
+    if ((updatedChallenge?.attempts ?? challenge.attempts + 1) >= 5) {
+      throw new Error("OTP_CHALLENGE_INVALID");
     }
     throw new Error("OTP_INVALID");
   }
@@ -549,7 +580,7 @@ export async function verifyLoginOtp(input: unknown, rawMetadata: LoginMetadata 
     }
   }
 
-  await createLoginRecord(challenge.userId, metadata, "OTP_VERIFIED_LOGIN", true, true);
+  await createLoginRecord(challenge.userId, metadata, "OTP_VERIFIED_LOGIN", true, true, loc);
   const { token } = await createUserSession(challenge.userId, metadata);
   return {
     user: { id: challenge.user.id, name: challenge.user.name, username: challenge.user.username, email: challenge.user.email, plan: challenge.user.plan, theme: challenge.user.theme, role: challenge.user.role ?? "USER" },
@@ -574,12 +605,26 @@ export async function getAuthenticatedUserProfile(userId: string) {
 }
 
 export async function getAccountSecurity(userId: string) {
-  const [loginHistory, trustedDevices, preferences] = await Promise.all([
+  const now = new Date();
+  const [loginHistory, rawTrustedDevices, preferences] = await Promise.all([
     prisma.loginRecord.findMany({ where: { userId }, orderBy: { createdAt: "desc" }, take: 100 }),
     prisma.trustedDevice.findMany({ where: { userId }, orderBy: { lastSeenAt: "desc" } }),
     prisma.user.findUnique({ where: { id: userId }, select: { theme: true, preferredLanguage: true, name: true, username: true, avatarUrl: true, location: true } }),
   ]);
-  return { loginHistory, trustedDevices, preferences };
+  const trustedDevices = rawTrustedDevices.filter(
+    (device) => !device.trustedUntil || device.trustedUntil > now,
+  );
+  return {
+    loginHistory: loginHistory.map((record) => ({
+      ...record,
+      ipAddress: maskIpAddress(record.ipAddress),
+    })),
+    trustedDevices: trustedDevices.map((device) => ({
+      ...device,
+      ipAddress: maskIpAddress(device.ipAddress),
+    })),
+    preferences,
+  };
 }
 
 export async function revokeTrustedDevice(userId: string, deviceId: string) {
@@ -632,7 +677,7 @@ export async function listUserSessions(userId: string, currentSessionId?: string
     operatingSystem: s.operatingSystem,
     deviceType: s.deviceType,
     deviceModel: s.deviceModel,
-    ipAddress: s.ipAddress,
+    ipAddress: maskIpAddress(s.ipAddress),
     city: s.city,
     region: s.region,
     country: s.country,

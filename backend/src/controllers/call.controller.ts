@@ -41,7 +41,7 @@ export async function createCall(req: AuthenticatedRequest, res: Response) {
     title: z.string().trim().min(1).max(120).default("Vidora meeting"),
     description: z.string().trim().max(1000).optional(),
     type: z.enum(["ONE_TO_ONE", "GROUP"]).default("GROUP"),
-    maxParticipants: z.number().int().min(2).max(100).default(50),
+    maxParticipants: z.number().int().min(2).max(100).optional(),
   }).safeParse(req.body ?? {});
 
   if (!input.success) {
@@ -209,9 +209,11 @@ export async function controlCall(req: AuthenticatedRequest, res: Response) {
 export async function leaveCall(req: AuthenticatedRequest, res: Response) {
   if (!req.userId) return void res.status(401).json({ success: false, message: "Authentication required." });
   const id = roomIdSchema.safeParse(req.params.roomId);
+  const body = z.object({ reason: z.string().trim().max(32).optional() }).safeParse(req.body ?? {});
   if (!id.success) return void res.status(400).json({ success: false, message: "Meeting code is invalid." });
   try {
-    res.json({ success: true, data: await leaveMeeting(req.userId, id.data) });
+    const reason = body.success ? body.data.reason : undefined;
+    res.json({ success: true, data: await leaveMeeting(req.userId, id.data, reason) });
   } catch (error) {
     fail(res, error);
   }
@@ -312,7 +314,16 @@ export async function downloadCallFile(req: AuthenticatedRequest, res: Response)
     res.setHeader("Content-Type", fileInfo.mimeType || "application/octet-stream");
     res.setHeader("Content-Length", fileInfo.fileSize);
     res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(fileInfo.fileName)}"`);
-    fs.createReadStream(fileInfo.filePath).pipe(res);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const stream = fs.createReadStream(fileInfo.filePath);
+    stream.on("error", (streamErr) => {
+      if (!res.headersSent) {
+        fail(res, new CallError("File content is unavailable on the server.", 404));
+      } else {
+        res.destroy(streamErr);
+      }
+    });
+    stream.pipe(res);
   } catch (error) {
     fail(res, error);
   }

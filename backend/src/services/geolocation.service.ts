@@ -162,6 +162,25 @@ export function getEquivalentIpRepresentations(ipAddress?: string | null): strin
   return [...representations];
 }
 
+export function maskIpAddress(ipAddress?: string | null): string | null {
+  const canonical = normalizeIpAddress(ipAddress);
+  if (!canonical) return null;
+  if (net.isIPv4(canonical)) {
+    const parts = canonical.split(".");
+    return `${parts[0]}.${parts[1]}.${parts[2]}.*`;
+  }
+  if (canonical === "::" || canonical === "::1") {
+    return "::*";
+  }
+  const hextets = parseIpv6ToHextets(canonical);
+  if (!hextets) return null;
+  const prefix = hextets.slice(0, 3).map((part) => part.toString(16));
+  while (prefix.length > 2 && prefix[prefix.length - 1] === "0") {
+    prefix.pop();
+  }
+  return `${prefix.join(":")}::*`;
+}
+
 export function isPrivateOrLocalIp(ip: string | undefined | null): boolean {
   const normalized = normalizeIpAddress(ip);
   if (!normalized) return true;

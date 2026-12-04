@@ -187,7 +187,7 @@ export async function streamLessonVideo(req: AuthenticatedRequest, res: Response
   const quality = typeof req.query?.quality === "string" ? req.query.quality : undefined;
   try {
     const { upstream, title } = await getAuthorizedLessonStream(token, req.get("range"), quality);
-    res.status(upstream.status === 206 ? 206 : 200);
+    res.status(upstream.status === 206 || upstream.status === 416 ? upstream.status : 200);
     const rawType = upstream.headers.get("content-type") ?? "video/mp4";
     const contentType = rawType.toLowerCase().includes("video/mp4") ? "video/mp4" : rawType;
     res.setHeader("Content-Type", contentType);

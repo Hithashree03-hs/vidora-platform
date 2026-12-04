@@ -1,19 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "../services/api";
 import { formatISTDateTime } from "../services/dateTimeFormat";
 
 export type DownloadStatus = "AUTHORIZED" | "STREAMING" | "COMPLETED" | "FAILED" | "EXPIRED";
 
+const DOWNLOAD_AUTH_WINDOW_MS = 5 * 60_000;
+const IN_PROGRESS_POLL_MS = 1_000;
+const MAX_IN_PROGRESS_POLLS = 25;
+
 export function formatDownloadStatus(status: unknown, createdAt?: string): string {
   switch (status) {
     case "AUTHORIZED":
-      return createdAt && Date.now() - new Date(createdAt).getTime() > 5 * 60_000 ? "Link expired" : "Ready to download";
+      return createdAt && Date.now() - new Date(createdAt).getTime() > DOWNLOAD_AUTH_WINDOW_MS ? "Link expired" : "Ready to download";
     case "STREAMING": return "Downloading";
     case "COMPLETED": return "Completed";
     case "FAILED": return "Failed";
     case "EXPIRED": return "Link expired";
     default: return "Status unavailable";
   }
+}
+
+export function hasPendingDownloadStatus(records: ReadonlyArray<{ status: unknown; createdAt?: string }>, now = Date.now()): boolean {
+  return records.some((record) => {
+    if (record.status === "STREAMING") return true;
+    if (record.status !== "AUTHORIZED") return false;
+    if (!record.createdAt) return true;
+    return now - new Date(record.createdAt).getTime() <= DOWNLOAD_AUTH_WINDOW_MS;
+  });
 }
 
 type DownloadRecord = {
@@ -25,30 +38,55 @@ type DownloadRecord = {
   lesson: { id: string; title: string; course: { title: string; thumbnail: string | null } };
 };
 
-export default function DownloadHistory({ token }: { token: string }) {
+export default function DownloadHistory({ token, refreshKey = 0 }: { token: string; refreshKey?: number }) {
   const [records, setRecords] = useState<DownloadRecord[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadMoreError, setLoadMoreError] = useState("");
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const loadedTokenRef = useRef<string>("");
+
   useEffect(() => {
     let active = true;
-    setRecords([]);
+    let pollTimer: number | undefined;
+    let polls = 0;
+    const isAccountSwitch = loadedTokenRef.current !== token;
+    loadedTokenRef.current = token;
+    if (isAccountSwitch) {
+      setRecords([]);
+      setNextCursor(null);
+    }
     setError("");
-    setNextCursor(null);
     setLoading(true);
-    void apiFetch("/downloads/history?limit=50", token)
-      .then((response) => {
+
+    const fetchPage = async () => {
+      try {
+        const response = await apiFetch("/downloads/history?limit=50", token);
         if (!active) return;
         const page = (response as { data: { items: DownloadRecord[]; nextCursor: string | null } }).data;
         setRecords(page.items);
         setNextCursor(page.nextCursor);
-      })
-      .catch((cause: unknown) => { if (active) setError(cause instanceof Error ? cause.message : "Unable to load download history."); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [token]);
+        setError("");
+        if (hasPendingDownloadStatus(page.items) && polls < MAX_IN_PROGRESS_POLLS) {
+          polls += 1;
+          pollTimer = window.setTimeout(() => {
+            if (active) void fetchPage();
+          }, IN_PROGRESS_POLL_MS);
+        }
+      } catch (cause: unknown) {
+        if (active) setError(cause instanceof Error ? cause.message : "Unable to load download history.");
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    void fetchPage();
+    return () => {
+      active = false;
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+    };
+  }, [token, refreshKey]);
 
   const loadMore = async () => {
     if (!nextCursor || loadingMore) return;

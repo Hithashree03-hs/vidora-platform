@@ -211,6 +211,42 @@ export async function sendSubscriptionReceipt(input: {
   }
 }
 
+export async function sendSubscriptionLifecycleNotification(input: {
+  email: string;
+  name: string;
+  plan: string;
+  event: "CANCELLED" | "EXPIRED";
+  expiresAt: Date;
+}) {
+  if (!isEmailDeliveryConfigured()) return { sent: false, reason: "EMAIL_NOT_CONFIGURED" } as const;
+  const date = input.expiresAt.toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "long" });
+  const subject = input.event === "CANCELLED"
+    ? `Vidora ${input.plan} subscription cancellation confirmed`
+    : `Vidora ${input.plan} subscription has ended`;
+  const text = input.event === "CANCELLED"
+    ? [
+        `Hello ${input.name},`,
+        `Auto-renewal is off for your Vidora ${input.plan} subscription.`,
+        `Your paid access remains active through ${date}.`,
+        `You can renew manually from your subscription page before access expires.`,
+        `Support: ${getSupportContact()}`,
+      ].join("\n")
+    : [
+        `Hello ${input.name},`,
+        `Your Vidora ${input.plan} subscription ended on ${date}.`,
+        `Your account now uses the Free plan. Your profile and learning history are still available.`,
+        `You can choose a paid plan again from your subscription page.`,
+        `Support: ${getSupportContact()}`,
+      ].join("\n");
+
+  try {
+    await deliverEmail({ to: input.email, subject, text });
+    return { sent: true } as const;
+  } catch {
+    return { sent: false, reason: "EMAIL_DELIVERY_FAILED" } as const;
+  }
+}
+
 export interface OtpEmailDeliveryResult {
   deliveredTo: string;
 }

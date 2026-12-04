@@ -238,7 +238,7 @@ export default function YouTubePlayer({
         <p className="vidora-player-recovery-msg">{playbackBlockedMessage}</p>
         <small>Your allowance refreshes at midnight IST.</small>
       </div>}
-      {countdown !== null && <div role="status" style={{ position: "absolute", top: 16, right: 16, background: "#111d", color: "white", padding: 12 }}>Next lesson in {countdown}s <button onClick={() => setCountdown(null)}>Cancel</button> <button onClick={() => { setCountdown(null); onNextRef.current?.(); }}>Play next</button></div>}
+      {countdown !== null && <div className="vidora-player-countdown" role="status" style={{ position: "absolute", top: 16, right: 16, background: "#111d", color: "white", padding: 12 }}>Next lesson in {countdown}s <button onClick={() => setCountdown(null)}>Cancel</button> <button onClick={() => { setCountdown(null); onNextRef.current?.(); }}>Play next</button></div>}
     </div>
   );
 }

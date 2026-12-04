@@ -31,6 +31,7 @@ import {
 import {
   exitCrossBrowserFullscreen,
   exitCrossBrowserPictureInPicture,
+  getPictureInPictureCapabilities,
   isCurrentlyFullscreen,
   isCurrentlyPictureInPicture,
   requestCrossBrowserFullscreen,
@@ -102,6 +103,8 @@ export default function VideoPlayer({
   const shell = useRef<HTMLDivElement>(null);
   const playbackRegistrationRef = useRef<ReturnType<typeof vidoraPlaybackCoordinator.register> | null>(null);
   const previousSourceRef = useRef(src);
+  const startAtRef = useRef(startAt);
+  startAtRef.current = startAt;
   const availableSubtitleTracks = useMemo(
     () => normalizeSubtitleTracks(subtitles, { url: captionUrl, language: captionLanguage }),
     [captionLanguage, captionUrl, subtitles],
@@ -127,9 +130,15 @@ export default function VideoPlayer({
     return hasAuto ? "auto" : availableQualities[0]?.id || "1080p";
   });
 
+  const [autoResolvedQualityId, setAutoResolvedQualityId] = useState<string | null>(null);
+
   const effectiveQualityOption = useMemo(() => {
+    if (selectedQuality === "auto" && autoResolvedQualityId) {
+      const override = availableQualities.find((q) => q.id === autoResolvedQualityId);
+      if (override) return override;
+    }
     return resolveEffectiveQuality(selectedQuality, availableQualities, false);
-  }, [selectedQuality, availableQualities]);
+  }, [selectedQuality, autoResolvedQualityId, availableQualities]);
 
   const [activeSrc, setActiveSrc] = useState(() => {
     return effectiveQualityOption ? effectiveQualityOption.src : src;
@@ -138,6 +147,19 @@ export default function VideoPlayer({
   activeSrcRef.current = activeSrc;
 
   const [qualityFallbackNotice, setQualityFallbackNotice] = useState<string | null>(null);
+  const [playerNotice, setPlayerNotice] = useState<string | null>(null);
+  const playerNoticeTimerRef = useRef<number | null>(null);
+
+  const showPlayerNotice = useCallback((message: string) => {
+    setPlayerNotice(message);
+    if (playerNoticeTimerRef.current !== null) {
+      window.clearTimeout(playerNoticeTimerRef.current);
+    }
+    playerNoticeTimerRef.current = window.setTimeout(() => {
+      setPlayerNotice(null);
+      playerNoticeTimerRef.current = null;
+    }, 4500);
+  }, []);
 
   const [hoverPreview, setHoverPreview] = useState<{
     time: number;
@@ -152,10 +174,13 @@ export default function VideoPlayer({
   const isQualitySwitchingRef = useRef<boolean>(false);
   const qualitySwitchRestoreTimeRef = useRef<number>(0);
   const qualitySwitchWasPlayingRef = useRef<boolean>(false);
+  const qualityRestorePendingSeekRef = useRef<boolean>(false);
+  const qualityRestoreTimerRef = useRef<number | null>(null);
   const previousWorkingQualityRef = useRef<string>(selectedQuality);
   const stallCountRef = useRef<number>(0);
 
   const [playing, setPlaying] = useState(false);
+  const [hasEnded, setHasEnded] = useState(false);
   const [muted, setMuted] = useState(initialAudioRef.current.muted);
   const [volume, setVolume] = useState(initialAudioRef.current.volume);
   const [speed, setSpeed] = useState<number>(1);
@@ -173,9 +198,20 @@ export default function VideoPlayer({
   const [showControls, setShowControls] = useState(true);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [selectedSubtitleLanguage, setSelectedSubtitleLanguage] = useState<string | null>(null);
+  const selectedSubtitleLanguageRef = useRef<string | null>(null);
+  selectedSubtitleLanguageRef.current = selectedSubtitleLanguage;
+  const failedSubtitleNoticesRef = useRef<Map<string, string>>(new Map());
   const [subtitleMenuOpen, setSubtitleMenuOpen] = useState(false);
+  const subtitleMenuOpenRef = useRef(false);
+  subtitleMenuOpenRef.current = subtitleMenuOpen;
+  const [subtitleErrorMessage, setSubtitleErrorMessage] = useState<string | null>(null);
   const [isBuffering, setIsBuffering] = useState(true);
   const [playbackError, setPlaybackError] = useState("");
+  const playbackBlockedMessageRef = useRef(playbackBlockedMessage);
+  playbackBlockedMessageRef.current = playbackBlockedMessage;
+  const [pipSupported, setPipSupported] = useState(() => (
+    typeof document !== "undefined" && Boolean(document.pictureInPictureEnabled)
+  ));
 
   useEffect(() => {
     if (!playbackBlockedMessage) return;
@@ -184,6 +220,7 @@ export default function VideoPlayer({
     setIsBuffering(false);
     setPlaybackError("");
     setCountdown(null);
+    setSubtitleMenuOpen(false);
   }, [playbackBlockedMessage]);
 
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== "undefined" ? navigator.onLine : true));
@@ -204,6 +241,7 @@ export default function VideoPlayer({
   const keyboardHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
   const singleTapTimerRef = useRef<number | null>(null);
   const lastTouchCoord = useRef<{ x: number; y: number; time: number } | null>(null);
+  const lastTouchEndTimeRef = useRef(0);
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
   const isInteractingWithControlsRef = useRef<boolean>(false);
 
@@ -293,7 +331,7 @@ export default function VideoPlayer({
     hideTimer.current = window.setTimeout(() => {
       const isFocused = Boolean(shell.current?.querySelector(".vidora-player-controls :focus"));
       const isInteracting = isInteractingWithControlsRef.current;
-      if (!video.current?.paused && !isFocused && !isInteracting) {
+      if (!video.current?.paused && !isFocused && !isInteracting && !subtitleMenuOpenRef.current) {
         setShowControls(false);
       }
     }, 3000);
@@ -426,8 +464,12 @@ export default function VideoPlayer({
           const downgradeOption = availableQualities.find((q) => q.id === targetDowngrade);
           if (downgradeOption) {
             isQualitySwitchingRef.current = true;
+            previousWorkingQualityRef.current = effectiveQualityOption?.id || selectedQuality;
             qualitySwitchRestoreTimeRef.current = element.currentTime || time;
+            qualityRestorePendingSeekRef.current = qualitySwitchRestoreTimeRef.current > 0;
             qualitySwitchWasPlayingRef.current = !element.paused;
+            setAutoResolvedQualityId(downgradeOption.id);
+            showPlayerNotice(`Switched quality to ${downgradeOption.label} for smooth playback.`);
             clearStallTimer();
             setActiveSrc(downgradeOption.src);
             return;
@@ -459,7 +501,7 @@ export default function VideoPlayer({
         triggerInterruptionRecovery(errorMessage);
       }, 6000);
     }
-  }, [availableQualities, clearStallTimer, effectiveQualityOption?.id, selectedQuality, time, triggerInterruptionRecovery]);
+  }, [availableQualities, clearStallTimer, effectiveQualityOption?.id, selectedQuality, showPlayerNotice, time, triggerInterruptionRecovery]);
 
   const handleManualRetry = useCallback(() => {
     if (playbackBlockedMessage) return;
@@ -501,18 +543,33 @@ export default function VideoPlayer({
     if (playbackBlockedMessage) return;
     const element = video.current;
     if (!element) return;
-    if (element.paused) {
+    if (element.paused || element.ended) {
+      if (element.ended) {
+        ended.current = false;
+        setHasEnded(false);
+      }
       try {
         await element.play();
         setPlaybackError("");
-      } catch {
+      } catch (err) {
+        const errName = err instanceof DOMException || err instanceof Error ? err.name : "";
+        if (errName === "AbortError") {
+          return;
+        }
+        if (errName === "NotAllowedError") {
+          setPlaying(false);
+          setIsBuffering(false);
+          setShowControls(true);
+          showPlayerNotice("Automatic playback was blocked by the browser. Press Play or tap the video to start.");
+          return;
+        }
         triggerInterruptionRecovery("Playback could not start. Check your connection or click Retry Playback.");
         setShowControls(true);
       }
     } else {
       element.pause();
     }
-  }, [playbackBlockedMessage, triggerInterruptionRecovery]);
+  }, [playbackBlockedMessage, showPlayerNotice, triggerInterruptionRecovery]);
 
   const fullscreen = useCallback(async () => {
     const element = video.current;
@@ -527,16 +584,22 @@ export default function VideoPlayer({
         await requestCrossBrowserFullscreen(element, container);
         setIsFullscreen(true);
       }
-      setPlaybackError("");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Fullscreen is not available in this browser or was blocked.";
-      setPlaybackError(msg);
+      showPlayerNotice(msg);
     }
-  }, []);
+  }, [showPlayerNotice]);
 
   const pictureInPicture = useCallback(async () => {
     const element = video.current;
     if (!element) return;
+
+    const caps = getPictureInPictureCapabilities(element);
+    setPipSupported(caps.supported);
+    if (!caps.supported && !isCurrentlyPictureInPicture(element)) {
+      showPlayerNotice("Picture-in-picture is not supported in this browser.");
+      return;
+    }
 
     try {
       if (isCurrentlyPictureInPicture(element)) {
@@ -546,12 +609,11 @@ export default function VideoPlayer({
         await requestCrossBrowserPictureInPicture(element);
         setIsPiP(true);
       }
-      setPlaybackError("");
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Picture-in-picture is not supported in this browser.";
-      setPlaybackError(msg);
+      const msg = err instanceof Error ? err.message : "Picture-in-picture is not available right now.";
+      showPlayerNotice(msg);
     }
-  }, []);
+  }, [showPlayerNotice]);
 
   // Synchronize fullscreen & PiP state with native browser events
   useEffect(() => {
@@ -599,26 +661,80 @@ export default function VideoPlayer({
     };
   }, []);
 
-  useEffect(() => () => {
-    if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
-    if (seekSaveTimer.current !== null) window.clearTimeout(seekSaveTimer.current);
-    if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
-    if (stallTimerRef.current !== null) window.clearTimeout(stallTimerRef.current);
-    if (seekFeedbackTimerRef.current !== null) window.clearTimeout(seekFeedbackTimerRef.current);
-    if (singleTapTimerRef.current !== null) window.clearTimeout(singleTapTimerRef.current);
+  useEffect(() => {
+    const flushActiveProgress = () => {
+      if (seekSaveTimer.current !== null) {
+        window.clearTimeout(seekSaveTimer.current);
+        seekSaveTimer.current = null;
+      }
+      const element = video.current;
+      if (element && hasStarted.current && !ended.current &&
+        (lastReportedTime.current === null || Math.abs(element.currentTime - lastReportedTime.current) >= 1)) {
+        submitProgress(element.currentTime, lastReportedTime.current === null);
+      }
+    };
 
-    const element = video.current;
-    if (element && hasStarted.current && !ended.current && lastReportedTime.current !== null &&
-      Math.abs(element.currentTime - lastReportedTime.current) >= 1) {
-      submitProgress(element.currentTime);
-    }
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        flushActiveProgress();
+      }
+    };
+
+    window.addEventListener("pagehide", flushActiveProgress);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener("pagehide", flushActiveProgress);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+
+      if (hideTimer.current !== null) window.clearTimeout(hideTimer.current);
+      if (seekSaveTimer.current !== null) window.clearTimeout(seekSaveTimer.current);
+      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+      if (stallTimerRef.current !== null) window.clearTimeout(stallTimerRef.current);
+      if (seekFeedbackTimerRef.current !== null) window.clearTimeout(seekFeedbackTimerRef.current);
+      if (singleTapTimerRef.current !== null) window.clearTimeout(singleTapTimerRef.current);
+      if (playerNoticeTimerRef.current !== null) window.clearTimeout(playerNoticeTimerRef.current);
+      if (qualityRestoreTimerRef.current !== null) window.clearTimeout(qualityRestoreTimerRef.current);
+
+      flushActiveProgress();
+    };
   }, [submitProgress]);
+
+  useEffect(() => {
+    const handlePointerRelease = () => {
+      if (isInteractingWithControlsRef.current) {
+        isInteractingWithControlsRef.current = false;
+        show();
+      }
+    };
+    const handlePointerDownOutsideMenu = (event: globalThis.PointerEvent) => {
+      if (!subtitleMenuOpenRef.current) return;
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest(".vidora-player-subtitles")) {
+        setSubtitleMenuOpen(false);
+      }
+    };
+
+    window.addEventListener("pointerup", handlePointerRelease);
+    window.addEventListener("pointercancel", handlePointerRelease);
+    document.addEventListener("pointerdown", handlePointerDownOutsideMenu);
+    return () => {
+      window.removeEventListener("pointerup", handlePointerRelease);
+      window.removeEventListener("pointercancel", handlePointerRelease);
+      document.removeEventListener("pointerdown", handlePointerDownOutsideMenu);
+    };
+  }, [show]);
+
+  useEffect(() => {
+    setPipSupported(getPictureInPictureCapabilities(video.current).supported);
+  }, [src]);
 
   // startAt is a resume point, not a source identity. Parent progress updates
   // change it while watching; only a source change should reset and reload media.
   useEffect(() => {
     if (!hasMediaSourceChanged(previousSourceRef.current, src)) return;
     previousSourceRef.current = src;
+    const resumePosition = startAtRef.current || 0;
 
     if (retryTimerRef.current !== null) {
       window.clearTimeout(retryTimerRef.current);
@@ -636,16 +752,34 @@ export default function VideoPlayer({
       window.clearTimeout(singleTapTimerRef.current);
       singleTapTimerRef.current = null;
     }
+    if (qualityRestoreTimerRef.current !== null) {
+      window.clearTimeout(qualityRestoreTimerRef.current);
+      qualityRestoreTimerRef.current = null;
+    }
 
     retryCountRef.current = 0;
+    stallCountRef.current = 0;
     setRetryAttempt(0);
     setIsRetrying(false);
     isRetryingRef.current = false;
     isRecoveringRef.current = false;
+    isQualitySwitchingRef.current = false;
+    qualityRestorePendingSeekRef.current = false;
     wasPlayingRef.current = false;
     mediaMetadataLoadedRef.current = false;
     isDataStarvedRef.current = false;
-    setActiveSrc(src);
+    failedSubtitleNoticesRef.current.clear();
+
+    const preferredQuality = defaultQuality && availableQualities.some((q) => q.id === defaultQuality)
+      ? defaultQuality
+      : availableQualities.some((q) => q.id === "auto")
+        ? "auto"
+        : availableQualities[0]?.id || "1080p";
+    const resolvedEffective = resolveEffectiveQuality(preferredQuality, availableQualities, false);
+    setAutoResolvedQualityId(null);
+    setSelectedQuality(preferredQuality);
+    previousWorkingQualityRef.current = preferredQuality;
+    setActiveSrc(resolvedEffective ? resolvedEffective.src : src);
 
     const element = video.current;
     setHoverPreview(null);
@@ -657,25 +791,42 @@ export default function VideoPlayer({
       }
     });
     thumbnailCacheRef.current.clear();
-    setTime(startAt || 0);
-    savedPositionRef.current = startAt || 0;
+    setTime(resumePosition);
+    savedPositionRef.current = resumePosition;
     durationRef.current = 0;
     isLiveRef.current = false;
     setDuration(0);
     setIsLive(false);
     setBuffered(0);
     setPlaying(false);
+    setHasEnded(false);
     setIsBuffering(true);
     setNetworkStatus("connecting");
     setPlaybackError("");
+    setQualityFallbackNotice(null);
+    setPlayerNotice(null);
+    setSubtitleErrorMessage(null);
+    setSubtitleMenuOpen(false);
     setCountdown(null);
     hasStarted.current = false;
     ended.current = false;
     lastReportedTime.current = null;
-    lastPeriodicTime.current = startAt || 0;
+    lastPeriodicTime.current = resumePosition;
 
     if (element) element.pause();
-  }, [src]);
+  }, [src, availableQualities, defaultQuality]);
+
+  useEffect(() => {
+    if (availableQualities.some((q) => q.id === selectedQuality)) return;
+    const fallbackQuality = availableQualities.some((q) => q.id === "auto")
+      ? "auto"
+      : availableQualities[0]?.id || "1080p";
+    const resolved = resolveEffectiveQuality(fallbackQuality, availableQualities, false);
+    setAutoResolvedQualityId(null);
+    setSelectedQuality(fallbackQuality);
+    previousWorkingQualityRef.current = fallbackQuality;
+    setActiveSrc(resolved ? resolved.src : src);
+  }, [availableQualities, selectedQuality, src]);
 
   useEffect(() => {
     const handleOffline = () => {
@@ -789,12 +940,18 @@ export default function VideoPlayer({
 
     const element = video.current;
     const currentPos = element ? element.currentTime : time;
-    const wasPlaying = element ? (!element.paused && !element.ended) : playing;
+    const wasPlaying = element ? (!element.paused && !element.ended && !playbackBlockedMessageRef.current) : (playing && !playbackBlockedMessageRef.current);
 
+    if (qualityRestoreTimerRef.current !== null) {
+      window.clearTimeout(qualityRestoreTimerRef.current);
+      qualityRestoreTimerRef.current = null;
+    }
     isQualitySwitchingRef.current = true;
     qualitySwitchRestoreTimeRef.current = currentPos;
+    qualityRestorePendingSeekRef.current = currentPos > 0;
     qualitySwitchWasPlayingRef.current = wasPlaying;
     previousWorkingQualityRef.current = selectedQuality;
+    setAutoResolvedQualityId(null);
     setQualityFallbackNotice(null);
 
     setSelectedQuality(newQualityId);
@@ -845,22 +1002,63 @@ export default function VideoPlayer({
     if (textTracks) {
       syncSubtitleTextTrackModes(textTracks, availableSubtitleTracks, selectedSubtitleLanguage);
     }
-  }, [availableSubtitleTracks, selectedSubtitleLanguage]);
+    const lang = selectedSubtitleLanguageRef.current;
+    if (lang && video.current) {
+      const key = lang.toLowerCase();
+      const matchedTrack = Array.from(video.current.querySelectorAll("track")).find(
+        (t) => t.srclang.toLowerCase() === key,
+      );
+      const cached = failedSubtitleNoticesRef.current.get(key);
+      if (cached || matchedTrack?.readyState === 3) {
+        const notice = cached || `Subtitles could not be loaded for ${matchedTrack?.label || lang}.`;
+        failedSubtitleNoticesRef.current.set(key, notice);
+        setSubtitleErrorMessage(notice);
+        showPlayerNotice(notice);
+      }
+    }
+  }, [availableSubtitleTracks, selectedSubtitleLanguage, showPlayerNotice]);
 
   useEffect(() => {
     applySubtitleSelection();
   }, [activeSrc, applySubtitleSelection]);
 
+  useEffect(() => {
+    const element = video.current;
+    if (!element) return;
+    const handleTrackError = (event: Event) => {
+      if (!(event.target instanceof HTMLTrackElement)) return;
+      const lang = (event.target.srclang || "").trim();
+      const key = lang.toLowerCase();
+      const label = event.target.label || lang || "selected language";
+      const notice = `Subtitles could not be loaded for ${label}.`;
+      if (key) failedSubtitleNoticesRef.current.set(key, notice);
+      setSubtitleErrorMessage(notice);
+      if (selectedSubtitleLanguageRef.current?.toLowerCase() === key) {
+        showPlayerNotice(notice);
+      }
+    };
+    element.addEventListener("error", handleTrackError, true);
+    return () => element.removeEventListener("error", handleTrackError, true);
+  }, [showPlayerNotice]);
+
   const selectSubtitleLanguage = useCallback((language: string | null) => {
     if (language && !availableSubtitleTracks.some((track) => track.language === language)) return;
     if (language) lastSelectedSubtitleLanguageRef.current = language;
+    const cachedNotice = language ? failedSubtitleNoticesRef.current.get(language.toLowerCase()) : null;
+    const matchedTrack = language && video.current
+      ? Array.from(video.current.querySelectorAll("track")).find((t) => t.srclang.toLowerCase() === language.toLowerCase())
+      : null;
+    const existingError = cachedNotice || (matchedTrack?.readyState === 3 ? `Subtitles could not be loaded for ${matchedTrack.label || language}.` : null);
+    setSubtitleErrorMessage(existingError);
+    if (existingError) showPlayerNotice(existingError);
     setSelectedSubtitleLanguage(language);
     setSubtitleMenuOpen(false);
     show();
-  }, [availableSubtitleTracks, show]);
+  }, [availableSubtitleTracks, show, showPlayerNotice]);
 
   const toggleCaptions = useCallback(() => {
     if (!availableSubtitleTracks.length) return;
+    setSubtitleErrorMessage(null);
     if (activeSubtitleTrack) {
       setSelectedSubtitleLanguage(null);
       return;
@@ -872,6 +1070,13 @@ export default function VideoPlayer({
   }, [activeSubtitleTrack, availableSubtitleTracks]);
 
   keyboardHandlerRef.current = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && subtitleMenuOpenRef.current) {
+      setSubtitleMenuOpen(false);
+      event.preventDefault();
+      show();
+      return;
+    }
+
     const isInsidePlayer = Boolean(shell.current?.contains(document.activeElement));
     const isBodyActive = document.activeElement === document.body || document.activeElement === null;
     const isPlayerFocused = isInsidePlayer || isBodyActive;
@@ -896,13 +1101,19 @@ export default function VideoPlayer({
 
     let handled = true;
     if (event.code === "Space") void togglePlay();
-    else if (event.key === "ArrowUp") setVolume((current) => Math.min(1, Math.round((current + 0.05) * 100) / 100));
+    else if (event.key === "ArrowUp") {
+      setVolume((current) => Math.min(1, Math.round((current + 0.05) * 100) / 100));
+      setMuted(false);
+    }
     else if (event.key === "ArrowDown") setVolume((current) => Math.max(0, Math.round((current - 0.05) * 100) / 100));
     else if (event.key.toLowerCase() === "m") setMuted((current) => !current);
     else if (event.key.toLowerCase() === "f") void fullscreen();
     else if (event.key.toLowerCase() === "p") void pictureInPicture();
     else if (event.key.toLowerCase() === "t") setTheater((current) => !current);
-    else if (event.key.toLowerCase() === "c" && availableSubtitleTracks.length > 0) toggleCaptions();
+    else if (event.key.toLowerCase() === "c") {
+      if (availableSubtitleTracks.length > 0) toggleCaptions();
+      else showPlayerNotice("No subtitles available for this lesson.");
+    }
     else if (event.key === "[") setPlaybackSpeed(getPlaybackSpeedAfterShortcut(speed, -1));
     else if (event.key === "]") setPlaybackSpeed(getPlaybackSpeedAfterShortcut(speed, 1));
     else if (event.key.toLowerCase() === "n" && event.shiftKey && onPreviousRef.current && !isPreviousDisabledRef.current && !event.repeat) {
@@ -936,6 +1147,7 @@ export default function VideoPlayer({
   };
 
   const handleTouchEnd = (event: TouchEvent<HTMLDivElement>) => {
+    lastTouchEndTimeRef.current = Date.now();
     const target = event.target as HTMLElement | null;
     if (target?.closest(".vidora-player-controls") || target?.closest("button, input, select, a")) {
       isInteractingWithControlsRef.current = false;
@@ -1011,7 +1223,7 @@ export default function VideoPlayer({
       onTouchEnd={handleTouchEnd}
       onBlur={show}
       onMouseLeave={() => {
-        if (playing && !shell.current?.querySelector(".vidora-player-controls :focus")) {
+        if (playing && !subtitleMenuOpenRef.current && !isInteractingWithControlsRef.current && !shell.current?.querySelector(".vidora-player-controls :focus")) {
           setShowControls(false);
         }
       }}
@@ -1022,6 +1234,12 @@ export default function VideoPlayer({
         crossOrigin="anonymous"
         playsInline
         preload="metadata"
+        onClick={() => {
+          if (Date.now() - lastTouchEndTimeRef.current < 500) return;
+          if (playbackBlockedMessageRef.current) return;
+          void togglePlay();
+          show();
+        }}
         onLoadStart={() => {
           clearStallTimer();
           isDataStarvedRef.current = false;
@@ -1031,22 +1249,28 @@ export default function VideoPlayer({
           }
         }}
         onPlay={(event) => {
+          if (playbackBlockedMessageRef.current) {
+            event.currentTarget.pause();
+            return;
+          }
           playbackRegistrationRef.current?.claimPlayback();
           const position = event.currentTarget.currentTime;
           hasStarted.current = true;
           ended.current = false;
+          setHasEnded(false);
           lastPeriodicTime.current = position;
-          if (duration > 0 && position > 0) {
+          if (durationRef.current > 0) {
             submitProgress(position, true);
           }
           setPlaying(true);
           setCountdown(null);
           show();
         }}
-        onPlaying={() => {
+        onPlaying={(event) => {
           stallCountRef.current = 0;
           isDataStarvedRef.current = false;
           setIsBuffering(false);
+          setHasEnded(false);
           setNetworkStatus("playing");
           setPlaybackError("");
           setRetryAttempt(0);
@@ -1055,13 +1279,21 @@ export default function VideoPlayer({
           setIsRetrying(false);
           isRecoveringRef.current = false;
           clearStallTimer();
+          if (hasStarted.current && !ended.current && !isQualitySwitchingRef.current &&
+            lastReportedTime.current === null && durationRef.current > 0) {
+            submitProgress(event.currentTarget.currentTime, true);
+          }
         }}
         onPause={(event) => {
           clearStallTimer();
           setPlaying(false);
           setIsBuffering(false);
-          if (networkStatus === "playing") {
-            setNetworkStatus("paused");
+          if (!ended.current) {
+            setNetworkStatus((current) => (
+              current === "playing" || current === "connecting" || current === "buffering"
+                ? "paused"
+                : current
+            ));
           }
           setShowControls(true);
           if (!ended.current && !isQualitySwitchingRef.current) submitProgress(event.currentTarget.currentTime);
@@ -1075,29 +1307,44 @@ export default function VideoPlayer({
           element.playbackRate = speed;
           mediaMetadataLoadedRef.current = true;
           syncMediaDuration(element);
+          setPipSupported(getPictureInPictureCapabilities(element).supported);
           const finiteDuration = durationRef.current > 0 ? durationRef.current : null;
           setResolution(getPlaybackResolutionLabel(element.videoWidth, element.videoHeight));
 
           if (isQualitySwitchingRef.current) {
             const restoreTime = qualitySwitchRestoreTimeRef.current;
             if (Number.isFinite(restoreTime) && restoreTime > 0) {
+              qualityRestorePendingSeekRef.current = true;
               try {
                 element.currentTime = Math.min(restoreTime, (finiteDuration || restoreTime));
                 setTime(element.currentTime);
                 lastPeriodicTime.current = element.currentTime;
                 lastReportedTime.current = element.currentTime;
               } catch {
-                // ignore
+                qualityRestorePendingSeekRef.current = false;
               }
+            } else {
+              qualityRestorePendingSeekRef.current = false;
             }
-            if (qualitySwitchWasPlayingRef.current && (typeof navigator === "undefined" || navigator.onLine)) {
+            if (qualitySwitchWasPlayingRef.current && !playbackBlockedMessageRef.current && (typeof navigator === "undefined" || navigator.onLine)) {
               void element.play().catch(() => undefined);
             }
-            isQualitySwitchingRef.current = false;
+            if (qualityRestoreTimerRef.current !== null) {
+              window.clearTimeout(qualityRestoreTimerRef.current);
+            }
+            if (qualityRestorePendingSeekRef.current) {
+              qualityRestoreTimerRef.current = window.setTimeout(() => {
+                qualityRestoreTimerRef.current = null;
+                qualityRestorePendingSeekRef.current = false;
+                isQualitySwitchingRef.current = false;
+              }, 1200);
+            } else {
+              isQualitySwitchingRef.current = false;
+            }
             return;
           }
 
-          const targetSeekTime = isRecoveringRef.current ? savedPositionRef.current : startAt;
+          const targetSeekTime = isRecoveringRef.current ? savedPositionRef.current : startAtRef.current;
 
           if (finiteDuration !== null && shouldSeekToSavedPosition(targetSeekTime, finiteDuration, completed)) {
             try {
@@ -1119,12 +1366,16 @@ export default function VideoPlayer({
             }
           }
 
+          if (hasStarted.current && !ended.current && lastReportedTime.current === null && finiteDuration !== null) {
+            submitProgress(element.currentTime, true);
+          }
+
           if (isRecoveringRef.current) {
             isRecoveringRef.current = false;
             setIsRetrying(false);
             isRetryingRef.current = false;
             setPlaybackError("");
-            if (wasPlayingRef.current && (typeof navigator === "undefined" || navigator.onLine)) {
+            if (wasPlayingRef.current && !playbackBlockedMessageRef.current && (typeof navigator === "undefined" || navigator.onLine)) {
               void element.play().catch(() => undefined);
             }
           }
@@ -1152,6 +1403,7 @@ export default function VideoPlayer({
           if (!element.paused && !element.seeking && element.readyState >= 3) {
             clearStallTimer();
             setPlaying(true);
+            setHasEnded(false);
             setIsBuffering(false);
             setNetworkStatus("playing");
           }
@@ -1164,8 +1416,23 @@ export default function VideoPlayer({
           if (seekSaveTimer.current !== null) window.clearTimeout(seekSaveTimer.current);
         }}
         onSeeked={(event) => {
-          if (isQualitySwitchingRef.current) return;
           const position = event.currentTarget.currentTime;
+          if (qualityRestorePendingSeekRef.current || isQualitySwitchingRef.current) {
+            qualityRestorePendingSeekRef.current = false;
+            isQualitySwitchingRef.current = false;
+            if (qualityRestoreTimerRef.current !== null) {
+              window.clearTimeout(qualityRestoreTimerRef.current);
+              qualityRestoreTimerRef.current = null;
+            }
+            lastPeriodicTime.current = position;
+            lastReportedTime.current = position;
+            return;
+          }
+          if (durationRef.current > 0 && position < durationRef.current - 0.5) {
+            ended.current = false;
+            setHasEnded(false);
+          }
+          setTime(position);
           lastPeriodicTime.current = position;
           seekSaveTimer.current = window.setTimeout(() => {
             seekSaveTimer.current = null;
@@ -1181,7 +1448,11 @@ export default function VideoPlayer({
         onEnded={(event) => {
           if (isQualitySwitchingRef.current) return;
           ended.current = true;
+          setHasEnded(true);
+          setPlaying(false);
           setIsBuffering(false);
+          setNetworkStatus("paused");
+          setShowControls(true);
           if (seekSaveTimer.current !== null) {
             window.clearTimeout(seekSaveTimer.current);
             seekSaveTimer.current = null;
@@ -1205,6 +1476,7 @@ export default function VideoPlayer({
             if (fallbackOption && fallbackOption.id !== selectedQuality) {
               setQualityFallbackNotice(`Rendition ${selectedQuality} unavailable. Restoring ${fallbackOption.label}…`);
               isQualitySwitchingRef.current = true;
+              setAutoResolvedQualityId(null);
               setSelectedQuality(fallbackOption.id);
               setActiveSrc(fallbackOption.src);
               return;
@@ -1233,15 +1505,24 @@ export default function VideoPlayer({
             srcLang={track.language}
             label={track.label}
             onLoad={applySubtitleSelection}
+            onError={() => {
+              const notice = `Subtitles could not be loaded for ${track.label}.`;
+              setSubtitleErrorMessage(notice);
+              if (selectedSubtitleLanguage?.toLowerCase() === track.language.toLowerCase()) {
+                showPlayerNotice(notice);
+              }
+            }}
           />
         ))}
       </video>
 
       {/* Screen-reader accessible live status announcement */}
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {getPlaybackStatusDisplay(
-          networkStatus === "connecting" && playing && !isBuffering ? "playing" : networkStatus,
-        )}
+        {hasEnded
+          ? "Ended."
+          : getPlaybackStatusDisplay(
+              networkStatus === "connecting" && playing && !isBuffering ? "playing" : networkStatus,
+            )}
       </div>
 
       {/* Touch Seek Visual Feedback Indicator */}
@@ -1296,7 +1577,7 @@ export default function VideoPlayer({
       )}
 
       {countdown !== null && (
-        <div role="status" style={{ position: "absolute", top: 16, right: 16, background: "#111d", padding: 12 }}>
+        <div className="vidora-player-countdown" role="status" style={{ position: "absolute", top: 16, right: 16, background: "#111d", padding: 12 }}>
           Next lesson in {countdown}s{" "}
           <button type="button" onClick={() => setCountdown(null)}>Cancel</button>{" "}
           <button type="button" onClick={() => { setCountdown(null); onNextRef.current?.(); }}>Play next</button>
@@ -1318,21 +1599,23 @@ export default function VideoPlayer({
           <div className="vidora-player-info">
             {title} · Quality: {getDisplayQualityLabel(selectedQuality, effectiveQualityOption)}{" "}
             {resolution !== "unavailable" ? `(${resolution})` : ""}{" "}
-            {getPlaybackStateLabel({
-              playbackError: Boolean(playbackError),
-              isBuffering,
-              resolution,
-              duration,
-              playing,
-              isOnline,
-              networkStatus,
-              retryAttempt,
-            })}
+            {hasEnded
+              ? "· Ended"
+              : getPlaybackStateLabel({
+                  playbackError: Boolean(playbackError),
+                  isBuffering,
+                  resolution,
+                  duration,
+                  playing,
+                  isOnline,
+                  networkStatus,
+                  retryAttempt,
+                })}
           </div>
 
-          {qualityFallbackNotice && (
+          {(qualityFallbackNotice || playerNotice) && (
             <div className="vidora-player-quality-notice" role="status" aria-live="polite">
-              {qualityFallbackNotice}
+              {playerNotice || qualityFallbackNotice}
             </div>
           )}
 
@@ -1516,6 +1799,9 @@ export default function VideoPlayer({
                   {availableSubtitleTracks.length === 0 && (
                     <p role="status">No subtitles available</p>
                   )}
+                  {subtitleErrorMessage && (
+                    <p role="status">{subtitleErrorMessage}</p>
+                  )}
                 </div>
               )}
             </div>
@@ -1531,6 +1817,7 @@ export default function VideoPlayer({
               type="button"
               aria-label={isPiP ? "Exit picture-in-picture" : "Enter picture-in-picture"}
               aria-pressed={isPiP}
+              title={!pipSupported && !isPiP ? "Picture-in-picture is not supported in this browser" : "Picture-in-picture"}
               onClick={() => void pictureInPicture()}
             >
               {isPiP ? "Exit PiP" : "PiP"}

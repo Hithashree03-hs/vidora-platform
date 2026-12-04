@@ -82,9 +82,14 @@ export function mapLiveKitQuality(quality: number | string): "excellent" | "good
   return "good";
 }
 
-export function dispatchUnloadBeacon(meetingId: string, token: string): boolean {
+export function dispatchUnloadBeacon(
+  meetingId: string,
+  token: string,
+  apiBaseUrl: string | undefined = import.meta.env?.VITE_API_BASE_URL,
+): boolean {
   if (!meetingId || typeof window === "undefined") return false;
-  const endpoint = `/api/v1/calls/${encodeURIComponent(meetingId)}/leave`;
+  const configuredBase = apiBaseUrl?.trim().replace(/\/+$/u, "");
+  const endpoint = `${configuredBase || "/api/v1"}/calls/${encodeURIComponent(meetingId)}/leave`;
   try {
     if (typeof window.fetch === "function") {
       void window.fetch(endpoint, {

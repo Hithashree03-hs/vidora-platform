@@ -8,6 +8,7 @@ import {
   type CommentTranslationLanguage,
 } from "../services/commentLanguages";
 import { normalizeCommentLanguage, resolveSubmittedCommentLanguage } from "./comments/commentLanguage";
+import { loadTurnstileWidget } from "./comments/commentCaptcha";
 import {
   canInteractWithComment,
   extractMentionQueryAtCursor,
@@ -20,7 +21,9 @@ import { COMMENT_EMOJIS, insertTextAtSelection } from "./comments/commentCompose
 import {
   computeOptimisticReaction,
   formatReactionAriaLabel,
+  getReportReasonLabel,
   isUserModerator,
+  type ReportReason,
   shouldShowReportButton,
 } from "./comments/commentReactions";
 
@@ -45,12 +48,12 @@ type LessonComment = {
 
 type Report = {
   id: string;
-  reason: string;
+  reason: ReportReason;
   details: string | null;
   status: string;
   createdAt: string;
-  reporter: { name: string; username: string };
-  comment: { id: string; content: string; lesson: { id: string; title: string; course: { id: string; title: string } } | null };
+  reporter: { username: string };
+  comment: { id: string; content: string; parentId: string | null; lesson: { id: string; title: string; course: { id: string; title: string } } | null };
 };
 
 type CommentHistory = {
@@ -70,20 +73,11 @@ type MentionUser = {
   isModerator?: boolean;
 };
 
-declare global {
-  interface Window {
-    turnstile?: {
-      render: (element: HTMLElement, options: { sitekey: string; callback: (token: string) => void; "expired-callback"?: () => void }) => string;
-      remove: (widgetId: string) => void;
-      reset: (widgetId: string) => void;
-    };
-  }
-}
-
 // ─── Accessible Report Modal ────────────────────────────────────────────────
 
 interface ReportModalProps {
   commentId: string;
+  targetType: "comment" | "reply";
   onClose: () => void;
   onSuccess: (commentId: string) => void;
   token: string;
@@ -92,6 +86,7 @@ interface ReportModalProps {
 
 export function ReportModal({
   commentId,
+  targetType,
   onClose,
   onSuccess,
   token,
@@ -105,6 +100,7 @@ export function ReportModal({
   const firstFocusRef = useRef<HTMLSelectElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
   const submitBtnRef = useRef<HTMLButtonElement>(null);
+  const submitInFlightRef = useRef(false);
 
   // Focus initial element on open
   useEffect(() => {
@@ -159,6 +155,8 @@ export function ReportModal({
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (submitInFlightRef.current) return;
+    submitInFlightRef.current = true;
     setBusy(true);
     setError("");
     try {
@@ -172,6 +170,7 @@ export function ReportModal({
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to report comment.");
     } finally {
+      submitInFlightRef.current = false;
       setBusy(false);
     }
   };
@@ -220,7 +219,7 @@ export function ReportModal({
         }}
       >
         <h2 id={labelId} style={{ margin: 0, fontSize: "1.2rem", fontWeight: 600 }}>
-          Report comment
+          Report {targetType}
         </h2>
         {error && (
           <p role="alert" style={{ color: "var(--error, #ef4444)", margin: 0, fontSize: 14 }}>
@@ -229,11 +228,12 @@ export function ReportModal({
         )}
         <form onSubmit={(event) => void handleSubmit(event)} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <label htmlFor={`report-reason-select-${commentId}`} style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 500 }}>
-            Why are you reporting this comment?
+            Why are you reporting this {targetType}?
             <select
               id={`report-reason-select-${commentId}`}
               ref={firstFocusRef}
               value={reason}
+              required
               onChange={(event) => setReason(event.target.value)}
               disabled={busy}
               style={{
@@ -247,14 +247,17 @@ export function ReportModal({
               }}
             >
               <option value="SPAM">Spam</option>
-              <option value="HARASSMENT">Harassment</option>
-              <option value="OFFENSIVE">Offensive content</option>
+              <option value="HARASSMENT">Harassment or bullying</option>
+              <option value="HATE_SPEECH">Hate speech</option>
+              <option value="OFFENSIVE">Inappropriate or abusive content</option>
+              <option value="IMPERSONATION">Impersonation</option>
+              <option value="MISINFORMATION">Misinformation</option>
               <option value="OTHER">Other</option>
             </select>
           </label>
 
           <label htmlFor={`report-details-textarea-${commentId}`} style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 500 }}>
-            Details (optional)
+            {reason === "OTHER" ? "Explain why you are reporting this content (optional)" : "Additional details (optional)"}
             <textarea
               id={`report-details-textarea-${commentId}`}
               value={details}
@@ -680,27 +683,19 @@ export default function LessonComments({
 
   useEffect(() => {
     if (!captchaRequired || !captchaSiteKey || captchaMode === "local" || !captchaElement.current) return;
-    const mount = () => {
-      if (!window.turnstile || !captchaElement.current || captchaWidget.current) return;
-      captchaWidget.current = window.turnstile.render(captchaElement.current, {
-        sitekey: captchaSiteKey,
-        callback: setCaptchaToken,
-        "expired-callback": () => setCaptchaToken(""),
-      });
-    };
-    let script = document.querySelector<HTMLScriptElement>('script[data-turnstile="true"]');
-    if (!script) {
-      script = document.createElement("script");
-      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-      script.async = true;
-      script.dataset.turnstile = "true";
-      script.addEventListener("load", mount, { once: true });
-      document.head.appendChild(script);
-    } else mount();
-    return () => {
-      if (captchaWidget.current && window.turnstile) window.turnstile.remove(captchaWidget.current);
-      captchaWidget.current = null;
-    };
+    return loadTurnstileWidget({
+      browserWindow: window,
+      browserDocument: document,
+      container: captchaElement.current,
+      siteKey: captchaSiteKey,
+      onToken: setCaptchaToken,
+      onExpired: () => setCaptchaToken(""),
+      onWidget: (widgetId) => { captchaWidget.current = widgetId; },
+      onUnavailable: () => {
+        setCaptchaToken("");
+        setCaptchaMode("local");
+      },
+    });
   }, [captchaRequired, captchaMode, captchaSiteKey]);
 
   useEffect(() => {
@@ -1438,7 +1433,7 @@ export default function LessonComments({
                 ref={reportTriggerRef}
                 type="button"
                 className="comment-report-button"
-                aria-label={`Report comment by ${comment.user.name}`}
+                aria-label={`Report ${comment.parentId ? "reply" : "comment"} by ${comment.user.name}`}
                 style={{ minHeight: 44 }}
                 onClick={() => setReportingCommentId(comment.id)}
               >
@@ -1848,8 +1843,9 @@ export default function LessonComments({
                       fontWeight: 600,
                     }}
                   >
-                    {reportItem.reason}
+                    {getReportReasonLabel(reportItem.reason)}
                   </span>
+                  <span className="comment-report-target-type">{reportItem.comment.parentId ? "Reply" : "Comment"}</span>
                   <small style={{ color: "var(--muted)" }}>Reported by @{reportItem.reporter.username}</small>
                   <small style={{ color: "var(--muted)" }}>
                     {reportItem.comment.lesson ? `in: ${reportItem.comment.lesson.course.title} / ${reportItem.comment.lesson.title}` : ""}
@@ -1876,7 +1872,7 @@ export default function LessonComments({
                 >
                   {reportItem.comment.content}
                 </blockquote>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                   <button
                     type="button"
                     style={{ minHeight: 40 }}
@@ -1911,6 +1907,7 @@ export default function LessonComments({
       {reportingCommentId && (
         <ReportModal
           commentId={reportingCommentId}
+          targetType={comments.find(({ id }) => id === reportingCommentId)?.parentId ? "reply" : "comment"}
           token={token}
           triggerRef={getReportTriggerRef(reportingCommentId)}
           onClose={() => setReportingCommentId(null)}

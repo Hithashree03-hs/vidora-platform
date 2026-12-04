@@ -3,7 +3,7 @@ import prisma from "../config/prisma.js";
 import { detectLanguage, isScriptMismatch } from "./language-detector.service.js";
 import { CommentCaptchaStorageError, verifyCommentCaptchaChallenge } from "./comment-captcha.service.js";
 import { isWellFormedBcp47Tag } from "./comment-language.js";
-import { inspectCommentContent } from "./commentSafety.js";
+import { areDuplicateOrNearDuplicateComments, inspectCommentContent } from "./commentSafety.js";
 import { getActiveProviderIdentity, isSupportedTranslationLanguage, translateCommentText } from "./translation.service.js";
 import {
   processNotificationOutbox,
@@ -77,10 +77,6 @@ function validateCommentContent(content: string): string {
     throw new CommentAccessError("Comment blocked by the safety filter. Remove abusive terms, links, or repeated symbols.", 400);
   }
   return normalized;
-}
-
-function normalizeForDuplicateCheck(content: string) {
-  return content.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/gu, " ");
 }
 
 const MENTION_USERNAME_REGEX = /(?<![\p{L}\p{N}_])@([\p{L}\p{N}_]{2,32})/gu;
@@ -476,7 +472,7 @@ export async function createLessonComment(
     orderBy: { createdAt: "desc" },
     take: 100,
   });
-  if (duplicate.some((item) => normalizeForDuplicateCheck(item.content) === normalizeForDuplicateCheck(normalized))) {
+  if (duplicate.some((item) => areDuplicateOrNearDuplicateComments(item.content, normalized))) {
     throw new CommentAccessError("This comment was already posted recently.", 409);
   }
   let resolvedParentId: string | undefined = undefined;
@@ -504,7 +500,7 @@ export async function createLessonComment(
       orderBy: { createdAt: "desc" },
       take: 100,
     });
-    if (concurrentDuplicates.some((item) => normalizeForDuplicateCheck(item.content) === normalizeForDuplicateCheck(normalized))) {
+    if (concurrentDuplicates.some((item) => areDuplicateOrNearDuplicateComments(item.content, normalized))) {
       throw new CommentAccessError("This comment was already posted recently.", 409);
     }
     const inspection = inspectCommentContent(normalized);
@@ -722,8 +718,8 @@ export async function listCommentReports(userId: string, filter: CommentModerati
       ...(filter.courseId ? { comment: { lesson: { is: { courseId: filter.courseId } } } } : {}),
     },
     include: {
-      reporter: { select: { id: true, name: true, username: true, email: true } },
-      comment: { select: { id: true, content: true, status: true, lesson: { select: { id: true, title: true, course: { select: { id: true, title: true } } } } } },
+      reporter: { select: { username: true } },
+      comment: { select: { id: true, content: true, status: true, parentId: true, lesson: { select: { id: true, title: true, course: { select: { id: true, title: true } } } } } },
     },
     orderBy: { createdAt: "asc" },
     take: 200,

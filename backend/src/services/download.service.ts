@@ -6,22 +6,19 @@ import prisma from "../config/prisma.js";
 import { getAllowedVideoHosts, inspectDownloadableLessonUrl } from "./lesson-media-config.service.js";
 import { getLocalVideoPathForLesson, createLocalFileStreamResponse } from "./local-video-stream.service.js";
 import { hasCurrentPaidSubscriptionAccess } from "./subscription-access.js";
+import { getPlanRank, PLAN_CATALOG, type PlanCatalogKey } from "./plan-catalog.js";
 
 type DownloadDb = typeof prisma | Prisma.TransactionClient;
 
-export const DAILY_DOWNLOAD_LIMITS = {
-  FREE: 1,
-  BRONZE: 5,
-  SILVER: 15,
-  GOLD: Infinity,
-} as const;
+type Plan = PlanCatalogKey;
 
-export const MONTHLY_DOWNLOAD_LIMITS = {
-  FREE: 30,
-  BRONZE: 150,
-  SILVER: 450,
-  GOLD: Infinity,
-} as const;
+export const DAILY_DOWNLOAD_LIMITS: Record<Plan, number> = Object.fromEntries(
+  (Object.keys(PLAN_CATALOG) as Plan[]).map((plan) => [plan, PLAN_CATALOG[plan].downloadsPerDay ?? Infinity]),
+) as Record<Plan, number>;
+
+export const MONTHLY_DOWNLOAD_LIMITS: Record<Plan, number> = Object.fromEntries(
+  (Object.keys(PLAN_CATALOG) as Plan[]).map((plan) => [plan, PLAN_CATALOG[plan].downloadsPerMonth ?? Infinity]),
+) as Record<Plan, number>;
 
 export const SIMULTANEOUS_DOWNLOAD_LIMITS = {
   FREE: 1,
@@ -30,7 +27,6 @@ export const SIMULTANEOUS_DOWNLOAD_LIMITS = {
   GOLD: 5,
 } as const;
 
-type Plan = keyof typeof DAILY_DOWNLOAD_LIMITS;
 const INTERNAL_TEST_COURSE_TITLE = "Vidora Download Test - Cloudinary Sample MP4";
 
 export function getDailyDownloadLimit(plan: Plan): number {
@@ -345,8 +341,7 @@ export async function recordLessonDownload(
   }
 
   const currentUsage = await getDownloadUsage(userId);
-  const planRanks: Record<Plan, number> = { FREE: 0, BRONZE: 1, SILVER: 2, GOLD: 3 };
-  if (planRanks[currentUsage.plan] < planRanks[lesson.course.minimumPlan]) {
+  if ((getPlanRank(currentUsage.plan) ?? 0) < (getPlanRank(lesson.course.minimumPlan) ?? Number.MAX_SAFE_INTEGER)) {
     await writeFailure();
     throw new DownloadLimitError(`This lesson requires the ${lesson.course.minimumPlan} plan.`, 403);
   }
@@ -407,7 +402,7 @@ export async function recordLessonDownload(
       );
     }
 
-    if (planRanks[usage.plan] < planRanks[lesson.course.minimumPlan]) {
+    if ((getPlanRank(usage.plan) ?? 0) < (getPlanRank(lesson.course.minimumPlan) ?? Number.MAX_SAFE_INTEGER)) {
       throw new DownloadLimitError(`This lesson requires the ${lesson.course.minimumPlan} plan.`, 403);
     }
 
@@ -514,8 +509,7 @@ export async function getAuthorizedDownload(
   });
   if (!enrollment) throw new DownloadLimitError("Course enrollment is required.", 403);
   const usage = await getDownloadUsage(record.userId);
-  const ranks: Record<Plan, number> = { FREE: 0, BRONZE: 1, SILVER: 2, GOLD: 3 };
-  if (ranks[usage.plan] < ranks[record.lesson.course.minimumPlan]) {
+  if ((getPlanRank(usage.plan) ?? 0) < (getPlanRank(record.lesson.course.minimumPlan) ?? Number.MAX_SAFE_INTEGER)) {
     throw new DownloadLimitError("Your subscription no longer includes this download.", 403);
   }
 

@@ -48,15 +48,43 @@ export function PreJoinPreview({
           throw new Error("Camera and microphone access is not supported by your browser.");
         }
 
-        // Request user media to prompt permissions and acquire device labels
-        const initialStream = await navigator.mediaDevices.getUserMedia({
-          video: true,
-          audio: true,
-        });
+        // Request user media to prompt permissions and acquire device labels, degrading gracefully if one device is absent
+        let initialStream: MediaStream;
+        let partialWarning = "";
+        try {
+          initialStream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: true,
+          });
+        } catch (bothError) {
+          try {
+            initialStream = await navigator.mediaDevices.getUserMedia({
+              video: false,
+              audio: true,
+            });
+            partialWarning = "Camera was not accessible; joining with microphone only is available.";
+            if (active) setCameraEnabled(false);
+          } catch {
+            try {
+              initialStream = await navigator.mediaDevices.getUserMedia({
+                video: true,
+                audio: false,
+              });
+              partialWarning = "Microphone was not accessible; joining with camera only is available.";
+              if (active) setMicrophoneEnabled(false);
+            } catch {
+              throw bothError;
+            }
+          }
+        }
 
         if (!active) {
           stopMediaStream(initialStream);
           return;
+        }
+
+        if (partialWarning) {
+          setPermissionError(partialWarning);
         }
 
         streamRef.current = initialStream;
@@ -173,24 +201,66 @@ export function PreJoinPreview({
   };
 
   // Toggle Camera
-  const toggleCamera = () => {
+  const toggleCamera = async () => {
     const nextState = !cameraEnabled;
     setCameraEnabled(nextState);
-    if (streamRef.current) {
-      streamRef.current.getVideoTracks().forEach((track) => {
+    const currentVideoTracks = streamRef.current?.getVideoTracks() ?? [];
+    if (currentVideoTracks.length > 0) {
+      currentVideoTracks.forEach((track) => {
         track.enabled = nextState;
       });
+      return;
+    }
+    if (nextState && streamRef.current && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const videoStream = await navigator.mediaDevices.getUserMedia({
+          video: selectedVideoId ? { deviceId: { exact: selectedVideoId } } : true,
+          audio: false,
+        });
+        const nextVideoTrack = videoStream.getVideoTracks()[0];
+        if (nextVideoTrack && streamRef.current) {
+          streamRef.current.addTrack(nextVideoTrack);
+          setStream(new MediaStream(streamRef.current.getTracks()));
+          setPermissionError("");
+        } else {
+          stopMediaStream(videoStream);
+        }
+      } catch (err) {
+        setCameraEnabled(false);
+        setPermissionError(getMediaAccessError(err));
+      }
     }
   };
 
   // Toggle Microphone
-  const toggleMicrophone = () => {
+  const toggleMicrophone = async () => {
     const nextState = !microphoneEnabled;
     setMicrophoneEnabled(nextState);
-    if (streamRef.current) {
-      streamRef.current.getAudioTracks().forEach((track) => {
+    const currentAudioTracks = streamRef.current?.getAudioTracks() ?? [];
+    if (currentAudioTracks.length > 0) {
+      currentAudioTracks.forEach((track) => {
         track.enabled = nextState;
       });
+      return;
+    }
+    if (nextState && streamRef.current && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const audioStream = await navigator.mediaDevices.getUserMedia({
+          video: false,
+          audio: selectedAudioId ? { deviceId: { exact: selectedAudioId } } : true,
+        });
+        const nextAudioTrack = audioStream.getAudioTracks()[0];
+        if (nextAudioTrack && streamRef.current) {
+          streamRef.current.addTrack(nextAudioTrack);
+          setStream(new MediaStream(streamRef.current.getTracks()));
+          setPermissionError("");
+        } else {
+          stopMediaStream(audioStream);
+        }
+      } catch (err) {
+        setMicrophoneEnabled(false);
+        setPermissionError(getMediaAccessError(err));
+      }
     }
   };
 
@@ -358,7 +428,7 @@ export function PreJoinPreview({
             <button
               type="button"
               className={`preview-toggle-btn ${!microphoneEnabled ? "btn-off" : ""}`}
-              onClick={toggleMicrophone}
+              onClick={() => void toggleMicrophone()}
               title={microphoneEnabled ? "Mute microphone" : "Unmute microphone"}
               disabled={noMicAvailable}
             >
@@ -367,7 +437,7 @@ export function PreJoinPreview({
             <button
               type="button"
               className={`preview-toggle-btn ${!cameraEnabled ? "btn-off" : ""}`}
-              onClick={toggleCamera}
+              onClick={() => void toggleCamera()}
               title={cameraEnabled ? "Turn camera off" : "Turn camera on"}
               disabled={noCameraAvailable}
             >

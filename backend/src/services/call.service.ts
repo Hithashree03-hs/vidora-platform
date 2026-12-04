@@ -49,6 +49,7 @@ export type Room = {
   screenSharingUsers: Set<string>;
   participants: Map<string, Participant>;
   lastSeenAt: Map<string, number>;
+  recentUnloadUsers?: Map<string, number>;
   signals: Signal[];
   chat: ChatMessage[];
   seq: number;
@@ -59,6 +60,7 @@ const ROOM_LIFETIME_MS = 6 * 60 * 60_000;
 const ENDED_ROOM_GRACE_MS = 60_000;
 const DEFAULT_PARTICIPANT_TIMEOUT_MS = 60_000;
 const MIN_PARTICIPANT_TIMEOUT_MS = 30_000;
+const UNLOAD_REFRESH_GRACE_MS = 15_000;
 const TURN_CREDENTIAL_TTL_SECONDS = 60 * 60;
 
 const participantLastReaction = new Map<string, number>();
@@ -121,6 +123,9 @@ export function onCallSignal(listener: CallSignalListener | null) {
 
 function emitSignal(room: Room, signal: Signal) {
   room.signals.push(signal);
+  if (room.signals.length > 2000) {
+    room.signals = room.signals.slice(-1000);
+  }
   if (callSignalListener) {
     try {
       callSignalListener(room.id, signal);
@@ -141,8 +146,15 @@ function cleanupRooms(now = Date.now()) {
       if (now - lastSeen < participantTimeoutMs()) continue;
       room.participants.delete(userId);
       room.lastSeenAt.delete(userId);
+      room.recentUnloadUsers?.delete(userId);
       room.coHostUserIds.delete(userId);
       room.screenSharingUsers.delete(userId);
+      if (room.dbId && prisma?.meetingParticipant?.updateMany) {
+        prisma.meetingParticipant.updateMany({
+          where: { meetingId: room.dbId, userId, leftAt: null },
+          data: { leftAt: new Date() },
+        }).catch(() => undefined);
+      }
       broadcast(room, userId, "PARTICIPANT_LEFT", { userId, reason: "STALE" });
       void transferHost(room, userId);
     }
@@ -367,9 +379,11 @@ export async function createMeeting(
     : (titleOrInput.title?.trim() || "Vidora meeting");
   const description = typeof titleOrInput === "object" ? titleOrInput.description?.trim() : undefined;
   const type = typeof titleOrInput === "object" && titleOrInput.type === "ONE_TO_ONE" ? "ONE_TO_ONE" : "GROUP";
-  const maxParticipants = typeof titleOrInput === "object" && Number.isInteger(titleOrInput.maxParticipants) && (titleOrInput.maxParticipants ?? 0) > 0
-    ? Math.min(100, titleOrInput.maxParticipants!)
-    : (type === "ONE_TO_ONE" ? 2 : 50);
+  const maxParticipants = type === "ONE_TO_ONE"
+    ? 2
+    : (typeof titleOrInput === "object" && Number.isInteger(titleOrInput.maxParticipants) && (titleOrInput.maxParticipants ?? 0) > 0
+      ? Math.min(100, titleOrInput.maxParticipants!)
+      : 50);
 
   const user = await prisma.user.findUnique({
     where: { id: userId },
@@ -467,7 +481,7 @@ export async function listUserMeetings(userId: string) {
         where: {
           OR: [
             { hostId: userId },
-            { participants: { some: { userId } } },
+            { participants: { some: { userId, isRemoved: false } } },
           ],
         },
         include: {
@@ -522,6 +536,12 @@ export async function listUserMeetings(userId: string) {
 
 export async function getMeetingDetails(userId: string, codeOrId: string) {
   const room = await resolveRoom(codeOrId);
+  if (room.removedUsers.has(userId)) {
+    throw new CallError("You were removed from this meeting.", 403);
+  }
+  if (room.hostId !== userId && !room.participants.has(userId)) {
+    throw new CallError("Join this meeting first.", 403);
+  }
 
   return {
     id: room.id,
@@ -547,6 +567,9 @@ export async function joinMeeting(userId: string, id: string) {
   const room = await resolveRoom(id);
 
   if (room.ended) throw new CallError("This meeting has ended.", 410);
+  if (room.removedUsers.has(userId)) {
+    throw new CallError("You were removed from this meeting.", 403);
+  }
 
   const existing = room.participants.get(userId);
   if (existing) {
@@ -555,12 +578,15 @@ export async function joinMeeting(userId: string, id: string) {
     const refreshed: Participant = {
       ...existing,
       name: user.name,
-      handRaised: false,
-      muted: false,
-      cameraOff: false,
     };
     room.participants.set(userId, refreshed);
     room.lastSeenAt.set(userId, Date.now());
+    if (room.dbId && prisma?.meetingParticipant?.updateMany) {
+      prisma.meetingParticipant.updateMany({
+        where: { meetingId: room.dbId, userId },
+        data: { lastSeenAt: new Date(), leftAt: null },
+      }).catch(() => undefined);
+    }
     broadcast(room, userId, "PARTICIPANT_JOINED", { userId, name: user.name, rejoined: true });
 
     return {
@@ -577,11 +603,10 @@ export async function joinMeeting(userId: string, id: string) {
     };
   }
 
-  if (room.removedUsers.has(userId)) {
-    throw new CallError("You were removed from this meeting.", 403);
-  }
+  const unloadAt = room.recentUnloadUsers?.get(userId);
+  const hasRefreshGrace = typeof unloadAt === "number" && Date.now() - unloadAt <= UNLOAD_REFRESH_GRACE_MS;
 
-  if (room.locked && room.hostId !== userId && !room.coHostUserIds.has(userId)) {
+  if (room.locked && room.hostId !== userId && !room.coHostUserIds.has(userId) && !hasRefreshGrace) {
     throw new CallError("The host locked this meeting.", 403);
   }
 
@@ -612,6 +637,7 @@ export async function joinMeeting(userId: string, id: string) {
           leftAt: null,
           lastSeenAt: new Date(),
           isRemoved: false,
+          role,
         },
         create: {
           meetingId: room.dbId,
@@ -634,6 +660,7 @@ export async function joinMeeting(userId: string, id: string) {
     role,
   });
   room.lastSeenAt.set(userId, Date.now());
+  room.recentUnloadUsers?.delete(userId);
   broadcast(room, userId, "PARTICIPANT_JOINED", { userId, name: user.name });
 
   return {
@@ -650,7 +677,7 @@ export async function joinMeeting(userId: string, id: string) {
   };
 }
 
-export async function leaveMeeting(userId: string, roomId: string) {
+export async function leaveMeeting(userId: string, roomId: string, reason?: string) {
   let room: Room;
   try {
     room = await resolveRoom(roomId);
@@ -660,6 +687,12 @@ export async function leaveMeeting(userId: string, roomId: string) {
 
   if (!room.participants.has(userId)) {
     return { left: true }; // Idempotent leave
+  }
+
+  if (reason === "UNLOAD" && !room.ended && !room.removedUsers.has(userId)) {
+    (room.recentUnloadUsers ??= new Map()).set(userId, Date.now());
+  } else {
+    room.recentUnloadUsers?.delete(userId);
   }
 
   room.participants.delete(userId);
@@ -836,6 +869,7 @@ export async function hostControl(
     });
     room.participants.delete(targetUserId);
     room.lastSeenAt.delete(targetUserId);
+    room.recentUnloadUsers?.delete(targetUserId);
     room.coHostUserIds.delete(targetUserId);
     room.screenSharingUsers.delete(targetUserId);
     room.removedUsers.add(targetUserId);
@@ -901,6 +935,9 @@ export async function checkParticipantEligibility(userId: string, roomId: string
   }
   if (room.locked && room.hostId !== userId && !room.coHostUserIds.has(userId) && !room.participants.has(userId)) {
     throw new CallError("The host locked this meeting.", 403);
+  }
+  if (!room.participants.has(userId)) {
+    throw new CallError("Join this meeting first.", 403);
   }
   return true;
 }
@@ -1458,7 +1495,12 @@ export async function getMeetingFileForDownload(userId: string, roomId: string, 
     throw new CallError("Requested meeting file was not found.", 404);
   }
 
+  const uploadsDir = path.resolve(process.cwd(), "uploads", "meetings", room.id);
   const absolutePath = path.resolve(process.cwd(), record.storageUrl);
+  const relativeToUploadsDir = path.relative(uploadsDir, absolutePath);
+  if (relativeToUploadsDir.startsWith("..") || path.isAbsolute(relativeToUploadsDir)) {
+    throw new CallError("Requested meeting file was not found.", 404);
+  }
   if (!fs.existsSync(absolutePath)) {
     throw new CallError("File content is unavailable on the server.", 404);
   }

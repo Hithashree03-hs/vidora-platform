@@ -27,6 +27,11 @@ type SecurityNotification = {
 };
 type SecurityAction = "profile" | "theme" | "language" | null;
 
+function formatLocationParts(...parts: Array<string | null | undefined>): string {
+  const formatted = parts.map((part) => part?.trim()).filter(Boolean).join(", ");
+  return formatted || "Location unavailable";
+}
+
 export default function SecurityDashboard({ token, themePreference, onTheme, onProfile }: { token: string; themePreference: ThemePreference; onTheme: (preference: ThemePreference) => Promise<boolean>; onProfile: (name: string) => void }) {
   const [devices, setDevices] = useState<Device[]>([]);
   const [history, setHistory] = useState<LoginRecord[]>([]);
@@ -38,7 +43,9 @@ export default function SecurityDashboard({ token, themePreference, onTheme, onP
   const [action, setAction] = useState<SecurityAction>(null);
   const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
   const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+  const [pendingRevokeSessionId, setPendingRevokeSessionId] = useState<string | null>(null);
   const [revokingOthers, setRevokingOthers] = useState(false);
+  const [confirmRevokeOthers, setConfirmRevokeOthers] = useState(false);
   const [preferredLanguage, setPreferredLanguage] = useState("en");
   const [commentTranslationLanguages, setCommentTranslationLanguages] = useState(defaultCommentTranslationLanguages);
   const [profile, setProfile] = useState({ name: "", avatarUrl: "", location: "" });
@@ -245,12 +252,7 @@ export default function SecurityDashboard({ token, themePreference, onTheme, onP
   };
 
   const revokeSession = async (session: Session) => {
-    const confirmMsg = session.isCurrent
-      ? "Are you sure you want to sign out this session? You will be logged out of Vidora on this device."
-      : `Are you sure you want to revoke the session on ${session.browser ?? "this device"} (${session.operatingSystem ?? "Unknown OS"})? That device will be signed out immediately.`;
-    if (!window.confirm(confirmMsg)) return;
-
-    setRevokingSessionId(session.id); setError(""); setNotice("");
+    setRevokingSessionId(session.id); setPendingRevokeSessionId(null); setError(""); setNotice("");
     try {
       await apiFetch(`/security/sessions/${encodeURIComponent(session.id)}`, token, { method: "DELETE" });
       if (session.isCurrent) {
@@ -269,9 +271,7 @@ export default function SecurityDashboard({ token, themePreference, onTheme, onP
   };
 
   const revokeOtherSessions = async () => {
-    if (!window.confirm("Are you sure you want to revoke all other active sessions? All other devices will be signed out immediately.")) return;
-
-    setRevokingOthers(true); setError(""); setNotice("");
+    setRevokingOthers(true); setConfirmRevokeOthers(false); setError(""); setNotice("");
     try {
       await apiFetch("/security/sessions/others", token, { method: "DELETE" });
       setSessions((current) => current.filter((item) => item.isCurrent));
@@ -508,7 +508,7 @@ export default function SecurityDashboard({ token, themePreference, onTheme, onP
                   <small className="notification-meta muted">
                     <span>{formatISTDateTime(notification.createdAt)}</span>
                     {notification.ipAddress && <span> · IP: {notification.ipAddress}</span>}
-                    {notification.city && <span> · {notification.city}{notification.state ? `, ${notification.state}` : ""} {notification.country ? `(${notification.country})` : ""}</span>}
+                    {(notification.city || notification.state || notification.country) && <span> · {formatLocationParts(notification.city, notification.state, notification.country)}</span>}
                     {notification.browser && <span> · {notification.browser} / {notification.operatingSystem ?? "OS"}</span>}
                   </small>
                 </div>
@@ -562,7 +562,7 @@ export default function SecurityDashboard({ token, themePreference, onTheme, onP
       <section className="security-section" aria-labelledby="login-history-heading">
         <h3 id="login-history-heading">Login history</h3>
         {history.length === 0 ? <p className="muted">No login activity is available.</p> : <div className="security-list">{history.map((record) => <article className="security-record" key={record.id}>
-          <span>{formatISTDateTime(record.createdAt)} · {record.event} · {record.browser ?? "Unknown browser"} / {record.operatingSystem ?? "Unknown OS"} / {record.deviceModel ?? record.deviceType ?? "Device"} · {record.ipAddress ?? "IP unavailable"} · {record.city ? `${record.city}, ${record.state ?? ""} ${record.country ?? ""}` : "Location unavailable"}</span>
+          <span>{formatISTDateTime(record.createdAt)} · {record.event || "LOGIN_EVENT"} · {record.browser ?? "Unknown browser"} / {record.operatingSystem ?? "Unknown OS"} / {record.deviceModel ?? record.deviceType ?? "Device"} · {record.ipAddress ?? "IP unavailable"} · {formatLocationParts(record.city, record.state, record.country)}</span>
           <strong>{record.successful ? "Successful login" : /FAILED|INVALID|MISMATCH|DELIVERY_FAILED/u.test(record.event) ? "Failed or blocked" : "Verification required"}</strong>
         </article>)}</div>}
       </section>
@@ -570,13 +570,32 @@ export default function SecurityDashboard({ token, themePreference, onTheme, onP
         <div className="security-section-header">
           <h3 id="active-sessions-heading">Active sessions</h3>
           {sessions.some((s) => !s.isCurrent) && (
-            <button
-              type="button"
-              disabled={revokingOthers || revokingSessionId !== null}
-              onClick={() => void revokeOtherSessions()}
-            >
-              {revokingOthers ? "Revoking others…" : "Revoke other sessions"}
-            </button>
+            confirmRevokeOthers ? (
+              <div className="security-confirm-actions" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  disabled={revokingOthers || revokingSessionId !== null}
+                  onClick={() => void revokeOtherSessions()}
+                >
+                  {revokingOthers ? "Revoking others…" : "Confirm revoke others"}
+                </button>
+                <button
+                  type="button"
+                  disabled={revokingOthers}
+                  onClick={() => setConfirmRevokeOthers(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={revokingOthers || revokingSessionId !== null}
+                onClick={() => { setPendingRevokeSessionId(null); setConfirmRevokeOthers(true); }}
+              >
+                {revokingOthers ? "Revoking others…" : "Revoke other sessions"}
+              </button>
+            )
           )}
         </div>
         <p className="muted">Active sessions maintain access until expired or revoked. Revoking a session takes effect immediately on protected requests.</p>
@@ -585,13 +604,24 @@ export default function SecurityDashboard({ token, themePreference, onTheme, onP
             <strong>{session.browser ?? "Unknown browser"} · {session.operatingSystem ?? "Unknown OS"} · {session.deviceModel ?? session.deviceType ?? "Device"}</strong>
             {session.isCurrent && <span className="session-badge-current">Current session</span>}
             <br />
-            IP: {session.ipAddress ?? "IP unavailable"} · Location: {session.city ? `${session.city}${session.region ? `, ${session.region}` : ""}${session.country ? `, ${session.country}` : ""}` : "Location unavailable"}
+            IP: {session.ipAddress ?? "IP unavailable"} · Location: {formatLocationParts(session.city, session.region, session.country)}
             <br />
             <small className="muted">Started: {formatISTDateTime(session.createdAt)} · Last active: {formatISTDateTime(session.lastSeenAt)} · Expires: {formatISTDateTime(session.expiresAt)}</small>
           </span>
-          <button type="button" disabled={revokingSessionId !== null || revokingOthers} onClick={() => void revokeSession(session)}>
-            {revokingSessionId === session.id ? "Revoking…" : session.isCurrent ? "Sign out" : "Revoke"}
-          </button>
+          {pendingRevokeSessionId === session.id ? (
+            <div className="security-confirm-actions" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button type="button" disabled={revokingSessionId !== null || revokingOthers} onClick={() => void revokeSession(session)}>
+                {revokingSessionId === session.id ? "Revoking…" : session.isCurrent ? "Confirm sign out" : "Confirm revoke"}
+              </button>
+              <button type="button" disabled={revokingSessionId !== null} onClick={() => setPendingRevokeSessionId(null)}>
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button type="button" disabled={revokingSessionId !== null || revokingOthers} onClick={() => { setConfirmRevokeOthers(false); setPendingRevokeSessionId(session.id); }}>
+              {revokingSessionId === session.id ? "Revoking…" : session.isCurrent ? "Sign out" : "Revoke"}
+            </button>
+          )}
         </article>)}</div>}
       </section>
     </>}

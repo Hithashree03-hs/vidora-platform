@@ -1,5 +1,6 @@
 import prisma from "../config/prisma.js";
 import { sendSecurityAlertEmail } from "./email.service.js";
+import { maskIpAddress } from "./geolocation.service.js";
 
 export const SecurityEventTypes = {
   UNFAMILIAR_DEVICE_LOGIN: "UNFAMILIAR_DEVICE_LOGIN",
@@ -144,7 +145,10 @@ export async function listSecurityNotifications(userId: string, options: ListNot
   ]);
 
   return {
-    notifications,
+    notifications: notifications.map((notification) => ({
+      ...notification,
+      ipAddress: maskIpAddress(notification.ipAddress),
+    })),
     pagination: {
       page,
       limit,

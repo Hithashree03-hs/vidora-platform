@@ -3,7 +3,7 @@ import type { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import prisma from "../config/prisma.js";
-import { sendSubscriptionReceipt } from "../services/email.service.js";
+import { sendSubscriptionLifecycleNotification, sendSubscriptionReceipt } from "../services/email.service.js";
 import {
   getCurrentSubscription,
   getSubscriptionHistory,
@@ -43,6 +43,22 @@ async function sendReceiptForActivation(userId: string, result: Awaited<ReturnTy
     if (!delivery.sent) console.error("Subscription receipt email is not configured.");
   } catch {
     console.error("Subscription receipt email failed.");
+  }
+}
+
+async function sendSubscriptionStatusNotification(
+  userId: string,
+  event: "CANCELLED" | "EXPIRED",
+  plan: string,
+  expiresAt: Date,
+): Promise<void> {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: { name: true, email: true } });
+    if (!user) return;
+    const delivery = await sendSubscriptionLifecycleNotification({ ...user, plan, event, expiresAt });
+    if (!delivery.sent) console.error("Subscription status email was not delivered.");
+  } catch {
+    console.error("Subscription status email failed.");
   }
 }
 
@@ -481,6 +497,9 @@ export async function cancelMySubscription(
     }
 
     const result = await cancelSubscription(req.userId);
+    if (result.expiresAt) {
+      await sendSubscriptionStatusNotification(req.userId, "CANCELLED", result.plan, result.expiresAt);
+    }
 
     res.status(200).json({
       success: true,

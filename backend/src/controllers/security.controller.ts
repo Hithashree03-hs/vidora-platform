@@ -1,5 +1,6 @@
 import { z, ZodError } from "zod";
 import { isWellFormedBcp47Tag } from "../services/comment-language.js";
+import { normalizeIpAddress } from "../services/geolocation.service.js";
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import {
@@ -139,7 +140,11 @@ export async function changePassword(req: AuthenticatedRequest, res: Response) {
     await changeUserPassword(
       req.userId,
       req.body,
-      { ipAddress: req.ip, userAgent: req.get("user-agent"), deviceModel: req.get("sec-ch-ua-model") },
+      {
+        ipAddress: normalizeIpAddress(req.ip) ?? undefined,
+        userAgent: req.get("user-agent"),
+        deviceModel: req.get("sec-ch-ua-model"),
+      },
       req.sessionId,
     );
     res.json({

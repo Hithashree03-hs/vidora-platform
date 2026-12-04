@@ -42,7 +42,7 @@ Additional comment operations:
 
 - `PATCH /comments/:commentId` — edit your own comment during the configured edit window; edits create a revision and return to moderation.
 - `PUT /comments/:commentId/reaction` — set `{ "type": "LIKE" }` or `{ "type": "DISLIKE" }`.
-- `POST /comments/:commentId/report` — report using `SPAM`, `HARASSMENT`, `OFFENSIVE`, or `OTHER`.
+- `POST /comments/:commentId/report` — report an approved top-level comment or reply by its `commentId`, using `SPAM`, `HARASSMENT`, `HATE_SPEECH`, `OFFENSIVE`, `IMPERSONATION`, `MISINFORMATION`, or `OTHER`.
 - `GET /comments/:commentId/history` — view the author's revisions and moderation history.
 - `POST /comments/lessons/:lessonId/:commentId/translate` — translate an approved comment to a BCP 47 `targetLanguage`; when omitted, the saved preferred language is used.
 - `GET /comments/captcha/challenge` — issue a short-lived, single-use built-in check when repeated posting triggers the CAPTCHA gate.
@@ -55,10 +55,24 @@ LibreTranslate-compatible endpoint instead. `BHASINI_API_KEY` is optional.
 Comment text is sent to the selected translation service, and public providers
 apply their own usage limits. MyMemory documents 5,000 anonymous characters per
 day; setting `TRANSLATION_MYMEMORY_EMAIL` opts into its higher 50,000-character
-limit and sends that contact email with each request. After repeated posting attempts, users
-can complete Cloudflare Turnstile when both Turnstile keys are configured, or a
-signed, expiring, one-use arithmetic check when they are not. The comment
-endpoint also limits posting attempts. New comments enter moderation. URLs, common profanity,
+limit and sends that contact email with each request.
+
+When the backend's repeated-posting gate requires a check, the client uses
+Cloudflare Turnstile if `VITE_TURNSTILE_SITE_KEY` and the backend's
+`TURNSTILE_SECRET_KEY` are configured. If the site key is absent, the Turnstile
+script or widget cannot load, or loading exceeds eight seconds, the client
+switches to the built-in arithmetic challenge. The backend also requests that
+challenge if it returns `CAPTCHA_UNAVAILABLE`, such as when its verification
+secret is missing. The arithmetic challenge is issued by
+`GET /comments/captcha/challenge`; it is stored server-side, expires after five
+minutes, and can be used once by the account that requested it.
+
+A rejected Turnstile token resets the widget and displays a retry message. A
+server-side Turnstile verification request that exceeds its eight-second
+timeout also displays a retry error; it does not automatically switch to
+arithmetic. In either case, the form offers a
+“Use the built-in check” action. The comment endpoint also limits posting
+attempts. New comments enter moderation. URLs, common profanity,
 configured blocked/spam terms, duplicate text, and repeated symbols or emoji
 are rejected automatically. Configure `COMMENT_BLOCKED_TERMS`,
 `COMMENT_SPAM_TERMS`, `COMMENT_EDIT_WINDOW_MINUTES`, and

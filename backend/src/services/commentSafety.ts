@@ -18,7 +18,10 @@ export type CommentSafetyViolation =
   | "LINK"
   | "REPEATED_SYMBOLS"
   | "HARASSMENT"
-  | "PERSONAL_ATTACK";
+  | "PERSONAL_ATTACK"
+  | "THREAT"
+  | "HATE_SPEECH"
+  | "SEXUAL_HARASSMENT";
 
 export interface CommentInspectionResult {
   normalized: string;
@@ -192,6 +195,30 @@ function normalizeForDuplicateCheck(content: string) {
 }
 
 /**
+ * Detects exact and very close repeats from the same user/lesson window.
+ * Short comments are exact-match only to avoid suppressing ordinary replies.
+ */
+export function areDuplicateOrNearDuplicateComments(first: string, second: string): boolean {
+  const a = normalizeForDuplicateCheck(first);
+  const b = normalizeForDuplicateCheck(second);
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 60) return false;
+  if (Math.min(a.length, b.length) / Math.max(a.length, b.length) < 0.82) return false;
+
+  const makeNgrams = (value: string) => {
+    const grams = new Set<string>();
+    for (let index = 0; index <= value.length - 4; index += 1) grams.add(value.slice(index, index + 4));
+    return grams;
+  };
+  const aGrams = makeNgrams(a);
+  const bGrams = makeNgrams(b);
+  if (!aGrams.size || !bGrams.size) return false;
+  let shared = 0;
+  for (const gram of aGrams) if (bGrams.has(gram)) shared += 1;
+  return (2 * shared) / (aGrams.size + bGrams.size) >= 0.9;
+}
+
+/**
  * Checks whether text contains matching term with spacing and punctuation evasion.
  */
 function containsTermMatch(textSpaced: string, textCleaned: string, terms: string[]): boolean {
@@ -266,6 +293,111 @@ function containsTargetedHarassment(sentence: string, terms: string[]): boolean 
   return PERSON_REFERENCE_PATTERN.test(cleaned) || /@[\p{L}\p{N}_]{2,32}/u.test(sentence);
 }
 
+const THREAT_PHRASES = [
+  "i will kill you", "i'll kill you", "i am going to kill you", "im going to kill you",
+  "i will hurt you", "i'm going to hurt you", "i am going to hurt you", "i will shoot you",
+  "i will beat you", "i will attack you", "i will rape you", "i will find you and hurt you",
+  "i'll find you and hurt you", "i am going to find you and hurt you", "i will come for you",
+  "i know where you live", "you will regret this", "i am coming for you", "i'm coming for you",
+  "te voy a matar", "te mataré", "te encontrare y te hare dano",
+  "je vais te tuer", "je vais te faire du mal", "je vais te retrouver",
+  "ich werde dich toten", "ich werde dir wehtun", "ich finde dich und verletze dich",
+  "main tumhe maar dunga", "main tumhe maar doonga", "tujhe jaan se maar dunga",
+  "मैं तुम्हें मार दूँगा", "मैं तुम्हें मारूंगा", "तुझे जान से मार दूँगा", "तुझे मार दूँगा",
+  "ninna kolluttene", "ninna kolltini", "ninna hurt madtini", "ninna huduki hodeyuttene",
+  "ನಿನ್ನ ಕೊಲ್ಲುತ್ತೇನೆ", "ನಿನ್ನ ಕೊಲ್ಲುತ್ತೀನಿ", "ನಿನ್ನ ಹೊಡೆಯುತ್ತೇನೆ",
+];
+
+const HATE_GROUPS_EN = [
+  "muslims", "jews", "christians", "hindus", "sikhs", "immigrants", "foreigners", "women", "men",
+  "gay people", "lesbians", "trans people", "disabled people", "black people", "white people",
+];
+const HATE_PREDICATES_EN = [
+  "are inferior", "are subhuman", "are parasites", "are vermin", "are animals", "are terrorists",
+  "are criminals", "are disgusting", "are evil", "should die", "should be killed", "should be removed",
+  "should be expelled", "should be raped",
+];
+const HATE_SPEECH_PHRASES = [
+  ...HATE_GROUPS_EN.flatMap((group) => HATE_PREDICATES_EN.flatMap((predicate) => [
+    `${group} ${predicate}`,
+    `all ${group} ${predicate}`,
+  ])),
+  "go back to your country", "go back to where you came from",
+  "अपने देश वापस जाओ", "तुम्हारे जैसे लोगों को यहाँ नहीं होना चाहिए",
+  "ನಿಮ್ಮ ದೇಶಕ್ಕೆ ಹಿಂದಿರುಗಿ ಹೋಗಿ", "ನಿಮ್ಮಂಥವರಿಗೆ ಇಲ್ಲಿ ಜಾಗವಿಲ್ಲ",
+  "los inmigrantes son parasitos", "los extranjeros son inferiores", "las mujeres son inferiores",
+  "los inmigrantes deberian ser expulsados", "las personas gay deberian morir",
+  "les immigres sont des parasites", "les etrangers sont inferieurs", "les femmes sont inferieures",
+  "les immigrants devraient etre expulses", "les personnes gays devraient mourir",
+  "auslander sind parasiten", "auslander sind minderwertig", "frauen sind minderwertig",
+  "migranten sollten ausgewiesen werden", "schwule sollten sterben",
+  "मुसलमान आतंकवादी हैं", "मुस्लिम घटिया हैं", "महिलाएँ नीच हैं", "दलित घटिया हैं",
+  "ಮುಸ್ಲಿಮರು ಭಯೋತ್ಪಾದಕರು", "ಮಹಿಳೆಯರು ಕೀಳು", "ದಲಿತರು ಕೆಟ್ಟವರು",
+];
+
+const SEXUAL_HARASSMENT_PHRASES = [
+  "send me your nudes", "send your nudes", "send me nude photos", "send me naked pictures",
+  "show me your breasts", "show me your boobs", "show me your naked body",
+  "i want to have sex with you", "i want to sleep with you", "i wanna sleep with you",
+  "your body is sexy", "your breasts are so hot", "your boobs are sexy",
+  "mandame fotos desnudas", "mandame nudes", "quiero acostarme contigo", "quiero tener sexo contigo",
+  "envoie moi des nudes", "envoie moi des photos nues", "je veux coucher avec toi",
+  "schick mir nacktbilder", "ich will mit dir schlafen", "ich will sex mit dir",
+  "mujhe nude photo bhejo", "apni nude photo bhejo", "अपनी नग्न तस्वीर भेजो", "मुझे नंगी फोटो भेजो",
+  "nude photo kalisu", "ನಗ್ನ ಫೋಟೋ ಕಳುಹಿಸು", "ನಿನ್ನ ನಗ್ನ ಫೋಟೋ ಕಳುಹಿಸು",
+];
+
+const HATE_SPEECH_PATTERNS = [
+  /\b(?:all\s+)?(?:muslims?|jews?|christians?|hindus?|sikhs?|atheists?|immigrants?|foreigners?|women|men|gay\s+people|lesbians?|trans(?:gender)?\s+people|disabled\s+people|black\s+people|white\s+people)\s+(?:are|should\s+be|must\s+be|deserve\s+to\s+be)\s+(?:inferior|subhuman|parasites?|vermin|animals?|terrorists?|criminals?|disgusting|evil|filthy)\b/iu,
+  /\b(?:all\s+)?(?:muslims?|jews?|christians?|hindus?|sikhs?|immigrants?|foreigners?|women|men|gay\s+people|lesbians?|trans(?:gender)?\s+people|disabled\s+people|black\s+people|white\s+people)\s+(?:should|must|deserve\s+to)\s+(?:die|be\s+killed|be\s+removed|be\s+expelled|be\s+raped)\b/iu,
+  /\bgo\s+back\s+to\s+(?:your|their)\s+(?:country|home)\b/iu,
+  /(?:मुसलमान|मुस्लिम|यहूदी|ईसाई|हिंदू|सिख|दलित|महिलाएँ|औरतें|समलैंगिक|ट्रांसजेंडर)\s+(?:घटिया|गंदे|नीच|आतंकवादी|परजीवी|अपराधी)\s+(?:हैं|है)/u,
+  /(?:मुसलमान|मुस्लिम|यहूदी|ईसाई|हिंदू|सिख|दलित|महिलाएँ|औरतें|समलैंगिक|ट्रांसजेंडर)\s+(?:मरने|निकाले जाने|बलात्कार किए जाने)\s+चाहिए/u,
+  /अपने\s+देश\s+वापस\s+जाओ/u,
+  /(?:ಮುಸ್ಲಿಮರು|ಯಹೂದಿಗಳು|ಕ್ರೈಸ್ತರು|ಹಿಂದೂಗಳು|ಸಿಖ್ಖರು|ವಲಸಿಗರು|ಮಹಿಳೆಯರು|ದಲಿತರು|ಸಲಿಂಗಕಾಮಿಗಳು)\s+(?:ಕೆಟ್ಟವರು|ಕೀಳು|ಅಪರಾಧಿಗಳು|ಭಯೋತ್ಪಾದಕರು|ಅಸಹ್ಯಕರರು)/u,
+  /(?:ಮುಸ್ಲಿಮರು|ಯಹೂದಿಗಳು|ಕ್ರೈಸ್ತರು|ಹಿಂದೂಗಳು|ಸಿಖ್ಖರು|ವಲಸಿಗರು|ಮಹಿಳೆಯರು|ದಲಿತರು|ಸಲಿಂಗಕಾಮಿಗಳು)\s+(?:ಸಾಯಬೇಕು|ಹೊರಹಾಕಬೇಕು|ಹೋಗಬೇಕು)/u,
+  /\b(?:los\s+)?(?:musulmanes?|jud[ií]os?|cristianos?|hind[uú]es?|inmigrantes?|extranjeros?|mujeres|hombres|personas\s+gay)\s+(?:son|deber[ií]an\s+ser|deben\s+ser)\s+(?:inferiores|par[aá]sitos|animales|terroristas|criminales|repugnantes|malvados)\b/iu,
+  /\b(?:les\s+)?(?:musulmans?|juifs?|chr[eé]tiens?|hindous?|immigr[eé]s?|[eé]trangers?|femmes|hommes|personnes\s+gays)\s+(?:sont|devraient\s+[eê]tre)\s+(?:inf[eé]rieurs|des\s+parasites|des\s+animaux|terroristes|criminels|d[eé]go[uû]tants)\b/iu,
+  /\b(?:muslime|juden|christen|hindus|sikhs|migranten|ausl[aä]nder|frauen|m[aä]nner|schwule|lesben|transmenschen)\s+(?:sind|sollten\s+sein)\s+(?:minderwertig|untermenschen|parasiten|tiere|terroristen|verbrecher|widerlich|b[eö]se)\b/iu,
+];
+
+const SEXUAL_HARASSMENT_PATTERNS = [
+  /\b(?:send|show|share|dm)\s+(?:me\s+)?(?:your\s+)?(?:nudes?|naked\s+(?:pictures?|photos?)|underwear|breasts?|boobs?)\b/iu,
+  /\b(?:i\s+want\s+to|i\s+wanna|i\s+would\s+like\s+to)\s+(?:have\s+sex\s+with|sleep\s+with|touch)\s+you\b/iu,
+  /\byour\s+(?:body|breasts?|boobs?)\s+(?:is|are)\s+(?:so\s+)?(?:sexy|hot|turning\s+me\s+on)\b/iu,
+  /\b(?:mandame|env[ií]ame)\s+(?:fotos?\s+)?(?:desnudas?|en\s+ropa\s+interior|nudes?)\b/iu,
+  /\bquiero\s+(?:acostarme|tener\s+sexo)\s+contigo\b/iu,
+  /\benvoie\s+moi\s+(?:des\s+)?(?:nudes?|photos?\s+nues?)\b/iu,
+  /\bje\s+veux\s+(?:coucher|avoir\s+des\s+relations\s+sexuelles)\s+avec\s+toi\b/iu,
+  /\bschick\s+mir\s+(?:deine\s+)?(?:nacktbilder?|nudes?)\b/iu,
+  /\bich\s+will\s+(?:mit\s+dir\s+schlafen|sex\s+mit\s+dir)\b/iu,
+  /\b(?:mujhe|apni)\s+(?:nude|nangi)\s+(?:photo|tasveer)\s+(?:bhejo|dikhao)\b/iu,
+  /(?:मुझे|अपनी)\s+(?:नग्न|नंगी)\s+(?:तस्वीर|फोटो)\s+(?:भेजो|दिखाओ)/u,
+  /\bnude\s+photo\s+(?:kalisu|kalsu|torisu)\b/iu,
+  /ನಗ್ನ\s+(?:ಫೋಟೋ|ಚಿತ್ರ)\s+(?:ಕಳುಹಿಸು|ತೋರಿಸು)/u,
+];
+
+function matchesPhraseTerms(content: string, terms: string[]): boolean {
+  const cleaned = normalizeForModeration(content);
+  const collapsed = collapseRepeatedLetters(cleaned);
+  const words = cleaned.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+  const collapsedWords = collapsed.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+  return containsTermMatch(words.join(" "), cleaned, terms) ||
+    containsTermMatch(collapsedWords.join(" "), collapsed, terms);
+}
+
+function matchesNormalizedPatterns(content: string, patterns: RegExp[]): boolean {
+  const cleaned = normalizeForModeration(content);
+  const collapsed = collapseRepeatedLetters(cleaned);
+  const words = cleaned.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+  const collapsedWords = collapsed.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+  const wordText = words.join(" ");
+  const collapsedWordText = collapsedWords.join(" ");
+  return patterns.some((pattern) =>
+    pattern.test(cleaned) || pattern.test(wordText) || pattern.test(collapsed) || pattern.test(collapsedWordText),
+  );
+}
+
 const NON_LINK_FILE_EXTENSIONS = new Set([
   "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx",
   "py", "css", "scss", "html", "htm", "json", "log",
@@ -273,14 +405,32 @@ const NON_LINK_FILE_EXTENSIONS = new Set([
   "java", "cpp", "vue", "svelte", "prisma",
   "png", "jpg", "jpeg", "gif", "webp", "svg", "mp4", "vtt",
 ]);
+const COMMON_LINK_SUFFIXES = new Set([
+  "com", "org", "net", "edu", "gov", "mil", "int", "io", "dev", "app", "co", "in", "uk", "us",
+  "info", "biz", "me", "tv", "ai", "xyz", "tech", "online", "site", "store", "cloud", "test",
+  "de", "fr", "es", "ca", "au", "nz", "jp", "cn", "ru", "br", "za", "eu", "name", "pro",
+]);
 
 function hasExternalOrMaliciousLink(text: string): boolean {
-  if (/(?:\b(?:https?|ftp):\/\/|www\.\S+|\b(?:javascript|vbscript):|data:text\/html|\b(?:\d{1,3}\.){3}\d{1,3}\b)/iu.test(text)) {
+  const normalizedLinkText = text
+    .normalize("NFKC")
+    .replace(INVISIBLE_CHARACTERS, "")
+    .replace(/[\[({]\s*(?:\.|dot)\s*[\])}]/giu, ".")
+    .replace(/\bh\s*t\s*t\s*p(?:\s*s)?\s*:\s*\/\s*\//giu, "http://")
+    .replace(/\b(?:java\s*script|vb\s*script)\s*:/giu, "javascript:");
+  const deobfuscatedLinkText = normalizedLinkText
+    .replace(/([\p{L}\p{N}-]+)\s+dot\s+([\p{L}]{2,})(?=$|[\s/:?#])/giu, (match, label: string, suffix: string) =>
+      COMMON_LINK_SUFFIXES.has(suffix.toLowerCase()) ? `${label}.${suffix}` : match,
+    )
+    .replace(/([\p{L}\p{N}-]+)\s*\.\s*([\p{L}]{2,})(?=$|[\s/:?#])/giu, (match, label: string, suffix: string) =>
+      COMMON_LINK_SUFFIXES.has(suffix.toLowerCase()) ? `${label}.${suffix}` : match,
+    );
+  if (/(?:\b(?:https?|ftp):\/\/|www\.\S+|\b(?:javascript|vbscript):|data:text\/html|\b(?:\d{1,3}\.){3}\d{1,3}\b)/iu.test(deobfuscatedLinkText)) {
     return true;
   }
 
   const domainPattern = /\b(?:[\p{L}\p{N}-]+\.)+([\p{L}]{2,})\b([/:?#]\S*)?/giu;
-  for (const match of text.matchAll(domainPattern)) {
+  for (const match of deobfuscatedLinkText.matchAll(domainPattern)) {
     const extension = (match[1] ?? "").toLowerCase();
     const trailingUrlPart = match[2] ?? "";
     if (!NON_LINK_FILE_EXTENSIONS.has(extension) || trailingUrlPart.length > 0) {
@@ -317,7 +467,12 @@ export function inspectCommentContent(
     containsTermMatch(collapsedSpaced, collapsedCleaned, blockedTerms);
 
   // 2. Check spam terms and single-comment word flooding
-  const spamTerms = ["click here", "free money", "crypto giveaway", "buy followers", ...(options.spamTerms ?? [])];
+  const spamTerms = [
+    "click here", "free money", "crypto giveaway", "buy followers", "promo code", "discount code",
+    "limited time offer", "dm me for", "message me for", "join my telegram", "join my whatsapp",
+    "guaranteed returns", "earn money fast", "affiliate link", "buy now",
+    ...(options.spamTerms ?? []),
+  ];
   const hasWordFlooding = /\b([\p{L}\p{N}]{2,})\b(?:\s+\1\b){7,}/iu.test(spaced);
   const containsSpam =
     hasWordFlooding ||
@@ -340,13 +495,24 @@ export function inspectCommentContent(
     (visibleChars.length > 8 && unusualCount / visibleChars.length > 0.7);
 
   // 5. Check personal insults and harassment (Multilingual)
-  const sentences = normalized.split(/[.!?;\n]+/u).map((sentence) => sentence.trim()).filter(Boolean);
+  // Preserve punctuation inside obfuscated words, while still separating
+  // sentence-level context at normal punctuation followed by whitespace.
+  const sentences = normalized.split(/(?:[.!?;]\s+|\n+)/u).map((sentence) => sentence.trim()).filter(Boolean);
   const containsInsultTerm = sentences.some((sentence) => containsTargetedInsult(sentence, PERSONAL_INSULT_TERMS));
 
   const containsHarassmentPhrase = sentences.some((sentence) => containsTargetedHarassment(sentence, HARASSMENT_PHRASES));
 
   const matchesTargetedPattern = TARGETED_HARASSMENT_PATTERNS.some((pattern) =>
     pattern.test(normalized) || pattern.test(cleaned) || pattern.test(collapsedCleaned),
+  );
+  // Splitting only at sentence punctuation followed by whitespace preserves
+  // forms such as "M.u.s.l.i.m.s" for the evasion-aware phrase matcher.
+  const containsThreat = sentences.some((sentence) => matchesPhraseTerms(sentence, THREAT_PHRASES));
+  const containsHateSpeech = sentences.some((sentence) =>
+    matchesNormalizedPatterns(sentence, HATE_SPEECH_PATTERNS) || matchesPhraseTerms(sentence, HATE_SPEECH_PHRASES),
+  );
+  const containsSexualHarassment = sentences.some((sentence) =>
+    matchesNormalizedPatterns(sentence, SEXUAL_HARASSMENT_PATTERNS) || matchesPhraseTerms(sentence, SEXUAL_HARASSMENT_PHRASES),
   );
 
   const violations: CommentSafetyViolation[] = [];
@@ -356,12 +522,20 @@ export function inspectCommentContent(
   if (hasSymbolFlooding) violations.push("REPEATED_SYMBOLS");
   if (containsHarassmentPhrase || matchesTargetedPattern) violations.push("HARASSMENT");
   if (containsInsultTerm || matchesTargetedPattern) violations.push("PERSONAL_ATTACK");
+  if (containsThreat) violations.push("THREAT");
+  if (containsHateSpeech) violations.push("HATE_SPEECH");
+  if (containsSexualHarassment) violations.push("SEXUAL_HARASSMENT");
 
   const isProhibited = containsProhibited || containsSpam || containsLink || hasSymbolFlooding;
-  const requiresReview = !isProhibited && (containsInsultTerm || containsHarassmentPhrase || matchesTargetedPattern);
-  const reviewReason = requiresReview
-    ? "Flagged for moderator review: detected personal insults or harassment"
-    : undefined;
+  const requiresReview = !isProhibited && (
+    containsInsultTerm || containsHarassmentPhrase || matchesTargetedPattern ||
+    containsThreat || containsHateSpeech || containsSexualHarassment
+  );
+  const reviewReason = !requiresReview
+    ? undefined
+    : containsThreat || containsHateSpeech || containsSexualHarassment
+      ? "Flagged for moderator review: potentially abusive content"
+      : "Flagged for moderator review: detected personal insults or harassment";
 
   return {
     normalized,

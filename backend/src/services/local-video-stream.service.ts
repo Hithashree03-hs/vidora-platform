@@ -75,25 +75,72 @@ export function createLocalFileStreamResponse(filePath: string, rangeHeader?: st
 
   let status = 200;
   let start = 0;
-  let end = totalSize - 1;
+  let end = Math.max(0, totalSize - 1);
   let contentLength = totalSize;
   let contentRange: string | null = null;
 
   if (rangeHeader && rangeHeader.startsWith("bytes=")) {
-    const parts = rangeHeader.replace(/bytes=/u, "").split("-");
-    const parsedStart = parseInt(parts[0], 10);
-    const parsedEnd = parts[1] ? parseInt(parts[1], 10) : totalSize - 1;
+    const spec = rangeHeader.replace(/bytes=/u, "").split(",")[0]?.trim() ?? "";
+    const dashIndex = spec.indexOf("-");
+    if (dashIndex !== -1) {
+      const startPart = spec.slice(0, dashIndex).trim();
+      const endPart = spec.slice(dashIndex + 1).trim();
 
-    if (!isNaN(parsedStart) && parsedStart < totalSize) {
-      start = Math.max(0, parsedStart);
-      end = !isNaN(parsedEnd) && parsedEnd < totalSize ? parsedEnd : totalSize - 1;
-      contentLength = end - start + 1;
-      status = 206;
-      contentRange = `bytes ${start}-${end}/${totalSize}`;
+      let parsedStart: number | null = null;
+      let parsedEnd: number | null = null;
+
+      if (startPart === "" && /^\d+$/u.test(endPart)) {
+        // Suffix byte range: bytes=-N
+        const suffixLength = parseInt(endPart, 10);
+        if (suffixLength > 0 && totalSize > 0) {
+          parsedStart = Math.max(0, totalSize - suffixLength);
+          parsedEnd = totalSize - 1;
+        } else {
+          parsedStart = totalSize;
+          parsedEnd = -1;
+        }
+      } else if (/^\d+$/u.test(startPart) && (endPart === "" || /^\d+$/u.test(endPart))) {
+        parsedStart = parseInt(startPart, 10);
+        parsedEnd = endPart === ""
+          ? totalSize - 1
+          : Math.min(parseInt(endPart, 10), totalSize - 1);
+      }
+
+      if (
+        parsedStart !== null &&
+        parsedEnd !== null &&
+        totalSize > 0 &&
+        parsedStart >= 0 &&
+        parsedStart < totalSize &&
+        parsedEnd >= parsedStart
+      ) {
+        start = parsedStart;
+        end = parsedEnd;
+        contentLength = end - start + 1;
+        status = 206;
+        contentRange = `bytes ${start}-${end}/${totalSize}`;
+      } else if (parsedStart !== null) {
+        const emptyHeaders = new Map<string, string>([
+          ["content-type", "video/mp4"],
+          ["content-length", "0"],
+          ["accept-ranges", "bytes"],
+          ["content-range", `bytes */${totalSize}`],
+        ]);
+        return {
+          status: 416,
+          ok: false,
+          headers: {
+            get(name: string): string | null {
+              return emptyHeaders.get(name.toLowerCase()) ?? null;
+            },
+          },
+          body: Readable.toWeb(Readable.from([])),
+        };
+      }
     }
   }
 
-  const nodeStream = fs.createReadStream(filePath, { start, end });
+  const nodeStream = totalSize > 0 ? fs.createReadStream(filePath, { start, end }) : Readable.from([]);
   const webStream = Readable.toWeb(nodeStream);
 
   const headersMap = new Map<string, string>([

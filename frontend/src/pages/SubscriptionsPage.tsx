@@ -8,21 +8,8 @@ import {
   requestRazorpayTestOrder,
 } from "../services/subscriptionCheckout";
 import { API_BASE_URL, apiFetch } from "../services/api";
-
-export type BillingPeriod = "MONTHLY" | "QUARTERLY" | "YEARLY";
-
-export type SubscriptionPlanView = {
-  id: string;
-  name: string;
-  amountPaise: number;
-  downloadsPerDay: number | null;
-  downloadsPerMonth?: number | null;
-  dailyWatchMinutes?: number | null;
-  maxStreamingQuality?: "480p" | "720p" | "1080p";
-  priorityContent?: boolean;
-  adFree?: boolean;
-  billingOptions: Array<{ period: string; amountPaise: number; months: number }>;
-};
+import { parseSubscriptionPlansResponse } from "../services/subscriptionPlans";
+import type { BillingPeriod, SubscriptionPlanView } from "../services/subscriptionPlans";
 
 export interface SubscriptionsPageProps {
   token: string;
@@ -30,73 +17,6 @@ export interface SubscriptionsPageProps {
   user: { name: string; email: string };
   onPlanUpdated?: (newPlan: string) => void;
 }
-
-export const defaultPlans: SubscriptionPlanView[] = [
-  {
-    id: "FREE",
-    name: "Free",
-    amountPaise: 0,
-    downloadsPerDay: 1,
-    downloadsPerMonth: 30,
-    dailyWatchMinutes: 120,
-    maxStreamingQuality: "480p",
-    priorityContent: false,
-    adFree: true,
-    billingOptions: [
-      { period: "MONTHLY", amountPaise: 0, months: 1 },
-      { period: "QUARTERLY", amountPaise: 0, months: 3 },
-      { period: "YEARLY", amountPaise: 0, months: 12 },
-    ],
-  },
-  {
-    id: "BRONZE",
-    name: "Bronze",
-    amountPaise: 19900,
-    downloadsPerDay: 5,
-    downloadsPerMonth: 150,
-    dailyWatchMinutes: 240,
-    maxStreamingQuality: "720p",
-    priorityContent: true,
-    adFree: true,
-    billingOptions: [
-      { period: "MONTHLY", amountPaise: 19900, months: 1 },
-      { period: "QUARTERLY", amountPaise: 53700, months: 3 },
-      { period: "YEARLY", amountPaise: 191000, months: 12 },
-    ],
-  },
-  {
-    id: "SILVER",
-    name: "Silver",
-    amountPaise: 39900,
-    downloadsPerDay: 15,
-    downloadsPerMonth: 450,
-    dailyWatchMinutes: 480,
-    maxStreamingQuality: "1080p",
-    priorityContent: true,
-    adFree: true,
-    billingOptions: [
-      { period: "MONTHLY", amountPaise: 39900, months: 1 },
-      { period: "QUARTERLY", amountPaise: 107700, months: 3 },
-      { period: "YEARLY", amountPaise: 383000, months: 12 },
-    ],
-  },
-  {
-    id: "GOLD",
-    name: "Gold",
-    amountPaise: 69900,
-    downloadsPerDay: null,
-    downloadsPerMonth: null,
-    dailyWatchMinutes: null,
-    maxStreamingQuality: "1080p",
-    priorityContent: true,
-    adFree: true,
-    billingOptions: [
-      { period: "MONTHLY", amountPaise: 69900, months: 1 },
-      { period: "QUARTERLY", amountPaise: 188700, months: 3 },
-      { period: "YEARLY", amountPaise: 671000, months: 12 },
-    ],
-  },
-];
 
 function sleep(ms: number) {
   return new Promise<void>((resolve) => window.setTimeout(resolve, ms));
@@ -108,7 +28,10 @@ export default function SubscriptionsPage({
   user,
   onPlanUpdated,
 }: SubscriptionsPageProps) {
-  const [plans, setPlans] = useState<SubscriptionPlanView[]>(defaultPlans);
+  const [plans, setPlans] = useState<SubscriptionPlanView[]>([]);
+  const [plansLoading, setPlansLoading] = useState(true);
+  const [plansError, setPlansError] = useState("");
+  const [plansRevision, setPlansRevision] = useState(0);
   const [billingPeriod, setBillingPeriod] = useState<BillingPeriod>("MONTHLY");
   const [checkoutPlan, setCheckoutPlan] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -117,27 +40,36 @@ export default function SubscriptionsPage({
 
   useEffect(() => {
     let active = true;
+    setPlans([]);
+    setPlansLoading(true);
+    setPlansError("");
     void fetch(`${API_BASE_URL}/subscriptions/plans`, {
       headers: { Authorization: `Bearer ${token}` },
     })
-      .then((r) => r.json())
-      .then((result: { success?: boolean; data?: SubscriptionPlanView[] }) => {
-        if (active && result.success && Array.isArray(result.data)) {
-          setPlans(result.data);
-        }
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Plan request failed");
+        const result = parseSubscriptionPlansResponse(await response.json());
+        if (!result) throw new Error("Invalid plan response");
+        if (active) setPlans(result);
       })
       .catch(() => {
-        // Silently fall back to hardcoded default pricing
-      });
+        if (active) setPlansError("Plan and price information is unavailable. Retry before choosing a plan.");
+      })
+      .finally(() => { if (active) setPlansLoading(false); });
 
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [token, plansRevision]);
 
   const handleChoosePlan = async (targetPlanId: string) => {
     if (checkoutPlan) return;
-    if (targetPlanId === currentPlan.toUpperCase()) return;
+    if (targetPlanId === "FREE" && targetPlanId === currentPlan.toUpperCase()) return;
+    const selectedPlan = plans.find((plan) => plan.id === targetPlanId);
+    if (plansLoading || plansError || !selectedPlan || (targetPlanId !== "FREE" && !selectedPlan.billingOptions.some((option) => option.period === billingPeriod))) {
+      setError("Current plan and price information is unavailable. Retry the plan check before continuing.");
+      return;
+    }
 
     setCheckoutPlan(targetPlanId);
     setError("");
@@ -274,10 +206,14 @@ export default function SubscriptionsPage({
         Current plan: <strong>{currentPlan.toUpperCase()}</strong>
       </p>
 
+      {plansLoading && <p role="status">Loading current plan and price information…</p>}
+      {plansError && <p role="alert">{plansError} <button type="button" onClick={() => setPlansRevision((revision) => revision + 1)}>Retry plans</button></p>}
+
       <label htmlFor="billing-period-select">Billing period</label>
       <select
         id="billing-period-select"
         value={billingPeriod}
+        disabled={plansLoading || Boolean(plansError)}
         onChange={(e) => {
           setBillingPeriod(e.target.value as BillingPeriod);
           setError("");
@@ -289,9 +225,9 @@ export default function SubscriptionsPage({
       </select>
 
       <div className="plans-grid">
-        {plans.map((plan) => {
+        {!plansLoading && !plansError && plans.map((plan) => {
           const option = plan.billingOptions.find((opt) => opt.period === billingPeriod);
-          const price = plan.id === "FREE" ? "INR 0" : `INR ${Math.round((option?.amountPaise ?? 0) / 100)}`;
+          const price = plan.id === "FREE" ? "INR 0" : option ? `INR ${Math.round(option.amountPaise / 100)}` : "Unavailable";
           const isCurrent = plan.id === currentPlan.toUpperCase();
 
           return (
@@ -310,17 +246,17 @@ export default function SubscriptionsPage({
               <p>
                 {plan.downloadsPerMonth === null
                   ? "Unlimited downloads each month"
-                  : `${plan.downloadsPerMonth ?? (plan.downloadsPerDay === null ? "Unlimited" : plan.downloadsPerDay * 30)} downloads/month`}
+                  : `${plan.downloadsPerMonth} downloads/month`}
               </p>
 
               <button
                 type="button"
                 className="continue-button"
                 onClick={() => void handleChoosePlan(plan.id)}
-                disabled={checkoutPlan !== null || isCurrent}
+                disabled={plansLoading || Boolean(plansError) || checkoutPlan !== null || (isCurrent && plan.id === "FREE") || (plan.id !== "FREE" && !option)}
               >
                 {isCurrent
-                  ? "Current plan"
+                  ? plan.id === "FREE" ? "Current plan" : "Renew plan"
                   : plan.id === "FREE"
                     ? checkoutPlan === "FREE" ? "Switching..." : "Switch to Free at expiry"
                     : checkoutPlan === plan.id

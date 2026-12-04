@@ -78,14 +78,31 @@ export function formatReactionAriaLabel(
 export const ALLOWED_REPORT_REASONS = [
   "SPAM",
   "HARASSMENT",
+  "HATE_SPEECH",
   "OFFENSIVE",
+  "IMPERSONATION",
+  "MISINFORMATION",
   "OTHER",
 ] as const;
 
 export type ReportReason = (typeof ALLOWED_REPORT_REASONS)[number];
 
+export const REPORT_REASON_LABELS: Record<ReportReason, string> = {
+  SPAM: "Spam",
+  HARASSMENT: "Harassment or bullying",
+  HATE_SPEECH: "Hate speech",
+  OFFENSIVE: "Inappropriate or abusive content",
+  IMPERSONATION: "Impersonation",
+  MISINFORMATION: "Misinformation",
+  OTHER: "Other",
+};
+
 export function isValidReportReason(reason: string): reason is ReportReason {
   return (ALLOWED_REPORT_REASONS as readonly string[]).includes(reason);
+}
+
+export function getReportReasonLabel(reason: string): string {
+  return isValidReportReason(reason) ? REPORT_REASON_LABELS[reason] : REPORT_REASON_LABELS.OTHER;
 }
 
 export function sanitizeReportDetails(details: string | null | undefined): string | undefined {
