@@ -461,6 +461,11 @@ export function isUsableCameraTrack(track: MediaStreamTrack | null | undefined, 
   return true;
 }
 
+/** Whether an already acquired camera can still produce frames for a call. */
+export function isCameraTrackHealthy(track: MediaStreamTrack | null | undefined): boolean {
+  return Boolean(track && track.kind === "video" && track.readyState === "live" && track.enabled && track.muted !== true);
+}
+
 export type CameraTrackVerification = "settings" | "constraint" | "unverified";
 
 /** Reports whether camera selection came from browser-reported settings or only the request. */
@@ -664,14 +669,11 @@ export async function acquireCameraTrackWithLockRecovery(options: {
   const triggerName = triggerLockError && typeof triggerLockError === "object" && "name" in triggerLockError
     ? String(triggerLockError.name)
     : "";
-  if (
-    triggerName === "AbortError" &&
-    options.currentTrack?.readyState === "live" &&
-    isCameraHardwareBusyError(triggerLockError)
-  ) {
-    // AbortError can describe either a cancelled request or a short camera
-    // startup race. Retry once while preserving the live camera before using
-    // the hardware-release fallback.
+  if (triggerName === "AbortError" && !options.signal?.aborted) {
+    // Android Chromium sometimes reports a transient camera startup AbortError
+    // without the hardware-specific message used by isCameraHardwareBusyError.
+    // Retry once without stopping the current camera. A real operation cancel
+    // is handled by the signal checks above and never reaches this retry.
     await delayWithAbort(CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS[0], options.signal);
     finalAttempt = await tryCandidates();
     if (finalAttempt.track) {
@@ -679,20 +681,24 @@ export async function acquireCameraTrackWithLockRecovery(options: {
     }
     triggerLockError = finalAttempt.lockError ?? finalAttempt.lastError;
   }
-  if (
-    isCameraHardwareBusyError(triggerLockError) &&
-    options.currentTrack &&
-    options.currentTrack.readyState === "live"
-  ) {
-    options.currentTrack.stop();
-    // Android camera drivers release the sensor asynchronously. Retry with a
-    // bounded backoff rather than racing the old sensor's shutdown.
+
+  const cameraIsBusy = isCameraHardwareBusyError(triggerLockError);
+  const currentTrackIsLive = options.currentTrack?.readyState === "live";
+  if (cameraIsBusy && currentTrackIsLive) {
+    // Only release the old track when the browser positively reports a camera
+    // lock/start failure. Do not stop a healthy camera for an unrelated abort.
+    options.currentTrack!.stop();
+  }
+
+  if (cameraIsBusy) {
+    // A dead track may still have a hardware source winding down on Android.
+    // Retry with bounded backoff even when there is no live track left to stop.
     let retryAttempt: Awaited<ReturnType<typeof tryCandidates>> | null = null;
     for (const delayMs of CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS) {
       await delayWithAbort(delayMs, options.signal);
       retryAttempt = await tryCandidates();
       if (retryAttempt.track) {
-        return { nextTrack: retryAttempt.track, previousTrackStopped: true, verification: retryAttempt.verification ?? "unverified" };
+        return { nextTrack: retryAttempt.track, previousTrackStopped: cameraIsBusy && currentTrackIsLive, verification: retryAttempt.verification ?? "unverified" };
       }
       const retryFailure = retryAttempt.lockError ?? retryAttempt.lastError;
       if (!isCameraHardwareBusyError(retryFailure)) break;
@@ -736,7 +742,7 @@ export async function acquireCameraTrackWithLockRecovery(options: {
     const cause = retryAttempt?.lastError ?? retryAttempt?.lockError ?? triggerLockError;
     throw new CameraSwitchError(
       cause instanceof Error ? cause.message : "Could not switch camera device.",
-      { cause, restoredTrack, previousTrackStopped: true },
+      { cause, restoredTrack, previousTrackStopped: cameraIsBusy && currentTrackIsLive },
     );
   }
 

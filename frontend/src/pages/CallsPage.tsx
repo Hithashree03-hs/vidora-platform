@@ -35,6 +35,7 @@ import {
   canSwitchCameraFacing,
   enumerateCallDevices,
   inferCameraFacingMode,
+  isCameraTrackHealthy,
   isUsableCameraTrack,
   getCameraTrackVerification,
   replaceOutgoingVideoTrackAcrossPeers,
@@ -1826,43 +1827,71 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         if (cause instanceof CameraSwitchError && cause.restoredTrack && cause.restoredTrack.readyState !== "ended") cause.restoredTrack.stop();
         return false;
       }
-      if (cause instanceof CameraSwitchError && cause.previousTrackStopped) {
-        if (cause.restoredTrack) {
-          cause.restoredTrack.enabled = options.enabled;
+      const previousTrackStopped = cause instanceof CameraSwitchError && cause.previousTrackStopped;
+      const previousTrackUnavailable = options.enabled && !isCameraTrackHealthy(currentTrack);
+      if (previousTrackStopped || previousTrackUnavailable) {
+        const restoreCandidates = options.restoreConstraintsList?.length
+          ? options.restoreConstraintsList
+          : options.restoreConstraints
+            ? [options.restoreConstraints]
+            : [];
+        let restoredTrack = cause instanceof CameraSwitchError ? cause.restoredTrack : null;
+        if (restoredTrack && !isCameraTrackHealthy(restoredTrack) && restoredTrack !== currentTrack && restoredTrack.readyState !== "ended") {
+          restoredTrack.stop();
+          restoredTrack = null;
+        }
+        if ((!restoredTrack || !isCameraTrackHealthy(restoredTrack)) && restoreCandidates.length > 0) {
+          try {
+            const recovered = await acquireCameraTrackWithLockRecovery({
+              constraintsList: restoreCandidates,
+              currentTrack: currentTrack?.readyState === "live" ? currentTrack : null,
+              signal: options.operation.signal,
+            });
+            restoredTrack = recovered.nextTrack;
+          } catch (restoreError) {
+            restoredTrack = restoreError instanceof CameraSwitchError ? restoreError.restoredTrack : null;
+          }
+        }
+        if (restoredTrack && !isCameraTrackHealthy(restoredTrack) && restoredTrack !== currentTrack && restoredTrack.readyState !== "ended") {
+          restoredTrack.stop();
+          restoredTrack = null;
+        }
+        if (restoredTrack && isCameraTrackHealthy(restoredTrack)) {
+          restoredTrack.enabled = options.enabled;
           try {
             await replaceOutgoingVideoTrackAcrossPeers(
               peerConnections.current.values(),
-              cause.restoredTrack,
-              null,
+              restoredTrack,
+              currentTrack,
               options.operation.signal,
             );
             if (!isCameraOperationCurrent(options.operation)) {
-              if (cause.restoredTrack.readyState !== "ended") cause.restoredTrack.stop();
+              if (restoredTrack.readyState !== "ended") restoredTrack.stop();
               return false;
             }
           } catch (replaceError) {
             if (!isCameraOperationCurrent(options.operation)) {
-              if (cause.restoredTrack.readyState !== "ended") cause.restoredTrack.stop();
+              if (restoredTrack.readyState !== "ended") restoredTrack.stop();
               return false;
             }
             if (replaceError instanceof VideoTrackReplacementError && replaceError.recoveryRequired) {
-              markP2PCameraRecoveryRequired([cause.restoredTrack, currentTrack]);
+              markP2PCameraRecoveryRequired([restoredTrack, currentTrack]);
               return false;
             }
             if (replaceError instanceof VideoTrackReplacementError && replaceError.allSendersDetached) {
-              markP2PCameraOffAfterTrackFailure([cause.restoredTrack, currentTrack]);
+              markP2PCameraOffAfterTrackFailure([restoredTrack, currentTrack]);
               return false;
             }
-            if (cause.restoredTrack.readyState !== "ended") cause.restoredTrack.stop();
+            if (restoredTrack.readyState !== "ended") restoredTrack.stop();
             markP2PCameraOffAfterTrackFailure([currentTrack]);
             setError("The previous camera could not be restored. Video was turned off; choose a camera to turn it back on.");
             return false;
           }
-          const restoredStream = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), cause.restoredTrack]);
+          const restoredStream = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), restoredTrack]);
           localStreamRef.current = restoredStream;
           setLocalStream(restoredStream);
-          cameraVerificationRef.current = getCameraTrackVerification(cause.restoredTrack, options.restoreConstraints, true);
-          syncSelectedCameraState(cause.restoredTrack);
+          cameraVerificationRef.current = getCameraTrackVerification(restoredTrack, options.restoreConstraints, true);
+          syncSelectedCameraState(restoredTrack);
         } else {
           try {
             await replaceOutgoingVideoTrackAcrossPeers(

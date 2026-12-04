@@ -184,6 +184,7 @@ describe("ParticipantVideoGrid", () => {
     expect(gridSource).toContain('"resize"');
     expect(gridSource).toContain('"canplay"');
     expect(gridSource).toContain("hasLiveVideoTrack()");
+    expect(gridSource).toContain("attachVideoStreamWithRetries(element, stream");
     // Cleanup for [stream, isCameraOff, onVideoStateChange] must not blank srcObject between live streams
     const streamEffectSection = gridSource.slice(
       gridSource.indexOf("hasLiveVideoTrack"),

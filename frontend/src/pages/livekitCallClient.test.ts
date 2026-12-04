@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionState, RoomEvent, Track } from "livekit-client";
-import { CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS } from "./callDeviceSelection";
+import { CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS, CameraSwitchError } from "./callDeviceSelection";
 import { LiveKitCallSession } from "./livekitCallClient";
 
 // Create hoisted mock definitions for Room
@@ -705,6 +705,59 @@ describe("LiveKitCallSession", () => {
       expect(session.getPreferredVideoDeviceId()).toBe("cam-front");
       expect(session.getPreferredCameraFacingMode()).toBe("user");
       expect(mockRoomInstance.disconnect).not.toHaveBeenCalled();
+    });
+
+    it("restores a camera released during acquisition when a later LiveKit replace error omits the stopped flag", async () => {
+      stubFrameProducingDocument();
+      const frontTrack = createTrack({ id: "v-front", deviceId: "cam-front", facingMode: "user" });
+      const rearTrack = createTrack({ id: "v-rear", deviceId: "cam-rear", facingMode: "environment" });
+      const restoredFront = createTrack({ id: "v-front-restored", deviceId: "cam-front", facingMode: "user" });
+      const micTrack = createTrack({ id: "a-mic", deviceId: "mic-1", kind: "audio" });
+      let activeTrack = frontTrack;
+      const replaceTrack = vi.fn(async (nextTrack: MediaStreamTrack) => {
+        if (nextTrack === rearTrack) {
+          throw new CameraSwitchError("LiveKit rejected the camera replacement", { previousTrackStopped: false });
+        }
+        activeTrack = nextTrack;
+      });
+      const cameraPublication = {
+        get mediaStreamTrack() { return activeTrack; },
+        sender: { track: frontTrack },
+        isMuted: false,
+        replaceTrack,
+      };
+      mockRoomInstance.localParticipant.getTrackPublications.mockReturnValue([
+        { source: "camera", track: cameraPublication },
+        { source: "microphone", track: { mediaStreamTrack: micTrack } },
+      ]);
+      const busy = new Error("Could not start video source");
+      busy.name = "NotReadableError";
+      const getUserMedia = vi.fn(async ({ video }: { video: MediaTrackConstraints }) => {
+        const constraint = video as MediaTrackConstraints & { deviceId?: { exact?: string }; facingMode?: { exact?: string; ideal?: string } };
+        if (constraint.deviceId?.exact === "cam-rear" || constraint.facingMode?.exact === "environment" || constraint.facingMode?.ideal === "environment") {
+          if (frontTrack.readyState === "live") throw busy;
+          return { getVideoTracks: () => [rearTrack], getTracks: () => [rearTrack] };
+        }
+        return { getVideoTracks: () => [restoredFront], getTracks: () => [restoredFront] };
+      });
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+
+      const session = new LiveKitCallSession();
+      await session.connect("wss://livekit.example.com", "mock-token", {
+        cameraEnabled: true,
+        microphoneEnabled: true,
+        videoDeviceId: "cam-front",
+      });
+
+      await expect(session.switchCameraFacingMode("environment", ["cam-rear"])).resolves.toBe(false);
+
+      expect(frontTrack.readyState).toBe("ended");
+      expect(rearTrack.stop).toHaveBeenCalledOnce();
+      expect(replaceTrack).toHaveBeenNthCalledWith(2, restoredFront, { userProvidedTrack: false });
+      expect(session.getActiveVideoTrack()).toBe(restoredFront);
+      expect(session.getLocalMediaStream()?.getTracks()).toEqual([restoredFront, micTrack]);
+      expect(micTrack.readyState).toBe("live");
+      expect(mockRoomInstance.localParticipant.setCameraEnabled).not.toHaveBeenLastCalledWith(false);
     });
 
     it("handles Android camera-busy AbortError/NotReadableError without premature stop before lock failure and recovers after backoff", async () => {

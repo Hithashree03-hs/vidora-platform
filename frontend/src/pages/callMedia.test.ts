@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { attachVideoStream, getLocalTrackEnabled, getMediaAccessError, mergeRemoteMediaTracks, removeRemoteMediaTrack, setLocalTrackEnabled, stopMediaStream, waitForVideoTrackFrame } from "./callMedia";
+import { attachVideoStream, attachVideoStreamWithRetries, getLocalTrackEnabled, getMediaAccessError, mergeRemoteMediaTracks, removeRemoteMediaTrack, setLocalTrackEnabled, stopMediaStream, waitForVideoTrackFrame } from "./callMedia";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -49,6 +49,49 @@ describe("local call media", () => {
   it("reports playback rejection instead of clearing the preview error", async () => {
     const video = { srcObject: null, play: vi.fn().mockRejectedValue(new Error("autoplay blocked")) } as unknown as HTMLVideoElement;
     await expect(attachVideoStream(video, {} as MediaStream)).resolves.toBe(false);
+  });
+
+  it("reattaches the same local preview stream after a transient mobile playback failure", async () => {
+    const stream = {} as MediaStream;
+    const video = {
+      srcObject: null,
+      play: vi.fn().mockRejectedValueOnce(new Error("temporary decoder startup failure")).mockResolvedValue(undefined),
+      requestVideoFrameCallback: vi.fn((callback: VideoFrameRequestCallback) => {
+        queueMicrotask(() => callback(1, { width: 640, height: 480 } as VideoFrameCallbackMetadata));
+        return 1;
+      }),
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+
+    await expect(attachVideoStreamWithRetries(video, stream, { retryDelaysMs: [0], firstFrameTimeoutMs: 100 }))
+      .resolves.toBe(true);
+    expect(video.srcObject).toBe(stream);
+    expect(video.play).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels preview playback retries when the tile is replaced or unmounted", async () => {
+    const controller = new AbortController();
+    const stream = {} as MediaStream;
+    const video = {
+      srcObject: null,
+      play: vi.fn().mockRejectedValue(new Error("temporary decoder startup failure")),
+      requestVideoFrameCallback: vi.fn(() => 1),
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+
+    const attachment = attachVideoStreamWithRetries(video, stream, {
+      signal: controller.signal,
+      retryDelaysMs: [1_000],
+      firstFrameTimeoutMs: 100,
+    });
+    await Promise.resolve();
+    controller.abort();
+    await expect(attachment).resolves.toBe(false);
+    expect(video.play).toHaveBeenCalledOnce();
   });
 
   it("fails when playback starts but no rendered video frame arrives before timeout", async () => {

@@ -14,6 +14,7 @@ import {
   getParticipantInitials,
   inferCameraFacingMode,
   isCameraHardwareBusyError,
+  isCameraTrackHealthy,
   replaceOutgoingVideoTrackAcrossPeers,
   requestPreviewStream,
   selectCameraCandidatesForFacing,
@@ -53,6 +54,19 @@ describe("callDeviceSelection", () => {
       expect(isUsableCameraTrack(track, request)).toBe(true);
       expect(getCameraTrackVerification(track, request)).toBe("unverified");
       expect(getCameraTrackVerification(track, request, true)).toBe("constraint");
+    });
+
+    it("does not treat ended, muted, disabled, or stale camera tracks as healthy output", () => {
+      const healthy = { kind: "video", readyState: "live", enabled: true, muted: false } as unknown as MediaStreamTrack;
+      const muted = { kind: "video", readyState: "live", enabled: true, muted: true } as unknown as MediaStreamTrack;
+      const ended = { kind: "video", readyState: "ended", enabled: true, muted: false } as unknown as MediaStreamTrack;
+      const disabled = { kind: "video", readyState: "live", enabled: false, muted: false } as unknown as MediaStreamTrack;
+
+      expect(isCameraTrackHealthy(healthy)).toBe(true);
+      expect(isCameraTrackHealthy(muted)).toBe(false);
+      expect(isCameraTrackHealthy(ended)).toBe(false);
+      expect(isCameraTrackHealthy(disabled)).toBe(false);
+      expect(isCameraTrackHealthy(null)).toBe(false);
     });
 
     it("waits for a muted live camera track to unmute before reporting readiness", async () => {
@@ -554,6 +568,74 @@ describe("callDeviceSelection", () => {
       }
     });
 
+    it("retries a transient generic Android AbortError once without stopping the active camera", async () => {
+      const currentTrack = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const rearTrack = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ deviceId: "cam-rear", facingMode: "environment" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const abort = new Error("The operation was aborted");
+      abort.name = "AbortError";
+      const getUserMedia = vi.fn()
+        .mockRejectedValueOnce(abort)
+        .mockResolvedValueOnce({ getVideoTracks: () => [rearTrack], getTracks: () => [rearTrack] });
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+
+      const result = await acquireCameraTrackWithLockRecovery({
+        constraintsList: [{ deviceId: { exact: "cam-rear" } }],
+        currentTrack,
+      });
+
+      expect(result.nextTrack).toBe(rearTrack);
+      expect(result.previousTrackStopped).toBe(false);
+      expect(getUserMedia).toHaveBeenCalledTimes(2);
+      expect(currentTrack.stop).not.toHaveBeenCalled();
+    });
+
+    it("retries a transient busy camera request when the prior Android track has already ended", async () => {
+      const currentTrack = {
+        kind: "video",
+        get readyState() { return "ended"; },
+        enabled: true,
+        muted: false,
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const rearTrack = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ deviceId: "cam-rear", facingMode: "environment" }),
+        stop: vi.fn(),
+      } as unknown as MediaStreamTrack;
+      const busy = new Error("Could not start video source");
+      busy.name = "NotReadableError";
+      const getUserMedia = vi.fn()
+        .mockRejectedValueOnce(busy)
+        .mockResolvedValueOnce({ getVideoTracks: () => [rearTrack], getTracks: () => [rearTrack] });
+      vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+
+      const result = await acquireCameraTrackWithLockRecovery({
+        constraintsList: [{ deviceId: { exact: "cam-rear" } }],
+        currentTrack,
+      });
+
+      expect(result.nextTrack).toBe(rearTrack);
+      expect(result.previousTrackStopped).toBe(false);
+      expect(getUserMedia).toHaveBeenCalledTimes(2);
+      expect(currentTrack.stop).not.toHaveBeenCalled();
+    });
+
     it("replaces outgoing video tracks across multiple group peers without closing connections", async () => {
       const prevTrack = { kind: "video", id: "front-track", readyState: "live" } as unknown as MediaStreamTrack;
       const nextTrack = { kind: "video", id: "rear-track", readyState: "live" } as unknown as MediaStreamTrack;
@@ -589,6 +671,49 @@ describe("callDeviceSelection", () => {
       expect(sender1.replaceTrack).toHaveBeenCalledWith(nextTrack);
       expect(sender2.replaceTrack).toHaveBeenCalledWith(nextTrack);
       expect(senderClosed.replaceTrack).not.toHaveBeenCalled();
+      expect(audioSender.replaceTrack).not.toHaveBeenCalled();
+    });
+
+    it("switches every P2P peer front -> rear -> front without replacing audio or reusing stopped tracks", async () => {
+      const createVideoTrack = (id: string) => {
+        let readyState: MediaStreamTrackState = "live";
+        return {
+          kind: "video",
+          id,
+          get readyState() { return readyState; },
+          enabled: true,
+          muted: false,
+          stop: vi.fn(() => { readyState = "ended"; }),
+        } as unknown as MediaStreamTrack;
+      };
+      const frontTrack = createVideoTrack("front-1");
+      const rearTrack = createVideoTrack("rear-1");
+      const returnedFrontTrack = createVideoTrack("front-2");
+      const micTrack = { kind: "audio", readyState: "live", enabled: true, stop: vi.fn() } as unknown as MediaStreamTrack;
+      const sender1 = { track: frontTrack, replaceTrack: vi.fn().mockImplementation(async function (this: { track: MediaStreamTrack | null }, track: MediaStreamTrack | null) { this.track = track; }) };
+      const sender2 = { track: frontTrack, replaceTrack: vi.fn().mockImplementation(async function (this: { track: MediaStreamTrack | null }, track: MediaStreamTrack | null) { this.track = track; }) };
+      const audioSender = { track: micTrack, replaceTrack: vi.fn() };
+      const makePeer = (videoSender: typeof sender1) => ({
+        signalingState: "stable",
+        connectionState: "connected",
+        getSenders: () => [audioSender, videoSender],
+      } as unknown as RTCPeerConnection);
+      const peers = [makePeer(sender1), makePeer(sender2)];
+
+      await replaceOutgoingVideoTrackAcrossPeers(peers, rearTrack, frontTrack);
+      frontTrack.stop();
+      await replaceOutgoingVideoTrackAcrossPeers(peers, returnedFrontTrack, rearTrack);
+      rearTrack.stop();
+
+      expect(sender1.track).toBe(returnedFrontTrack);
+      expect(sender2.track).toBe(returnedFrontTrack);
+      expect(sender1.replaceTrack.mock.calls.map(([track]) => track)).toEqual([rearTrack, returnedFrontTrack]);
+      expect(sender2.replaceTrack.mock.calls.map(([track]) => track)).toEqual([rearTrack, returnedFrontTrack]);
+      expect(returnedFrontTrack.readyState).toBe("live");
+      expect(frontTrack.readyState).toBe("ended");
+      expect(rearTrack.readyState).toBe("ended");
+      expect(micTrack.readyState).toBe("live");
+      expect(micTrack.stop).not.toHaveBeenCalled();
       expect(audioSender.replaceTrack).not.toHaveBeenCalled();
     });
 
@@ -852,6 +977,9 @@ describe("callDeviceSelection", () => {
       expect(callsPageSource).toContain("disabled={p2pCameraRecoveryRequired || sharing || !canSwitchCamera}");
       expect(callsPageSource).toContain("pendingP2pCameraSwitchRef.current = true;");
       expect(callsPageSource).toContain("pendingP2pDisallowDeviceIdRef.current");
+      expect(callsPageSource).toContain("const previousTrackUnavailable = options.enabled && !isCameraTrackHealthy(currentTrack);");
+      expect(callsPageSource).toContain("const restoredStream = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), restoredTrack]);");
+      expect(callsPageSource).toContain("restoredTrack,");
       expect(callsPageSource).toMatch(/replaceOutgoingVideoTrackAcrossPeers\(\s*peerConnections\.current\.values\(\),\s*null,\s*currentTrack,/);
       expect(callsPageSource).toContain("setLocalCameraEnabled(false);");
       expect(callsPageSource).toContain("setP2PCameraRecoveryRequired(true);");

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getParticipantInitials } from "./callDeviceSelection";
-import { attachVideoStream } from "./callMedia";
+import { attachVideoStreamWithRetries } from "./callMedia";
 
 export type GridParticipant = {
   userId: string;
@@ -139,7 +139,7 @@ export function ParticipantTile({
       const onOuterAbort = () => nextAttach.abort();
       controller.signal.addEventListener("abort", onOuterAbort, { once: true });
       reportVideoState("waiting");
-      void attachVideoStream(element, stream, { signal: nextAttach.signal }).then((started) => {
+      void attachVideoStreamWithRetries(element, stream, { signal: nextAttach.signal }).then((started) => {
         controller.signal.removeEventListener("abort", onOuterAbort);
         if (!active || nextAttach.signal.aborted) return;
         reportVideoState(started ? "rendering" : "unavailable");
@@ -285,7 +285,7 @@ export function ParticipantTile({
                 setVideoState("waiting");
                 reportedVideoStateRef.current = "waiting";
                 onVideoStateChange?.("waiting");
-                void attachVideoStream(element, stream, { signal: controller.signal }).then((started) => {
+                void attachVideoStreamWithRetries(element, stream, { signal: controller.signal }).then((started) => {
                   if (!controller.signal.aborted) {
                     const nextState = started ? "rendering" : "unavailable";
                     setVideoState(nextState);

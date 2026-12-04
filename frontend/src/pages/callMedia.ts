@@ -55,6 +55,48 @@ export async function attachVideoStream(
   }
 }
 
+const VIDEO_STREAM_ATTACH_RETRY_DELAYS_MS = [250, 500, 1_000] as const;
+
+/** Retry transient mobile playback/decoder stalls while keeping the same preview stream bound. */
+export async function attachVideoStreamWithRetries(
+  element: HTMLVideoElement | null,
+  stream: MediaStream | null,
+  options: {
+    signal?: AbortSignal;
+    firstFrameTimeoutMs?: number;
+    retryDelaysMs?: readonly number[];
+  } = {},
+): Promise<boolean> {
+  if (!element) return false;
+  const retryDelays = options.retryDelaysMs ?? VIDEO_STREAM_ATTACH_RETRY_DELAYS_MS;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    if (options.signal?.aborted) return false;
+    const attached = await attachVideoStream(element, stream, {
+      signal: options.signal,
+      firstFrameTimeoutMs: options.firstFrameTimeoutMs,
+      requireFreshFrame: true,
+    });
+    if (attached || options.signal?.aborted) return attached;
+    if (attempt === retryDelays.length) return false;
+
+    const delayMs = retryDelays[attempt];
+    await new Promise<void>((resolve) => {
+      if (options.signal?.aborted) return resolve();
+      const timeout = setTimeout(() => {
+        options.signal?.removeEventListener("abort", abort);
+        resolve();
+      }, Math.max(0, delayMs));
+      const abort = () => {
+        clearTimeout(timeout);
+        options.signal?.removeEventListener("abort", abort);
+        resolve();
+      };
+      options.signal?.addEventListener("abort", abort, { once: true });
+    });
+  }
+  return false;
+}
+
 /** Build a fresh aggregate stream when WebRTC delivers streamless track events. */
 export function mergeRemoteMediaTracks(
   current: MediaStream | null,

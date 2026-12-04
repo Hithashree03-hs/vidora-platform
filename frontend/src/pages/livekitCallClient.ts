@@ -20,6 +20,7 @@ import {
   CameraOperationCancelledError,
   CameraSwitchError,
   getCameraTrackVerification,
+  isCameraTrackHealthy,
   isCameraHardwareBusyError,
   type CameraTrackVerification,
   waitForCameraTrackReady,
@@ -731,13 +732,28 @@ export class LiveKitCallSession {
       }
       failure = err instanceof CameraSwitchError ? ((err as Error & { cause?: unknown }).cause ?? err) : err;
       if (err instanceof CameraSwitchError) {
-        previousTrackStopped = err.previousTrackStopped;
-        restoredTrack = err.restoredTrack;
-      } else if (previousTrackStopped && restoreConstraintsList.length > 0) {
+        // Keep the acquisition result: a later LiveKit replace/adoption error
+        // must not erase the fact that the old Android camera was released.
+        previousTrackStopped = previousTrackStopped || err.previousTrackStopped || !isCameraTrackHealthy(previousTrack);
+        restoredTrack = err.restoredTrack ?? restoredTrack;
+      } else {
+        previousTrackStopped = previousTrackStopped || !isCameraTrackHealthy(previousTrack);
+      }
+      if (
+        restoredTrack &&
+        !isCameraTrackHealthy(restoredTrack) &&
+        restoredTrack !== previousTrack &&
+        restoredTrack !== this.getActiveVideoTrack() &&
+        restoredTrack.readyState !== "ended"
+      ) {
+        restoredTrack.stop();
+        restoredTrack = null;
+      }
+      if ((!restoredTrack || !isCameraTrackHealthy(restoredTrack)) && previousTrackStopped && restoreConstraintsList.length > 0) {
         try {
           const recovered = await acquireCameraTrackWithLockRecovery({
             constraintsList: restoreConstraintsList,
-            currentTrack: null,
+            currentTrack: previousTrack?.readyState === "live" ? previousTrack : null,
             signal: operation.signal,
           });
           restoredTrack = recovered.nextTrack;
@@ -749,7 +765,7 @@ export class LiveKitCallSession {
 
     let restored = false;
     if (previousTrackStopped) {
-      if (restoredTrack) {
+      if (restoredTrack && isCameraTrackHealthy(restoredTrack)) {
         try {
           restored = await this.adoptLocalVideoTrack(room, camera, restoredTrack, operation);
         } catch {
