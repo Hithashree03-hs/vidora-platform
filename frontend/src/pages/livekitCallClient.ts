@@ -15,13 +15,20 @@ import type {
 } from "livekit-client";
 import {
   acquireCameraTrackWithLockRecovery,
+  buildCameraSwitchConstraints,
   CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS,
   CAMERA_TRACK_READY_TIMEOUT_MS,
   CameraOperationCancelledError,
   CameraSwitchError,
+  collectVideoOutboundStats,
+  describeVideoTrackDiagnostics,
   getCameraTrackVerification,
   isCameraTrackHealthy,
   isCameraHardwareBusyError,
+  isTrackLive,
+  recordCameraSwitchDiagnostic,
+  sanitizeCameraDiagnosticError,
+  stopTrackIfLive,
   type CameraTrackVerification,
   waitForCameraTrackReady,
   waitForCameraHardwareRelease,
@@ -39,10 +46,13 @@ type RestartableCameraTrack = {
   mediaStreamTrack?: MediaStreamTrack;
   sender?: RTCRtpSender;
   isMuted?: boolean;
+  isUpstreamPaused?: boolean;
   simulcastCodecs?: Map<string, SimulcastCodecSenderEntry>;
   restartTrack?: (options: { deviceId?: string; facingMode?: CameraFacingMode }) => Promise<void>;
   replaceTrack?: (track: MediaStreamTrack, options?: { userProvidedTrack?: boolean }) => Promise<unknown>;
   setDeviceId?: (deviceId: ConstrainDOMString) => Promise<boolean>;
+  resumeUpstream?: () => Promise<void>;
+  unmute?: () => Promise<unknown>;
 };
 type CameraOperationContext = { signal?: AbortSignal; generation: number; room: Room };
 
@@ -251,7 +261,7 @@ export class LiveKitCallSession {
 
     room.on(
       sdk.RoomEvent.TrackSubscribed,
-      (track: RemoteTrack, _publication: RemoteTrackPublication, participant: RemoteParticipant) => {
+      (track: RemoteTrack, publication: RemoteTrackPublication, participant: RemoteParticipant) => {
         const userId = participant.identity;
         const previousTracks = this.remoteStreams[userId]?.getTracks() ?? [];
         const preservedTracks = track.mediaStreamTrack
@@ -263,6 +273,8 @@ export class LiveKitCallSession {
         this.remoteStreams[userId] = new MediaStream(nextTracks);
 
         this.callbacks.onStreamsChanged?.({ ...this.remoteStreams });
+        const kind = track.kind === "audio" ? "audio" : "video";
+        this.callbacks.onTrackMuteChanged?.(participant.identity, kind, Boolean(publication?.isMuted));
       },
     );
 
@@ -571,22 +583,50 @@ export class LiveKitCallSession {
     operation: CameraOperationContext,
   ): Promise<boolean> {
     if (!this.isCameraOperationCurrent(operation)) {
-      if (nextTrack.readyState !== "ended") nextTrack.stop();
+      stopTrackIfLive(nextTrack);
       return false;
     }
+    if (!isTrackLive(nextTrack)) {
+      throw new Error("Replacement camera track is not live.");
+    }
     const activeCamera = this.getCameraRestartTrack() ?? camera;
-    if (
+    const canReplaceInPlace = Boolean(
       activeCamera &&
       typeof activeCamera.replaceTrack === "function" &&
       activeCamera.sender &&
-      !activeCamera.isMuted
-    ) {
+      activeCamera.sender.transport?.state !== "closed" &&
+      !activeCamera.isMuted,
+    );
+
+    let method: "replaceTrack" | "republish" = "republish";
+    let needsRepublish = !canReplaceInPlace;
+
+    if (canReplaceInPlace && activeCamera?.replaceTrack) {
+      method = "replaceTrack";
       await activeCamera.replaceTrack(nextTrack, { userProvidedTrack: false });
       if (!this.isCameraOperationCurrent(operation)) {
-        if (nextTrack.readyState !== "ended") nextTrack.stop();
+        stopTrackIfLive(nextTrack);
         return false;
       }
-      if (activeCamera.simulcastCodecs) {
+      if (activeCamera.isUpstreamPaused && typeof activeCamera.resumeUpstream === "function") {
+        await activeCamera.resumeUpstream().catch(() => undefined);
+      }
+      if (activeCamera.isMuted) {
+        await activeCamera.unmute?.().catch(() => undefined);
+      }
+      if (activeCamera.isMuted || activeCamera.sender?.transport?.state === "closed" || !isTrackLive(nextTrack)) {
+        needsRepublish = isTrackLive(nextTrack);
+        recordCameraSwitchDiagnostic({
+          mode: "livekit",
+          stage: "replace-fallback-republish",
+          outcome: "warn",
+          details: {
+            isMuted: Boolean(activeCamera.isMuted),
+            transportState: activeCamera.sender?.transport?.state ?? null,
+            nextTrack: describeVideoTrackDiagnostics(nextTrack),
+          },
+        });
+      } else if (activeCamera.simulcastCodecs) {
         const sourceForClones = activeCamera.mediaStreamTrack ?? nextTrack;
         for (const simulcastEntry of activeCamera.simulcastCodecs.values()) {
           if (simulcastEntry.sender && simulcastEntry.sender.transport?.state !== "closed") {
@@ -594,20 +634,27 @@ export class LiveKitCallSession {
             const cloned = sourceForClones.clone();
             simulcastEntry.mediaStreamTrack = cloned;
             await simulcastEntry.sender.replaceTrack(cloned);
-            if (oldSimulcastTrack && oldSimulcastTrack !== cloned && oldSimulcastTrack !== nextTrack && oldSimulcastTrack.readyState !== "ended") {
-              oldSimulcastTrack.stop();
+            if (oldSimulcastTrack && oldSimulcastTrack !== cloned && oldSimulcastTrack !== nextTrack) {
+              stopTrackIfLive(oldSimulcastTrack);
             }
           }
         }
       }
-    } else {
+    }
+
+    if (needsRepublish) {
+      method = "republish";
       if (activeCamera) {
         await room.localParticipant.unpublishTrack(activeCamera as never, true).catch(() => undefined);
       }
       if (!this.isCameraOperationCurrent(operation)) {
-        if (nextTrack.readyState !== "ended") nextTrack.stop();
+        stopTrackIfLive(nextTrack);
         return false;
       }
+      if (!isTrackLive(nextTrack)) {
+        throw new Error("Replacement camera track ended before republish.");
+      }
+      nextTrack.enabled = true;
       const LocalVideoTrackCtor = this.sdk?.LocalVideoTrack;
       const trackToPublish = LocalVideoTrackCtor
         ? new LocalVideoTrackCtor(nextTrack, nextTrack.getConstraints(), false)
@@ -617,10 +664,28 @@ export class LiveKitCallSession {
         { source: this.sdk?.Track.Source.Camera ?? ("camera" as never) },
       );
       if (!this.isCameraOperationCurrent(operation)) {
-        if (nextTrack.readyState !== "ended") nextTrack.stop();
+        stopTrackIfLive(nextTrack);
         return false;
       }
     }
+
+    const updatedCamera = this.getCameraRestartTrack() ?? activeCamera;
+    const outboundStats = await collectVideoOutboundStats(updatedCamera?.sender);
+    recordCameraSwitchDiagnostic({
+      mode: "livekit",
+      stage: "adopt-complete",
+      outcome: "info",
+      details: {
+        method,
+        hasSender: Boolean(updatedCamera?.sender),
+        senderTrackState: updatedCamera?.sender?.track?.readyState ?? null,
+        transportState: updatedCamera?.sender?.transport?.state ?? null,
+        isMuted: Boolean(updatedCamera?.isMuted),
+        isUpstreamPaused: Boolean(updatedCamera?.isUpstreamPaused),
+        nextTrack: describeVideoTrackDiagnostics(this.getActiveVideoTrack() ?? nextTrack),
+        outboundStats,
+      },
+    });
 
     const resolvedDeviceId = this.getCameraTrackSettings(nextTrack)?.deviceId;
     if (resolvedDeviceId) {
@@ -665,31 +730,32 @@ export class LiveKitCallSession {
       defaultFailureMessage,
     } = options;
 
-    const constraintsList: MediaTrackConstraints[] = candidateDeviceIds.map((id) => ({
-      deviceId: { exact: id },
-      ...(facingMode ? { facingMode: { ideal: facingMode } } : {}),
-    }));
-    if (facingMode) {
-      constraintsList.push({ facingMode: { exact: facingMode } });
-      constraintsList.push({ facingMode: { ideal: facingMode } });
-    }
+    const constraintsList = buildCameraSwitchConstraints({
+      deviceIds: candidateDeviceIds,
+      facingMode,
+    });
 
-    const restoreConstraintsList: MediaTrackConstraints[] = [];
-    if (previousDeviceId) {
-      restoreConstraintsList.push({
-        deviceId: { exact: previousDeviceId },
-        ...(previousFacing ? { facingMode: { ideal: previousFacing } } : {}),
-      });
-    }
-    if (previousFacing) {
-      restoreConstraintsList.push({ facingMode: { exact: previousFacing } });
-      restoreConstraintsList.push({ facingMode: { ideal: previousFacing } });
-    }
+    const restoreConstraintsList = buildCameraSwitchConstraints({
+      deviceIds: previousDeviceId ? [previousDeviceId] : [],
+      facingMode: previousFacing,
+    });
 
     let failure: unknown = new Error(defaultFailureMessage);
     let previousTrackStopped = false;
     let restoredTrack: MediaStreamTrack | null = null;
     let acquiredTrack: MediaStreamTrack | null = null;
+
+    recordCameraSwitchDiagnostic({
+      mode: "livekit",
+      stage: "switch-start",
+      outcome: "info",
+      details: {
+        targetFacing: facingMode,
+        candidateCount: candidateDeviceIds.length,
+        previousTrack: describeVideoTrackDiagnostics(previousTrack),
+        senderHasTrack: Boolean(camera.sender?.track),
+      },
+    });
 
     try {
       const acquired = await acquireCameraTrackWithLockRecovery({
@@ -721,6 +787,16 @@ export class LiveKitCallSession {
       this.preferredCameraFacingMode = resolvedFacing ?? null;
       return true;
     } catch (err) {
+      recordCameraSwitchDiagnostic({
+        mode: "livekit",
+        stage: "switch-error",
+        outcome: "warn",
+        details: {
+          error: sanitizeCameraDiagnosticError(err),
+          previousTrackStopped,
+          previousTrack: describeVideoTrackDiagnostics(previousTrack),
+        },
+      });
       if (acquiredTrack && acquiredTrack !== this.getActiveVideoTrack() && acquiredTrack.readyState !== "ended") {
         acquiredTrack.stop();
       }

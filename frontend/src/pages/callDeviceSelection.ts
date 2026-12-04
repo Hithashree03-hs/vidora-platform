@@ -212,18 +212,119 @@ export function selectNextCameraForFacing(
   return selectCameraCandidatesForFacing(videoInputs, currentDeviceId, targetFacing, currentTrackLabel)[0] ?? null;
 }
 
-export function findVideoRtpSender(peer: RTCPeerConnection): RTCRtpSender | undefined {
-  const liveSender = peer.getSenders().find((sender) => sender.track?.kind === "video");
-  if (liveSender) return liveSender;
-  if (typeof peer.getTransceivers === "function") {
-    const videoTransceiver = peer.getTransceivers().find(
-      (transceiver) =>
-        transceiver.sender &&
-        (transceiver.sender.track?.kind === "video" || transceiver.receiver?.track?.kind === "video"),
-    );
-    if (videoTransceiver?.sender) return videoTransceiver.sender;
+export type PeerVideoTransceiverInspection = {
+  sender?: RTCRtpSender;
+  transceiver?: RTCRtpTransceiver;
+  isUnnegotiated: boolean;
+  needsDirectionUpgrade: boolean;
+};
+
+function isVideoTransceiver(transceiver: RTCRtpTransceiver): boolean {
+  return Boolean(
+    transceiver.sender &&
+    (transceiver.sender.track?.kind === "video" || transceiver.receiver?.track?.kind === "video"),
+  );
+}
+
+export function isTransceiverStopped(transceiver: RTCRtpTransceiver): boolean {
+  const legacyStopped = (transceiver as RTCRtpTransceiver & { stopped?: boolean }).stopped;
+  return Boolean(legacyStopped || transceiver.direction === "stopped");
+}
+
+export function isPeerConnectionClosed(peer: RTCPeerConnection): boolean {
+  return peer.signalingState === "closed" || (peer.connectionState as RTCPeerConnectionState) === "closed";
+}
+
+export function isTrackLive(track: MediaStreamTrack | null | undefined): boolean {
+  return Boolean(track && track.readyState === "live");
+}
+
+export function stopTrackIfLive(track: MediaStreamTrack | null | undefined): void {
+  if (track && track.readyState !== "ended") {
+    track.stop();
   }
-  return undefined;
+}
+
+export function inspectPeerVideoTransceiver(peer: RTCPeerConnection): PeerVideoTransceiverInspection {
+  if (typeof peer.getTransceivers === "function") {
+    const transceivers = peer.getTransceivers().filter(
+      (transceiver) => !isTransceiverStopped(transceiver) && isVideoTransceiver(transceiver),
+    );
+    const negotiatedSending = transceivers.find(
+      (transceiver) =>
+        transceiver.mid !== null &&
+        (transceiver.direction === "sendrecv" || transceiver.direction === "sendonly") &&
+        transceiver.sender?.track?.kind === "video",
+    );
+    if (negotiatedSending) {
+      return {
+        sender: negotiatedSending.sender,
+        transceiver: negotiatedSending,
+        isUnnegotiated: false,
+        needsDirectionUpgrade:
+          negotiatedSending.currentDirection === "recvonly" || negotiatedSending.currentDirection === "inactive",
+      };
+    }
+
+    const negotiatedVideo = transceivers.find((transceiver) => transceiver.mid !== null);
+    if (negotiatedVideo) {
+      const dir = negotiatedVideo.direction;
+      const curDir = negotiatedVideo.currentDirection;
+      return {
+        sender: negotiatedVideo.sender,
+        transceiver: negotiatedVideo,
+        isUnnegotiated: false,
+        needsDirectionUpgrade:
+          dir === "recvonly" ||
+          dir === "inactive" ||
+          curDir === "recvonly" ||
+          curDir === "inactive",
+      };
+    }
+
+    const liveTrackSender = peer.getSenders?.().find((sender) => sender.track?.kind === "video");
+    if (liveTrackSender) {
+      const matchingTransceiver = transceivers.find((transceiver) => transceiver.sender === liveTrackSender);
+      const isUnnegotiated =
+        matchingTransceiver?.mid === null &&
+        Boolean(peer.remoteDescription || peer.currentLocalDescription);
+      return {
+        sender: liveTrackSender,
+        transceiver: matchingTransceiver,
+        isUnnegotiated,
+        needsDirectionUpgrade: Boolean(
+          matchingTransceiver &&
+          (matchingTransceiver.direction === "recvonly" || matchingTransceiver.direction === "inactive"),
+        ),
+      };
+    }
+
+    const fallbackTransceiver = transceivers[0];
+    if (fallbackTransceiver) {
+      const dir = fallbackTransceiver.direction;
+      const isUnnegotiated =
+        fallbackTransceiver.mid === null &&
+        Boolean(peer.remoteDescription || peer.currentLocalDescription);
+      return {
+        sender: fallbackTransceiver.sender,
+        transceiver: fallbackTransceiver,
+        isUnnegotiated,
+        needsDirectionUpgrade: dir === "recvonly" || dir === "inactive",
+      };
+    }
+  }
+
+  const liveSender = peer.getSenders?.().find((sender) => sender.track?.kind === "video");
+  return {
+    sender: liveSender,
+    transceiver: undefined,
+    isUnnegotiated: false,
+    needsDirectionUpgrade: false,
+  };
+}
+
+export function findVideoRtpSender(peer: RTCPeerConnection): RTCRtpSender | undefined {
+  return inspectPeerVideoTransceiver(peer).sender;
 }
 
 export type VideoTrackSenderOutcome = {
@@ -256,27 +357,52 @@ export async function replaceOutgoingVideoTrackAcrossPeers(
   nextTrack: MediaStreamTrack | null,
   previousTrack: MediaStreamTrack | null,
   signal?: AbortSignal,
-): Promise<{ replacedSenders: RTCRtpSender[]; totalActivePeers: number }> {
+): Promise<{
+  replacedSenders: RTCRtpSender[];
+  totalActivePeers: number;
+  peersNeedingRenegotiation: RTCPeerConnection[];
+  peersWithoutVideoSender: RTCPeerConnection[];
+}> {
+  if (nextTrack !== null && (nextTrack.kind !== "video" || nextTrack.readyState !== "live")) {
+    throw new Error("Replacement camera track is not live.");
+  }
+
   const replacedSenders: RTCRtpSender[] = [];
   const attemptedSenders: RTCRtpSender[] = [];
   const activeVideoSenders: RTCRtpSender[] = [];
+  const peersNeedingRenegotiation = new Set<RTCPeerConnection>();
+  const peersWithoutVideoSender: RTCPeerConnection[] = [];
   const senderOutcomes = new Map<RTCRtpSender, VideoTrackSenderOutcome>();
   let totalActivePeers = 0;
 
   for (const peer of peers) {
     if (peer.signalingState === "closed" || peer.connectionState === "closed") continue;
     totalActivePeers += 1;
-    const sender = findVideoRtpSender(peer);
-    if (sender) {
-      activeVideoSenders.push(sender);
-      if (!senderOutcomes.has(sender)) {
-        senderOutcomes.set(sender, {
-          sender,
+    const inspection = inspectPeerVideoTransceiver(peer);
+    if (inspection.sender) {
+      if (nextTrack !== null) {
+        if (inspection.transceiver && (inspection.transceiver.direction === "recvonly" || inspection.transceiver.direction === "inactive")) {
+          try {
+            inspection.transceiver.direction = "sendrecv";
+          } catch {
+            // Some WebRTC engines disallow mutating direction on stopped/closing transceivers
+          }
+          peersNeedingRenegotiation.add(peer);
+        } else if (inspection.needsDirectionUpgrade || inspection.isUnnegotiated) {
+          peersNeedingRenegotiation.add(peer);
+        }
+      }
+      activeVideoSenders.push(inspection.sender);
+      if (!senderOutcomes.has(inspection.sender)) {
+        senderOutcomes.set(inspection.sender, {
+          sender: inspection.sender,
           replacement: "not-attempted",
           rollback: "not-needed",
           detachment: "not-needed",
         });
       }
+    } else if (nextTrack !== null) {
+      peersWithoutVideoSender.push(peer);
     }
   }
 
@@ -294,7 +420,12 @@ export async function replaceOutgoingVideoTrackAcrossPeers(
         throw error;
       }
     }
-    return { replacedSenders, totalActivePeers };
+    return {
+      replacedSenders,
+      totalActivePeers,
+      peersNeedingRenegotiation: [...peersNeedingRenegotiation],
+      peersWithoutVideoSender,
+    };
   } catch (error) {
     // A leave closes the peer connections. Do not let an old camera operation
     // roll tracks back into those peers while the next meeting is starting.
@@ -761,6 +892,197 @@ export async function acquireCameraTrackWithLockRecovery(options: {
     finalError instanceof Error ? finalError.message : "Could not access the selected camera.",
     { cause: finalError },
   );
+}
+
+export type CameraTrackDiagnostics = {
+  kind: string;
+  readyState: string;
+  enabled: boolean;
+  muted: boolean;
+  width: number | null;
+  height: number | null;
+  frameRate: number | null;
+  facingMode: string | null;
+};
+
+export type PeerVideoSenderDiagnostic = {
+  peerIndex: number;
+  connectionState: string;
+  iceConnectionState: string;
+  signalingState: string;
+  hasVideoSender: boolean;
+  senderTrackState: string | null;
+  transceiverMid: string | null;
+  transceiverDirection: string | null;
+  transceiverCurrentDirection: string | null;
+};
+
+export type VideoOutboundStatsSnapshot = {
+  framesSent: number;
+  framesEncoded: number;
+  packetsSent: number;
+  bytesSent: number;
+  frameWidth: number | null;
+  frameHeight: number | null;
+  qualityLimitationReason: string | null;
+  active: boolean | null;
+};
+
+export type CameraSwitchDiagnosticEvent = {
+  timestamp: string;
+  mode: "p2p" | "livekit";
+  stage: string;
+  outcome: "info" | "warn" | "error";
+  details: Record<string, unknown>;
+};
+
+const MAX_CAMERA_DIAGNOSTICS = 40;
+const cameraSwitchDiagnosticsBuffer: CameraSwitchDiagnosticEvent[] = [];
+
+export function sanitizeCameraDiagnosticError(cause: unknown): { name?: string; message: string } {
+  const name = cause && typeof cause === "object" && "name" in cause && typeof cause.name === "string"
+    ? cause.name
+    : undefined;
+  const rawMessage = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "Unknown camera error";
+  const redacted = rawMessage
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/giu, "Bearer [REDACTED]")
+    .replace(/(#?e2ee=)[^&\s]+/giu, "$1[REDACTED]")
+    .replace(/([?&](?:token|key|secret|auth)=)[^&\s]+/giu, "$1[REDACTED]")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu, "[REDACTED_EMAIL]");
+  return { ...(name ? { name } : {}), message: redacted.slice(0, 240) };
+}
+
+export function describeVideoTrackDiagnostics(track: MediaStreamTrack | null | undefined): CameraTrackDiagnostics | null {
+  if (!track) return null;
+  let settings: MediaTrackSettings | undefined;
+  try {
+    settings = track.getSettings?.();
+  } catch {
+    settings = undefined;
+  }
+  return {
+    kind: track.kind,
+    readyState: track.readyState,
+    enabled: track.enabled,
+    muted: Boolean(track.muted),
+    width: typeof settings?.width === "number" ? settings.width : null,
+    height: typeof settings?.height === "number" ? settings.height : null,
+    frameRate: typeof settings?.frameRate === "number" ? settings.frameRate : null,
+    facingMode: typeof settings?.facingMode === "string" ? settings.facingMode : null,
+  };
+}
+
+export function collectPeerSenderDiagnostics(peers: Iterable<RTCPeerConnection>): PeerVideoSenderDiagnostic[] {
+  const result: PeerVideoSenderDiagnostic[] = [];
+  let peerIndex = 0;
+  for (const peer of peers) {
+    const inspection = inspectPeerVideoTransceiver(peer);
+    result.push({
+      peerIndex,
+      connectionState: peer.connectionState ?? "unknown",
+      iceConnectionState: peer.iceConnectionState ?? "unknown",
+      signalingState: peer.signalingState ?? "unknown",
+      hasVideoSender: Boolean(inspection.sender),
+      senderTrackState: inspection.sender?.track?.readyState ?? null,
+      transceiverMid: inspection.transceiver?.mid ?? null,
+      transceiverDirection: inspection.transceiver?.direction ?? null,
+      transceiverCurrentDirection: inspection.transceiver?.currentDirection ?? null,
+    });
+    peerIndex += 1;
+  }
+  return result;
+}
+
+export async function collectVideoOutboundStats(
+  sender: RTCRtpSender | null | undefined,
+): Promise<VideoOutboundStatsSnapshot | null> {
+  if (!sender || typeof sender.getStats !== "function") return null;
+  try {
+    const stats = await sender.getStats();
+    let best: VideoOutboundStatsSnapshot | null = null;
+    stats.forEach((report) => {
+      if (report?.type !== "outbound-rtp") return;
+      const mediaKind = (report as { kind?: string; mediaType?: string }).kind
+        ?? (report as { mediaType?: string }).mediaType;
+      if (mediaKind && mediaKind !== "video") return;
+      const candidate: VideoOutboundStatsSnapshot = {
+        framesSent: Number((report as { framesSent?: number }).framesSent ?? 0),
+        framesEncoded: Number((report as { framesEncoded?: number }).framesEncoded ?? 0),
+        packetsSent: Number((report as { packetsSent?: number }).packetsSent ?? 0),
+        bytesSent: Number((report as { bytesSent?: number }).bytesSent ?? 0),
+        frameWidth: typeof (report as { frameWidth?: unknown }).frameWidth === "number"
+          ? (report as { frameWidth: number }).frameWidth
+          : null,
+        frameHeight: typeof (report as { frameHeight?: unknown }).frameHeight === "number"
+          ? (report as { frameHeight: number }).frameHeight
+          : null,
+        qualityLimitationReason: typeof (report as { qualityLimitationReason?: unknown }).qualityLimitationReason === "string"
+          ? (report as { qualityLimitationReason: string }).qualityLimitationReason
+          : null,
+        active: typeof (report as { active?: unknown }).active === "boolean"
+          ? (report as { active: boolean }).active
+          : null,
+      };
+      if (!best || candidate.bytesSent > best.bytesSent || candidate.framesEncoded > best.framesEncoded) {
+        best = candidate;
+      }
+    });
+    return best;
+  } catch {
+    return null;
+  }
+}
+
+export function recordCameraSwitchDiagnostic(
+  event: Omit<CameraSwitchDiagnosticEvent, "timestamp">,
+): CameraSwitchDiagnosticEvent {
+  const entry: CameraSwitchDiagnosticEvent = {
+    timestamp: new Date().toISOString(),
+    ...event,
+  };
+  cameraSwitchDiagnosticsBuffer.push(entry);
+  if (cameraSwitchDiagnosticsBuffer.length > MAX_CAMERA_DIAGNOSTICS) {
+    cameraSwitchDiagnosticsBuffer.splice(0, cameraSwitchDiagnosticsBuffer.length - MAX_CAMERA_DIAGNOSTICS);
+  }
+  if (typeof console !== "undefined") {
+    const logFn = entry.outcome === "error"
+      ? console.error
+      : entry.outcome === "warn"
+        ? console.warn
+        : console.info;
+    logFn?.(`[vidora:camera-switch:${entry.mode}] ${entry.stage}`, entry.details);
+  }
+  return entry;
+}
+
+export function getCameraSwitchDiagnostics(): readonly CameraSwitchDiagnosticEvent[] {
+  return [...cameraSwitchDiagnosticsBuffer];
+}
+
+export function clearCameraSwitchDiagnostics(): void {
+  cameraSwitchDiagnosticsBuffer.length = 0;
+}
+
+export function buildCameraSwitchConstraints(options: {
+  deviceIds?: readonly string[];
+  facingMode?: "user" | "environment" | null;
+}): MediaTrackConstraints[] {
+  const constraintsList: MediaTrackConstraints[] = [];
+  const facing = options.facingMode ?? undefined;
+  const deviceIds = (options.deviceIds ?? []).filter(Boolean);
+  for (const id of deviceIds) {
+    constraintsList.push({
+      deviceId: { exact: id },
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+      ...(facing ? { facingMode: { ideal: facing } } : {}),
+    });
+  }
+  if (facing) {
+    constraintsList.push({ facingMode: { exact: facing }, width: { ideal: 1280 }, height: { ideal: 720 } });
+    constraintsList.push({ facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } });
+  }
+  return constraintsList;
 }
 
 export function calculateGridColumns(participantCount: number): number {

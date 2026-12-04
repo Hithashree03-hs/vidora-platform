@@ -2,21 +2,30 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireCameraTrackWithLockRecovery,
+  buildCameraSwitchConstraints,
   CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS,
   buildMediaConstraints,
   calculateGridColumns,
   CameraSwitchError,
   CameraOperationRegistry,
   canSwitchCameraFacing,
+  clearCameraSwitchDiagnostics,
+  collectPeerSenderDiagnostics,
+  collectVideoOutboundStats,
+  describeVideoTrackDiagnostics,
   enumerateCallDevices,
   findVideoRtpSender,
+  getCameraSwitchDiagnostics,
   getCameraTrackVerification,
   getParticipantInitials,
   inferCameraFacingMode,
+  inspectPeerVideoTransceiver,
   isCameraHardwareBusyError,
   isCameraTrackHealthy,
+  recordCameraSwitchDiagnostic,
   replaceOutgoingVideoTrackAcrossPeers,
   requestPreviewStream,
+  sanitizeCameraDiagnosticError,
   selectCameraCandidatesForFacing,
   selectNextCameraForFacing,
   stopUnusedStreamTracks,
@@ -1051,6 +1060,139 @@ describe("callDeviceSelection", () => {
 
       await expect(replacement).rejects.toMatchObject({ name: "AbortError" });
       expect(sender2.replaceTrack).not.toHaveBeenCalled();
+    });
+
+    it("ignores unnegotiated mid:null transceivers, upgrades recvonly peers for renegotiation, and surfaces peers lacking a sender", async () => {
+      const nextTrack = { kind: "video", id: "rear-live", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
+      const prevTrack = { kind: "video", id: "front-old", readyState: "ended", enabled: true } as unknown as MediaStreamTrack;
+
+      const orphanSender = { track: null, replaceTrack: vi.fn() };
+      const negotiatedRecvSender = { track: null, replaceTrack: vi.fn().mockResolvedValue(undefined) };
+      const negotiatedRecvTransceiver = {
+        mid: "0",
+        stopped: false,
+        direction: "recvonly",
+        currentDirection: "recvonly",
+        sender: negotiatedRecvSender,
+        receiver: { track: { kind: "video" } },
+      };
+      const orphanTransceiver = {
+        mid: null,
+        stopped: false,
+        direction: "sendrecv",
+        currentDirection: null,
+        sender: orphanSender,
+        receiver: { track: { kind: "video" } },
+      };
+      const peerWithOrphanAndRecvOnly = {
+        signalingState: "stable",
+        connectionState: "connected",
+        getSenders: () => [orphanSender, negotiatedRecvSender],
+        getTransceivers: () => [orphanTransceiver, negotiatedRecvTransceiver],
+      } as unknown as RTCPeerConnection;
+
+      const activeSenderPeer2 = { track: prevTrack, replaceTrack: vi.fn().mockResolvedValue(undefined) };
+      const activeTransceiverPeer2 = {
+        mid: "1",
+        stopped: false,
+        direction: "sendrecv",
+        currentDirection: "sendrecv",
+        sender: activeSenderPeer2,
+        receiver: { track: { kind: "video" } },
+      };
+      const activePeer2 = {
+        signalingState: "stable",
+        connectionState: "connected",
+        getSenders: () => [activeSenderPeer2],
+        getTransceivers: () => [activeTransceiverPeer2],
+      } as unknown as RTCPeerConnection;
+
+      const audioOnlyPeer3 = {
+        signalingState: "stable",
+        connectionState: "connected",
+        getSenders: () => [{ track: { kind: "audio" }, replaceTrack: vi.fn() }],
+        getTransceivers: () => [{ mid: "0", stopped: false, direction: "sendrecv", sender: { track: { kind: "audio" } }, receiver: { track: { kind: "audio" } } }],
+      } as unknown as RTCPeerConnection;
+
+      expect(findVideoRtpSender(peerWithOrphanAndRecvOnly)).toBe(negotiatedRecvSender as unknown as RTCRtpSender);
+      const inspection = inspectPeerVideoTransceiver(peerWithOrphanAndRecvOnly);
+      expect(inspection.needsDirectionUpgrade).toBe(true);
+
+      const res = await replaceOutgoingVideoTrackAcrossPeers(
+        [peerWithOrphanAndRecvOnly, activePeer2, audioOnlyPeer3],
+        nextTrack,
+        prevTrack,
+      );
+
+      expect(orphanSender.replaceTrack).not.toHaveBeenCalled();
+      expect(negotiatedRecvSender.replaceTrack).toHaveBeenCalledWith(nextTrack);
+      expect(negotiatedRecvTransceiver.direction).toBe("sendrecv");
+      expect(activeSenderPeer2.replaceTrack).toHaveBeenCalledWith(nextTrack);
+      expect(res.peersNeedingRenegotiation).toEqual([peerWithOrphanAndRecvOnly]);
+      expect(res.peersWithoutVideoSender).toEqual([audioOnlyPeer3]);
+      expect(res.totalActivePeers).toBe(3);
+
+      const endedTrack = { kind: "video", id: "dead", readyState: "ended" } as unknown as MediaStreamTrack;
+      await expect(
+        replaceOutgoingVideoTrackAcrossPeers([activePeer2], endedTrack, prevTrack),
+      ).rejects.toThrow(/not live/i);
+    });
+
+    it("collects sender/outbound-RTP diagnostics while redacting tokens, keys, and emails", async () => {
+      clearCameraSwitchDiagnostics();
+      const sanitized = sanitizeCameraDiagnosticError(
+        new Error("Failed Bearer eyJhbGciOi.secret.token #e2ee=ABC123SECRETKEY?token=xyz user@example.com"),
+      );
+      expect(sanitized.message).not.toContain("eyJhbGciOi");
+      expect(sanitized.message).not.toContain("ABC123SECRETKEY");
+      expect(sanitized.message).not.toContain("xyz");
+      expect(sanitized.message).not.toContain("user@example.com");
+
+      const liveTrack = {
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        getSettings: () => ({ width: 1280, height: 720, frameRate: 30, facingMode: "environment" }),
+      } as unknown as MediaStreamTrack;
+      expect(describeVideoTrackDiagnostics(liveTrack)).toEqual({
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        muted: false,
+        width: 1280,
+        height: 720,
+        frameRate: 30,
+        facingMode: "environment",
+      });
+
+      const senderWithStats = {
+        track: liveTrack,
+        getStats: vi.fn().mockResolvedValue(
+          new Map([
+            ["out-v", { type: "outbound-rtp", kind: "video", framesSent: 45, framesEncoded: 44, packetsSent: 120, bytesSent: 54000, frameWidth: 1280, frameHeight: 720, active: true }],
+          ]),
+        ),
+      } as unknown as RTCRtpSender;
+      const stats = await collectVideoOutboundStats(senderWithStats);
+      expect(stats).toMatchObject({ framesSent: 45, framesEncoded: 44, bytesSent: 54000, frameWidth: 1280, frameHeight: 720 });
+
+      const peerDiag = collectPeerSenderDiagnostics([
+        {
+          connectionState: "connected",
+          iceConnectionState: "connected",
+          signalingState: "stable",
+          getSenders: () => [senderWithStats],
+          getTransceivers: () => [{ mid: "1", stopped: false, direction: "sendrecv", currentDirection: "sendrecv", sender: senderWithStats, receiver: { track: { kind: "video" } } }],
+        } as unknown as RTCPeerConnection,
+      ]);
+      expect(peerDiag[0]).toMatchObject({ hasVideoSender: true, senderTrackState: "live", transceiverMid: "1", transceiverDirection: "sendrecv" });
+
+      recordCameraSwitchDiagnostic({ mode: "p2p", stage: "test", outcome: "info", details: { ok: true } });
+      expect(getCameraSwitchDiagnostics().length).toBeGreaterThan(0);
+
+      const constraints = buildCameraSwitchConstraints({ deviceIds: ["cam-rear"], facingMode: "environment" });
+      expect(constraints[0]).toEqual({ deviceId: { exact: "cam-rear" }, width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: "environment" } });
     });
   });
 });

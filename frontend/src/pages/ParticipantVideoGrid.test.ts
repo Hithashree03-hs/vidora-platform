@@ -192,4 +192,26 @@ describe("ParticipantVideoGrid", () => {
     );
     expect(streamEffectSection).not.toContain("element?.srcObject === stream");
   });
+
+  it("keeps a dedicated remote <audio> element mounted when camera is off without adding <audio> for local tile", () => {
+    const remoteMutedHtml = renderToString(
+      React.createElement(ParticipantTile, { participant: { ...baseRemoteParticipant, isCameraOff: true } }),
+    );
+    expect(remoteMutedHtml).toContain("<audio");
+    expect(remoteMutedHtml).not.toContain("<video");
+
+    const localMutedHtml = renderToString(
+      React.createElement(ParticipantTile, { participant: { ...baseLocalParticipant, isCameraOff: true } }),
+    );
+    expect(localMutedHtml).not.toContain("<audio");
+    expect(localMutedHtml).not.toContain("<video");
+  });
+
+  it("recovers remote tile overlay state when decoded frames resume after a switch stall without unmute/resize", () => {
+    const gridSource = readFileSync(new URL("./ParticipantVideoGrid.tsx", import.meta.url), "utf8");
+    expect(gridSource).toContain("startFrameRecoveryMonitor()");
+    expect(gridSource).toContain("stopFrameRecoveryMonitor()");
+    expect(gridSource).toContain("requestVideoFrameCallback");
+    expect(gridSource).toContain("cancelVideoFrameCallback");
+  });
 });

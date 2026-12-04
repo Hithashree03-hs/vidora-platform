@@ -102,6 +102,7 @@ export function ParticipantTile({
     previewControllerRef.current?.abort();
     previewControllerRef.current = controller;
     let boundTracks: MediaStreamTrack[] = [];
+    let frameRecoveryId: number | null = null;
     const playbackEvents = ["playing", "loadeddata", "loadedmetadata", "canplay", "resize", "timeupdate"] as const;
 
     const clearNoTrackTimer = () => {
@@ -110,23 +111,58 @@ export function ParticipantTile({
         noTrackTimer = null;
       }
     };
+    const stopFrameRecoveryMonitor = () => {
+      if (frameRecoveryId !== null && typeof element.cancelVideoFrameCallback === "function") {
+        element.cancelVideoFrameCallback(frameRecoveryId);
+      }
+      frameRecoveryId = null;
+    };
     const hasLiveVideoTrack = () => Boolean(stream?.getVideoTracks().some((track) => track.readyState !== "ended"));
     const reportVideoState = (state: ParticipantVideoState) => {
       if (!active) return;
+      if (state === "rendering") stopFrameRecoveryMonitor();
       setVideoState(state);
       if (reportedVideoStateRef.current !== state) {
         reportedVideoStateRef.current = state;
         onVideoStateChange?.(state);
       }
     };
-    const markWaiting = () => reportVideoState("waiting");
+    const startFrameRecoveryMonitor = () => {
+      if (
+        !active ||
+        isCameraOff ||
+        !hasLiveVideoTrack() ||
+        frameRecoveryId !== null ||
+        typeof element.requestVideoFrameCallback !== "function"
+      ) {
+        return;
+      }
+      const onFrame: VideoFrameRequestCallback = (_now, metadata) => {
+        frameRecoveryId = null;
+        if (!active || isCameraOff || !hasLiveVideoTrack()) return;
+        if (
+          (metadata.width > 0 && metadata.height > 0) ||
+          (element.readyState >= 2 && element.videoWidth > 0 && element.videoHeight > 0)
+        ) {
+          reportVideoState("rendering");
+          return;
+        }
+        startFrameRecoveryMonitor();
+      };
+      frameRecoveryId = element.requestVideoFrameCallback(onFrame);
+    };
+    const markWaiting = () => {
+      reportVideoState("waiting");
+      startFrameRecoveryMonitor();
+    };
     const markUnavailable = () => {
       if (!hasLiveVideoTrack()) {
+        stopFrameRecoveryMonitor();
         reportVideoState("unavailable");
       }
     };
     const markPlaying = () => {
-      if (active && element.readyState >= 2 && element.videoWidth > 0 && element.videoHeight > 0) {
+      if (active && element.readyState >= 2 && element.videoWidth > 0 && element.videoHeight > 0 && hasLiveVideoTrack()) {
         reportVideoState("rendering");
       }
     };
@@ -139,10 +175,16 @@ export function ParticipantTile({
       const onOuterAbort = () => nextAttach.abort();
       controller.signal.addEventListener("abort", onOuterAbort, { once: true });
       reportVideoState("waiting");
+      startFrameRecoveryMonitor();
       void attachVideoStreamWithRetries(element, stream, { signal: nextAttach.signal }).then((started) => {
         controller.signal.removeEventListener("abort", onOuterAbort);
         if (!active || nextAttach.signal.aborted) return;
-        reportVideoState(started ? "rendering" : "unavailable");
+        if (started) {
+          reportVideoState("rendering");
+        } else {
+          reportVideoState("unavailable");
+          startFrameRecoveryMonitor();
+        }
       });
     };
     const onTrackUnmute = () => {
@@ -207,6 +249,7 @@ export function ParticipantTile({
     return () => {
       active = false;
       clearNoTrackTimer();
+      stopFrameRecoveryMonitor();
       attachController?.abort();
       controller.abort();
       previewControllerRef.current?.abort();

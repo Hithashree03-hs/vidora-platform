@@ -396,4 +396,31 @@ describe("mobile & WebRTC P2P connection resilience", () => {
     expect(shouldReconcileMissingPeer({ localUserId: "b", remoteUserId: "a", missingSinceMs: 1_000, nowMs: 3_500 })).toBe(false);
     expect(shouldReconcileMissingPeer({ localUserId: "b", remoteUserId: "a", missingSinceMs: 1_000, nowMs: 7_000 })).toBe(true);
   });
+
+  it("wires CallsPage outgoing camera switching to renegotiation, answerer sendrecv upgrade, and stalled-sender recovery", () => {
+    const getPeerStart = callsPageSource.indexOf("const getPeer =");
+    const startLocalMediaStart = callsPageSource.indexOf("const startLocalMedia =", getPeerStart);
+    const getPeerSource = callsPageSource.slice(getPeerStart, startLocalMediaStart);
+    expect(getPeerSource).toContain("if (initiateFileChannel && typeof peer.addTransceiver === \"function\")");
+
+    const offerStart = callsPageSource.indexOf('signal.kind === "OFFER"');
+    const answerStart = callsPageSource.indexOf('signal.kind === "ANSWER"', offerStart);
+    const offerSource = callsPageSource.slice(offerStart, answerStart);
+    expect(offerSource).toContain('transceiver.direction = "sendrecv"');
+
+    const applyStart = callsPageSource.indexOf("const applyP2pCameraReplacement =");
+    const recoverStart = callsPageSource.indexOf("const recoverInterruptedLocalMedia =", applyStart);
+    const applySource = callsPageSource.slice(applyStart, recoverStart);
+    expect(applySource).toContain("replacementResult.peersWithoutVideoSender");
+    expect(applySource).toContain("peer.addTrack(nextTrack, combined)");
+    expect(applySource).toContain("peersToRenegotiate");
+    expect(applySource).toContain("verifyOutgoingVideoAfterSwitch(nextTrack)");
+    expect(callsPageSource).toContain("stalled-sender-detected");
+    expect(callsPageSource).toContain("await sender.replaceTrack(null)");
+    const diagnosticBlocks = callsPageSource.match(/recordCameraSwitchDiagnostic\(\{[\s\S]*?\n\s*\}\);/gu) ?? [];
+    expect(diagnosticBlocks.length).toBeGreaterThanOrEqual(3);
+    for (const block of diagnosticBlocks) {
+      expect(block).not.toMatch(/meetingEncryptionKey|invitationUrl|Bearer|\btoken\b|password/iu);
+    }
+  });
 });

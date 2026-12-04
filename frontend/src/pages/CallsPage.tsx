@@ -29,16 +29,26 @@ import { createAudioActivityMonitor } from "./callSpeaking";
 import { getSafeIceServers, hasTurnRelay } from "./callIceConfiguration";
 import {
   acquireCameraTrackWithLockRecovery,
+  buildCameraSwitchConstraints,
   CameraOperationCancelledError,
   CameraOperationRegistry,
   CameraSwitchError,
   canSwitchCameraFacing,
+  collectPeerSenderDiagnostics,
+  collectVideoOutboundStats,
+  describeVideoTrackDiagnostics,
   enumerateCallDevices,
+  findVideoRtpSender,
   inferCameraFacingMode,
   isCameraTrackHealthy,
+  isPeerConnectionClosed,
+  isTrackLive,
+  isTransceiverStopped,
   isUsableCameraTrack,
   getCameraTrackVerification,
+  recordCameraSwitchDiagnostic,
   replaceOutgoingVideoTrackAcrossPeers,
+  sanitizeCameraDiagnosticError,
   selectCameraCandidatesForFacing,
   selectNextCameraForFacing,
   waitForCameraTrackReady,
@@ -257,7 +267,13 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const cameraSwitchBusyRef = useRef(false);
   const cameraOperationsRef = useRef(new CameraOperationRegistry());
   const cameraVerificationRef = useRef<CameraTrackVerification | null>(null);
+  const outgoingVideoVerifyControllerRef = useRef<AbortController | null>(null);
   const p2pCameraRecoveryAttemptedRef = useRef(false);
+
+  const abortOutgoingVideoVerification = () => {
+    outgoingVideoVerifyControllerRef.current?.abort();
+    outgoingVideoVerifyControllerRef.current = null;
+  };
 
   const beginCameraOperation = (roomId: string): CameraOperation | null => {
     const operation = cameraOperationsRef.current.begin(roomId);
@@ -505,7 +521,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     } else if (displayStreamRef.current) {
       peer.addTrack(screenTrack, displayStreamRef.current);
     }
-    if (typeof peer.addTransceiver === "function") {
+    if (initiateFileChannel && typeof peer.addTransceiver === "function") {
       if (!liveAudioTracks.length && !peer.getSenders().some((sender) => sender.track?.kind === "audio")) {
         peer.addTransceiver("audio", { direction: "sendrecv" });
       }
@@ -948,6 +964,30 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           peerRecoveryRef.current?.clearPendingRestart(signal.fromUserId);
         }
         await peer.setRemoteDescription(signal.payload as RTCSessionDescriptionInit);
+        if (typeof peer.getTransceivers === "function") {
+          const activeVideoTrack = displayStreamRef.current?.getVideoTracks().find((track) => track.readyState !== "ended")
+            ?? localStreamRef.current?.getVideoTracks().find((track) => track.readyState !== "ended")
+            ?? null;
+          const activeAudioTrack = localStreamRef.current?.getAudioTracks().find((track) => track.readyState !== "ended")
+            ?? null;
+          for (const transceiver of peer.getTransceivers()) {
+            if (isTransceiverStopped(transceiver)) continue;
+            const mediaKind = transceiver.sender?.track?.kind ?? transceiver.receiver?.track?.kind;
+            if (mediaKind === "video" || mediaKind === "audio") {
+              if (transceiver.direction === "recvonly" || transceiver.direction === "inactive") {
+                try {
+                  transceiver.direction = "sendrecv";
+                } catch {
+                  // Ignore engines where direction is locked after stop
+                }
+              }
+              const targetTrack = mediaKind === "video" ? activeVideoTrack : activeAudioTrack;
+              if (targetTrack && transceiver.sender && !transceiver.sender.track) {
+                await transceiver.sender.replaceTrack(targetTrack).catch(() => undefined);
+              }
+            }
+          }
+        }
         await flushPendingIceCandidates(peer, pendingCandidates.current, signal.fromUserId);
         const answer = await peer.createAnswer(); await peer.setLocalDescription(answer);
         await postSignal(signal.fromUserId, "ANSWER", peer.localDescription);
@@ -1541,6 +1581,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   }, []);
 
   useEffect(() => () => {
+    abortOutgoingVideoVerification();
     cameraOperationsRef.current.invalidate();
     cameraSwitchBusyRef.current = false;
     displayStreamRef.current?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
@@ -1567,6 +1608,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const leaveLocal = async (notify = true, exitMessage = "") => {
     const roomId = notify ? (meetingRef.current?.id ?? meeting?.id) : undefined;
     meetingRef.current = null;
+    abortOutgoingVideoVerification();
     cameraOperationsRef.current.invalidate();
     cameraSwitchBusyRef.current = false;
     cameraVerificationRef.current = null;
@@ -1716,6 +1758,123 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     setError("A camera sender could not be restored or detached safely. Leave and rejoin the call to repair its video connections.");
   };
 
+  const verifyOutgoingVideoAfterSwitch = async (nextTrack: MediaStreamTrack) => {
+    abortOutgoingVideoVerification();
+    const controller = new AbortController();
+    outgoingVideoVerifyControllerRef.current = controller;
+    const signal = controller.signal;
+
+    const waitAbortable = (delayMs: number) =>
+      new Promise<void>((resolve) => {
+        const timeout = window.setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, delayMs);
+        const onAbort = () => {
+          window.clearTimeout(timeout);
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+
+    const baselineByPeer = new Map<RTCPeerConnection, Awaited<ReturnType<typeof collectVideoOutboundStats>>>();
+    for (const peer of peerConnections.current.values()) {
+      if (isPeerConnectionClosed(peer)) continue;
+      const sender = findVideoRtpSender(peer);
+      if (sender) {
+        baselineByPeer.set(peer, await collectVideoOutboundStats(sender));
+      }
+    }
+    if (signal.aborted) return;
+
+    await waitAbortable(900);
+
+    if (
+      signal.aborted ||
+      !meetingRef.current ||
+      callProviderRef.current !== "p2p" ||
+      sharingRef.current ||
+      localStreamRef.current?.getVideoTracks()[0] !== nextTrack ||
+      !isTrackLive(nextTrack) ||
+      !nextTrack.enabled ||
+      nextTrack.muted
+    ) {
+      return;
+    }
+
+    for (const [remoteUserId, peer] of [...peerConnections.current.entries()]) {
+      if (signal.aborted || isPeerConnectionClosed(peer)) continue;
+      const connected = peer.connectionState === "connected" || peer.iceConnectionState === "connected";
+      if (!connected) continue;
+      const sender = findVideoRtpSender(peer);
+      if (!sender || typeof sender.getStats !== "function") continue;
+      const currentStats = await collectVideoOutboundStats(sender);
+      if (signal.aborted || !currentStats) continue;
+      const baseline = baselineByPeer.get(peer) ?? null;
+      const stalled = baseline
+        ? (currentStats.framesEncoded <= baseline.framesEncoded && currentStats.framesSent <= baseline.framesSent)
+        : (currentStats.framesEncoded === 0 && currentStats.framesSent === 0);
+      if (!stalled) continue;
+
+      recordCameraSwitchDiagnostic({
+        mode: "p2p",
+        stage: "stalled-sender-detected",
+        outcome: "warn",
+        details: {
+          track: describeVideoTrackDiagnostics(nextTrack),
+          baselineStats: baseline,
+          currentStats,
+          senderTrackState: sender.track?.readyState ?? null,
+        },
+      });
+
+      try {
+        await sender.replaceTrack(null);
+        await waitAbortable(60);
+        if (
+          signal.aborted ||
+          isPeerConnectionClosed(peer) ||
+          localStreamRef.current?.getVideoTracks()[0] !== nextTrack ||
+          !isTrackLive(nextTrack)
+        ) {
+          return;
+        }
+        await sender.replaceTrack(nextTrack);
+      } catch (pulseErr) {
+        recordCameraSwitchDiagnostic({
+          mode: "p2p",
+          stage: "stalled-sender-pulse-error",
+          outcome: "error",
+          details: { error: sanitizeCameraDiagnosticError(pulseErr) },
+        });
+        continue;
+      }
+
+      await waitAbortable(700);
+      if (
+        signal.aborted ||
+        isPeerConnectionClosed(peer) ||
+        localStreamRef.current?.getVideoTracks()[0] !== nextTrack
+      ) {
+        return;
+      }
+      const postPulseStats = await collectVideoOutboundStats(sender);
+      const stillStalled = postPulseStats
+        ? (postPulseStats.framesEncoded <= currentStats.framesEncoded && postPulseStats.framesSent <= currentStats.framesSent)
+        : false;
+      if (stillStalled && peer.signalingState === "stable") {
+        recordCameraSwitchDiagnostic({
+          mode: "p2p",
+          stage: "stalled-sender-renegotiate",
+          outcome: "warn",
+          details: { postPulseStats },
+        });
+        await createAndSendOffer(peer, (description) => postSignal(remoteUserId, "OFFER", description));
+      }
+    }
+  };
+
   const applyP2pCameraReplacement = async (
     constraintsList: MediaTrackConstraints[],
     options: {
@@ -1729,7 +1888,19 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       operation: CameraOperation;
     },
   ): Promise<boolean> => {
+    abortOutgoingVideoVerification();
     const currentTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
+    recordCameraSwitchDiagnostic({
+      mode: "p2p",
+      stage: "switch-start",
+      outcome: "info",
+      details: {
+        targetFacing: options.fallbackFacing ?? null,
+        candidateCount: constraintsList.length,
+        currentTrack: describeVideoTrackDiagnostics(currentTrack),
+        peersBefore: collectPeerSenderDiagnostics(peerConnections.current.values()),
+      },
+    });
     try {
       const { nextTrack, previousTrackStopped, verification } = await acquireCameraTrackWithLockRecovery({
         constraintsList,
@@ -1746,13 +1917,29 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }
       cameraVerificationRef.current = verification;
       nextTrack.enabled = options.enabled;
+      let replacementResult: Awaited<ReturnType<typeof replaceOutgoingVideoTrackAcrossPeers>>;
       try {
-        await replaceOutgoingVideoTrackAcrossPeers(peerConnections.current.values(), nextTrack, currentTrack, options.operation.signal);
+        replacementResult = await replaceOutgoingVideoTrackAcrossPeers(
+          peerConnections.current.values(),
+          nextTrack,
+          currentTrack,
+          options.operation.signal,
+        );
         if (!isCameraOperationCurrent(options.operation)) {
           if (nextTrack.readyState !== "ended") nextTrack.stop();
           return false;
         }
       } catch (replaceError) {
+        recordCameraSwitchDiagnostic({
+          mode: "p2p",
+          stage: "replace-error",
+          outcome: "error",
+          details: {
+            error: sanitizeCameraDiagnosticError(replaceError),
+            nextTrack: describeVideoTrackDiagnostics(nextTrack),
+            peers: collectPeerSenderDiagnostics(peerConnections.current.values()),
+          },
+        });
         if (!isCameraOperationCurrent(options.operation)) {
           if (nextTrack.readyState !== "ended") nextTrack.stop();
           return false;
@@ -1811,16 +1998,63 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         if (nextTrack.readyState !== "ended") nextTrack.stop();
         return false;
       }
+      const combined = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), nextTrack]);
+      const peersToRenegotiate = new Set<RTCPeerConnection>(replacementResult.peersNeedingRenegotiation);
+      for (const peer of replacementResult.peersWithoutVideoSender) {
+        if (peer.signalingState === "closed" || peer.connectionState === "closed") continue;
+        peer.addTrack(nextTrack, combined);
+        peersToRenegotiate.add(peer);
+      }
       if (currentTrack && currentTrack !== nextTrack && currentTrack.readyState !== "ended") {
         currentTrack.stop();
       }
-      const combined = new MediaStream([...(localStreamRef.current?.getAudioTracks() ?? []), nextTrack]);
       localStreamRef.current = combined;
       setLocalStream(combined);
+      setLocalCameraEnabled(options.enabled);
       syncSelectedCameraState(nextTrack, options.fallbackFacing, options.fallbackDeviceId);
       pendingP2pCameraSwitchRef.current = false;
       pendingP2pDisallowDeviceIdRef.current = undefined;
       pendingP2pSourceFacingRef.current = null;
+
+      let renegotiatedCount = 0;
+      for (const [remoteUserId, peer] of peerConnections.current.entries()) {
+        if (!peersToRenegotiate.has(peer)) continue;
+        if (peer.signalingState === "stable" && peer.connectionState !== "closed") {
+          const sent = await createAndSendOffer(peer, (description) => postSignal(remoteUserId, "OFFER", description));
+          if (sent) renegotiatedCount += 1;
+        }
+      }
+
+      const activeMeeting = meetingRef.current;
+      if (options.enabled && activeMeeting?.participants.some((item) => item.userId === userId && item.cameraOff)) {
+        setMeeting((current) => current ? {
+          ...current,
+          participants: current.participants.map((item) => item.userId === userId ? { ...item, cameraOff: false } : item),
+        } : current);
+        void apiFetch(`/calls/${activeMeeting.id}/state`, token, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cameraOff: false }),
+        }).catch(() => undefined);
+      }
+
+      recordCameraSwitchDiagnostic({
+        mode: "p2p",
+        stage: "replace-complete",
+        outcome: "info",
+        details: {
+          verification,
+          replacedCount: replacementResult.replacedSenders.length,
+          totalActivePeers: replacementResult.totalActivePeers,
+          addedMissingSenders: replacementResult.peersWithoutVideoSender.length,
+          renegotiatedCount,
+          nextTrack: describeVideoTrackDiagnostics(nextTrack),
+          peersAfter: collectPeerSenderDiagnostics(peerConnections.current.values()),
+        },
+      });
+      if (options.enabled) {
+        void verifyOutgoingVideoAfterSwitch(nextTrack);
+      }
       return true;
     } catch (cause) {
       if (!isCameraOperationCurrent(options.operation)) {
@@ -2089,9 +2323,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       const operation = beginCameraOperation(meeting.id);
       if (!operation) return;
       const disallowSameDeviceId = !activeCameraId ? pendingP2pDisallowDeviceIdRef.current : undefined;
-      const targetConstraints: MediaTrackConstraints[] = activeCameraId
-        ? [{ deviceId: { exact: activeCameraId } }, { facingMode: { exact: cameraFacing } }, { facingMode: { ideal: cameraFacing } }]
-        : [{ facingMode: { exact: cameraFacing } }, { facingMode: { ideal: cameraFacing } }];
+      const targetConstraints = buildCameraSwitchConstraints({
+        deviceIds: activeCameraId ? [activeCameraId] : [],
+        facingMode: cameraFacing,
+      });
       try {
         applied = await applyP2pCameraReplacement(targetConstraints, {
           disallowSameDeviceId,
@@ -2207,14 +2442,14 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
       const previousTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
       const previousDeviceId = previousTrack?.getSettings?.().deviceId || activeCameraId || undefined;
-      const deviceConstraints: MediaTrackConstraints[] = [{
-        deviceId: { exact: deviceId },
-        ...(inferredFacing ? { facingMode: { ideal: inferredFacing } } : {}),
-      }];
-      if (inferredFacing) deviceConstraints.push({ facingMode: { exact: inferredFacing } });
-      const restoreConstraintsList: MediaTrackConstraints[] = [];
-      if (previousDeviceId) restoreConstraintsList.push({ deviceId: { exact: previousDeviceId } });
-      restoreConstraintsList.push({ facingMode: { ideal: cameraFacing } });
+      const deviceConstraints = buildCameraSwitchConstraints({
+        deviceIds: [deviceId],
+        facingMode: inferredFacing,
+      });
+      const restoreConstraintsList = buildCameraSwitchConstraints({
+        deviceIds: previousDeviceId ? [previousDeviceId] : [],
+        facingMode: cameraFacing,
+      });
       const switched = await applyP2pCameraReplacement(deviceConstraints, {
         restoreConstraints: restoreConstraintsList[0],
         restoreConstraintsList,
@@ -2375,22 +2610,15 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         return;
       }
 
-      const constraintsList: MediaTrackConstraints[] = candidateDevices.length > 0
-        ? [
-            ...candidateDevices.map((device) => ({
-              deviceId: { exact: device.deviceId },
-              facingMode: { ideal: nextFacing },
-            })),
-            { facingMode: { exact: nextFacing } },
-            { facingMode: { ideal: nextFacing } },
-          ]
-        : [{ facingMode: { exact: nextFacing } }, { facingMode: { ideal: nextFacing } }];
+      const constraintsList = buildCameraSwitchConstraints({
+        deviceIds: candidateDevices.map((device) => device.deviceId),
+        facingMode: nextFacing,
+      });
 
-      const restoreConstraintsList: MediaTrackConstraints[] = [];
-      if (currentDeviceId) {
-        restoreConstraintsList.push({ deviceId: { exact: currentDeviceId }, facingMode: { ideal: currentFacing } });
-      }
-      restoreConstraintsList.push({ facingMode: { ideal: currentFacing } });
+      const restoreConstraintsList = buildCameraSwitchConstraints({
+        deviceIds: currentDeviceId ? [currentDeviceId] : [],
+        facingMode: currentFacing,
+      });
 
       const switched = await applyP2pCameraReplacement(constraintsList, {
         disallowSameDeviceId: currentDeviceId,

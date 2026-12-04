@@ -627,6 +627,9 @@ describe("LiveKitCallSession", () => {
         enabled: true,
         muted: false,
         get readyState() { return state; },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(() => true),
         stop: vi.fn(() => { state = "ended"; }),
         clone: vi.fn(() => createTrack({ ...opts, id: `${opts.id}-clone` })),
         getSettings: () => ({
@@ -1057,6 +1060,95 @@ describe("LiveKitCallSession", () => {
 
       await expect(session.switchMicrophone("mic-2")).resolves.toBe(true);
       await expect(session.setScreenShareEnabled(true)).resolves.toBe(true);
+    });
+
+    it("clears remote cameraOff on TrackSubscribed after a transient mute/unpublish camera switch", async () => {
+      stubFrameProducingDocument();
+      const onStreamsChanged = vi.fn();
+      const onTrackMuteChanged = vi.fn();
+      const session = new LiveKitCallSession({ onStreamsChanged, onTrackMuteChanged });
+      await session.connect("wss://livekit.example.com", "mock-token", { cameraEnabled: true });
+
+      const participant = { identity: "android-remote" };
+      const frontRemoteTrack = createTrack({ id: "r-front", deviceId: "r-cam-1", kind: "video" });
+      const rearRemoteTrack = createTrack({ id: "r-rear", deviceId: "r-cam-2", kind: "video" });
+
+      mockRoomInstance.emit(
+        "trackSubscribed",
+        { kind: "video", mediaStreamTrack: frontRemoteTrack },
+        { isMuted: false },
+        participant,
+      );
+      expect(onTrackMuteChanged).toHaveBeenLastCalledWith("android-remote", "video", false);
+
+      // Android hardware pause triggers TrackMuted while switching
+      mockRoomInstance.emit(
+        "trackMuted",
+        { kind: Track.Kind.Video, source: "camera" },
+        participant,
+      );
+      expect(onTrackMuteChanged).toHaveBeenLastCalledWith("android-remote", "video", true);
+
+      // When the switched rear camera track arrives via TrackSubscribed, cameraOff must clear cleanly
+      mockRoomInstance.emit(
+        "trackSubscribed",
+        { kind: "video", mediaStreamTrack: rearRemoteTrack },
+        { isMuted: false },
+        participant,
+      );
+      expect(onTrackMuteChanged).toHaveBeenLastCalledWith("android-remote", "video", false);
+      const updatedStream = onStreamsChanged.mock.calls.at(-1)![0]["android-remote"] as MediaStream;
+      expect(updatedStream.getVideoTracks()).toEqual([rearRemoteTrack]);
+    });
+
+    it("republishes a live track cleanly if upstream paused or track muted concurrently during replaceTrack", async () => {
+      stubFrameProducingDocument();
+      const frontTrack = createTrack({ id: "v-front", deviceId: "cam-front", facingMode: "user" });
+      const rearTrack = createTrack({ id: "v-rear", deviceId: "cam-rear", facingMode: "environment" });
+
+      let mutedState = false;
+      const resumeUpstream = vi.fn().mockResolvedValue(undefined);
+      const unmute = vi.fn().mockImplementation(async () => {
+        // Simulate concurrent hardware-ended race where muted stays true until republish
+        mutedState = true;
+      });
+      const replaceTrack = vi.fn().mockImplementation(async () => {
+        mutedState = true;
+      });
+      const localVideoPublication = {
+        get mediaStreamTrack() { return mutedState ? frontTrack : rearTrack; },
+        get isMuted() { return mutedState; },
+        isUpstreamPaused: true,
+        sender: { track: frontTrack, transport: { state: "connected" } },
+        resumeUpstream,
+        unmute,
+        replaceTrack,
+        restartTrack: vi.fn(),
+      };
+      mockRoomInstance.localParticipant.getTrackPublications.mockReturnValue([
+        { source: "camera", track: localVideoPublication },
+      ]);
+      const unpublishTrack = vi.fn().mockResolvedValue(undefined);
+      const publishTrack = vi.fn().mockResolvedValue(undefined);
+      Object.assign(mockRoomInstance.localParticipant, { unpublishTrack, publishTrack });
+
+      vi.stubGlobal("navigator", {
+        mediaDevices: {
+          getUserMedia: vi.fn().mockResolvedValue({ getVideoTracks: () => [rearTrack], getTracks: () => [rearTrack] }),
+        },
+      });
+
+      const session = new LiveKitCallSession();
+      await session.connect("wss://livekit.example.com", "mock-token", { cameraEnabled: true, videoDeviceId: "cam-front" });
+
+      await expect(session.switchCameraFacingMode("environment", "cam-rear")).resolves.toBe(true);
+      expect(resumeUpstream).toHaveBeenCalledOnce();
+      expect(unmute).toHaveBeenCalledOnce();
+      expect(unpublishTrack).toHaveBeenCalledOnce();
+      expect(publishTrack).toHaveBeenCalledOnce();
+      const publishedArg = publishTrack.mock.calls[0][0] as { mediaStreamTrack?: MediaStreamTrack };
+      expect(publishedArg.mediaStreamTrack ?? publishedArg).toBe(rearTrack);
+      expect(rearTrack.enabled).toBe(true);
     });
   });
 });

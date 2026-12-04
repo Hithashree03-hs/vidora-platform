@@ -22,7 +22,9 @@ export async function attachVideoStream(
 ): Promise<boolean> {
   if (!element) return false;
   const requiresFreshFrame = options.requireFreshFrame ?? (element.srcObject !== stream);
-  element.srcObject = stream;
+  if (element.srcObject !== stream) {
+    element.srcObject = stream;
+  }
   if (!stream) return true;
   if (options.signal?.aborted) return false;
   let internalController: AbortController | null = null;
@@ -71,6 +73,9 @@ export async function attachVideoStreamWithRetries(
   const retryDelays = options.retryDelaysMs ?? VIDEO_STREAM_ATTACH_RETRY_DELAYS_MS;
   for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
     if (options.signal?.aborted) return false;
+    if (attempt > 0 && stream && element.srcObject === stream && element.readyState < 2) {
+      element.srcObject = null;
+    }
     const attached = await attachVideoStream(element, stream, {
       signal: options.signal,
       firstFrameTimeoutMs: options.firstFrameTimeoutMs,

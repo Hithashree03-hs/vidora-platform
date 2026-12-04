@@ -310,4 +310,40 @@ describe("local call media", () => {
     expect(setLocalTrackEnabled(null, "video", false)).toBe(false);
     expect(getLocalTrackEnabled(null, "video")).toBeNull();
   });
+
+  it("avoids redundant srcObject reassignment on in-place track unmute while resetting stalled retries", async () => {
+    const stream = { getTracks: () => [] } as unknown as MediaStream;
+    let srcAssignments = 0;
+    let assignedSrc: MediaStream | null = stream;
+    const listeners = new Map<string, EventListener>();
+    const video = {
+      get srcObject() { return assignedSrc; },
+      set srcObject(value: MediaStream | null) {
+        srcAssignments += 1;
+        assignedSrc = value;
+      },
+      readyState: 0,
+      videoWidth: 0,
+      videoHeight: 0,
+      play: vi.fn()
+        .mockResolvedValueOnce(undefined)
+        .mockImplementationOnce(async () => {
+          video.readyState = 2;
+          video.videoWidth = 1280;
+          video.videoHeight = 720;
+          listeners.get("loadeddata")?.(new Event("loadeddata"));
+        }),
+      addEventListener: vi.fn((name: string, listener: EventListener) => listeners.set(name, listener)),
+      removeEventListener: vi.fn((name: string) => listeners.delete(name)),
+    } as unknown as HTMLVideoElement;
+
+    const ok = await attachVideoStreamWithRetries(video, stream, {
+      firstFrameTimeoutMs: 5,
+      retryDelaysMs: [1],
+    });
+    expect(ok).toBe(true);
+    // Attempt 0 preserves same srcObject; attempt 1 after stall resets null -> stream
+    expect(srcAssignments).toBe(2);
+    expect(assignedSrc).toBe(stream);
+  });
 });
