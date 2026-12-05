@@ -1085,8 +1085,19 @@ export function sendCallSignal(
       throw new CallError("Signal recipient is not in this meeting.", 404);
     }
   }
-  if (!["OFFER", "ANSWER", "ICE", "CHAT", "HAND_RAISED", "MUTE_REQUEST", "CAMERA_STATE", "SCREEN_STATE", "REACTION", "FILE_SHARED"].includes(kind)) {
+  if (!["OFFER", "ANSWER", "ICE", "NEGOTIATION_RESET", "CHAT", "HAND_RAISED", "MUTE_REQUEST", "CAMERA_STATE", "SCREEN_STATE", "REACTION", "FILE_SHARED"].includes(kind)) {
     throw new CallError("Unsupported meeting signal.", 400);
+  }
+  if (kind === "NEGOTIATION_RESET") {
+    const reset = typeof payload === "object" && payload !== null ? payload as Record<string, unknown> : null;
+    if (
+      !reset || reset.version !== 1 || (reset.phase !== "request" && reset.phase !== "ack") ||
+      reset.roomId !== room.id || typeof reset.negotiationId !== "string" ||
+      reset.negotiationId.length < 8 || reset.negotiationId.length > 128 ||
+      typeof reset.recoveryId !== "string" || reset.recoveryId.length < 8 || reset.recoveryId.length > 128
+    ) {
+      throw new CallError("Negotiation recovery details are invalid.", 400);
+    }
   }
   if (kind === "MUTE_REQUEST" && !isModerator(room, userId)) {
     throw new CallError("Only the host or a co-host can request that a participant mute.", 403);
