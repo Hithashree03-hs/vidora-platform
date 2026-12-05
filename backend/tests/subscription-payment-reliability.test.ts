@@ -76,6 +76,8 @@ describe("subscription payment reliability", () => {
       .toBe("2026-02-28T10:00:00.000Z");
     expect(addBillingMonths(new Date("2024-02-29T10:00:00.000Z"), 12).toISOString())
       .toBe("2025-02-28T10:00:00.000Z");
+    expect(addBillingMonths(new Date("2026-02-08T10:00:00.000Z"), 1).toISOString())
+      .toBe("2026-03-08T10:00:00.000Z");
   });
 
   it("activates only after a valid signature and captured matching payment/order", async () => {

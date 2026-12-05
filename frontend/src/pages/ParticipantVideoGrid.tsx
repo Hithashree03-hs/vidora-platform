@@ -67,10 +67,32 @@ export function ParticipantTile({
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || isLocal) return;
+    let active = true;
+    let resumeHandler: (() => void) | null = null;
+
+    const detachResumeHandler = () => {
+      if (!resumeHandler || typeof window === "undefined") return;
+      window.removeEventListener("pointerdown", resumeHandler);
+      window.removeEventListener("keydown", resumeHandler);
+      resumeHandler = null;
+    };
+
+    const attemptAudioPlay = () => {
+      void audio.play().then(detachResumeHandler).catch((err: unknown) => {
+        const errName = err && typeof err === "object" && "name" in err ? String(err.name) : "";
+        if (!active || errName !== "NotAllowedError" || resumeHandler || typeof window === "undefined") return;
+        resumeHandler = () => {
+          if (active && audio.srcObject) attemptAudioPlay();
+        };
+        window.addEventListener("pointerdown", resumeHandler, { passive: true });
+        window.addEventListener("keydown", resumeHandler, { passive: true });
+      });
+    };
 
     const syncRemoteAudio = () => {
       const audioTracks = stream?.getAudioTracks().filter((track) => track.readyState !== "ended") ?? [];
       if (audioTracks.length === 0) {
+        detachResumeHandler();
         if (audio.srcObject !== null) audio.srcObject = null;
         return;
       }
@@ -78,15 +100,22 @@ export function ParticipantTile({
       const unchanged = existing.length === audioTracks.length && existing.every((t, i) => t === audioTracks[i]);
       if (!unchanged) {
         audio.srcObject = new MediaStream(audioTracks);
-        void audio.play().catch(() => undefined);
+        attemptAudioPlay();
       }
     };
 
     syncRemoteAudio();
-    if (!stream || typeof stream.addEventListener !== "function") return;
+    if (!stream || typeof stream.addEventListener !== "function") {
+      return () => {
+        active = false;
+        detachResumeHandler();
+      };
+    }
     stream.addEventListener("addtrack", syncRemoteAudio);
     stream.addEventListener("removetrack", syncRemoteAudio);
     return () => {
+      active = false;
+      detachResumeHandler();
       stream.removeEventListener("addtrack", syncRemoteAudio);
       stream.removeEventListener("removetrack", syncRemoteAudio);
     };
@@ -189,6 +218,15 @@ export function ParticipantTile({
     };
     const onTrackUnmute = () => {
       if (stream && !isCameraOff && hasLiveVideoTrack()) {
+        if (
+          reportedVideoStateRef.current === "rendering" &&
+          element.srcObject === stream &&
+          element.readyState >= 2 &&
+          element.videoWidth > 0 &&
+          !element.paused
+        ) {
+          return;
+        }
         startAttachment();
       }
     };
@@ -264,6 +302,7 @@ export function ParticipantTile({
   }, [stream, isCameraOff, onVideoStateChange]);
 
   const initials = getParticipantInitials(name);
+  const connectionFailed = !isLocal && (connectionState === "failed" || connectionState === "lost");
 
   return (
     <article
@@ -301,8 +340,8 @@ export function ParticipantTile({
           {isHost && <span className="badge badge-host">Host</span>}
           {!isHost && isCoHost && <span className="badge badge-cohost">Co-host</span>}
           {connectionState && connectionState !== "connected" && (
-            <span className={`badge badge-conn ${connectionState === "reconnecting" ? "badge-reconnecting" : "badge-poor"}`}>
-              {connectionState === "reconnecting" ? "🔄 Reconnecting" : "⚠️ " + connectionState}
+            <span className={`badge badge-conn ${connectionState === "reconnecting" ? "badge-reconnecting" : connectionState === "poor" || connectionState === "lost" || connectionState === "failed" ? "badge-poor" : connectionState === "excellent" || connectionState === "good" ? "badge-quality-good" : ""}`}>
+              {connectionState === "reconnecting" ? "Reconnecting" : connectionState === "excellent" ? "Excellent connection" : connectionState === "good" ? "Good connection" : connectionState === "poor" ? "Poor connection" : connectionState === "lost" ? "Connection lost" : `Connection ${connectionState}`}
             </span>
           )}
         </div>
@@ -314,8 +353,14 @@ export function ParticipantTile({
 
       {!isCameraOff && videoState !== "rendering" && (
         <div className="video-state-overlay" role="status" aria-live="polite">
-          <span>{videoState === "unavailable" ? "Video isn’t arriving." : "Connecting video…"}</span>
-          {videoState === "unavailable" && stream && (
+          <span>
+            {connectionFailed
+              ? "Connection failed — remote video could not connect."
+              : videoState === "unavailable"
+                ? "Video isn’t arriving."
+                : "Connecting video…"}
+          </span>
+          {!connectionFailed && videoState === "unavailable" && stream && (
             <button
               type="button"
               className="play-blocked-overlay-btn"

@@ -260,9 +260,13 @@ export default function App() {
 
   const [active, setActive] = useState(() => {
     if (typeof window === "undefined") return "Dashboard";
+    const params = new URLSearchParams(window.location.search);
+    const meetingCode = params.get("meeting")?.trim();
     const route = parseCourseRoute(window.location.search);
     const storedRoute = readCourseRouteFromStorage(window.sessionStorage);
-    if (route.courseId || storedRoute?.courseId) return "Course Details";
+    if (route.courseId) return "Course Details";
+    if (meetingCode) return "Live Classes";
+    if (storedRoute?.courseId) return "Course Details";
     const section = route.section ?? window.sessionStorage.getItem("vidora-section");
     if (section && navItems.some((item) => item.name === section)) return section;
     return "Dashboard";
@@ -552,6 +556,23 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
     }
   }
 
+  function clearMeetingInviteUrlState() {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    let changed = false;
+    if (url.searchParams.has("meeting")) {
+      url.searchParams.delete("meeting");
+      changed = true;
+    }
+    if (url.hash.includes("e2ee=")) {
+      url.hash = "";
+      changed = true;
+    }
+    if (changed) {
+      window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    }
+  }
+
   function showCourseCatalogue() {
     setActive("Explore Courses");
     setSelectedCourse(null);
@@ -559,6 +580,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
     setIsEnrolled(false);
     setCourseError("");
     setCheckoutError("");
+    clearMeetingInviteUrlState();
     syncBrowserCourseRoute({ courseId: null, lessonId: null, section: "Explore Courses" }, window.history, window.location);
     saveCourseRouteToStorage(window.sessionStorage, { courseId: null, lessonId: null });
     if (typeof window !== "undefined") {
@@ -576,6 +598,9 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
     setCurrentLesson(null);
     setIsEnrolled(false);
     setCheckoutError("");
+    if (sectionName !== "Live Classes") {
+      clearMeetingInviteUrlState();
+    }
     syncBrowserCourseRoute({ courseId: null, lessonId: null, section: sectionName }, window.history, window.location);
     saveCourseRouteToStorage(window.sessionStorage, { courseId: null, lessonId: null });
     if (typeof window !== "undefined") {
@@ -594,6 +619,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
     setIsEnrolled(false);
     setCheckoutError("");
     setCheckoutPlan(null);
+    clearMeetingInviteUrlState();
     saveCourseRouteToStorage(sessionStorage, { courseId: null, lessonId: null });
     sessionStorage.removeItem("vidora-section");
     syncBrowserCourseRoute({ courseId: null, lessonId: null }, window.history, window.location);
@@ -601,8 +627,11 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
 
   useEffect(() => {
     if (!auth?.token) return;
+    const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const hasMeetingInvite = Boolean(params?.get("meeting")?.trim());
     const route = parseCourseRoute(typeof window !== "undefined" ? window.location.search : "");
     const storedRoute = typeof window !== "undefined" ? readCourseRouteFromStorage(window.sessionStorage) : null;
+    if (!route.courseId && hasMeetingInvite) return;
     const courseIdCandidate = route.courseId || storedRoute?.courseId;
     if (!courseIdCandidate) return;
     const targetCourseId: string = courseIdCandidate;
@@ -688,7 +717,12 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
             .catch(() => undefined);
         }
       } else {
-        const nextActive = route.section && navItems.some((n) => n.name === route.section) ? route.section : "Dashboard";
+        const hasMeetingInvite = Boolean(new URLSearchParams(window.location.search).get("meeting")?.trim());
+        const nextActive = hasMeetingInvite
+          ? "Live Classes"
+          : route.section && navItems.some((n) => n.name === route.section)
+            ? route.section
+            : "Dashboard";
         setActive(nextActive);
         setSelectedCourse(null);
         setCurrentLesson(null);

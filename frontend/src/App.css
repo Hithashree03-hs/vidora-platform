@@ -953,6 +953,7 @@ html[data-theme="light"] .notification-type-tag,
 /* Connection Status Badges */
 .badge-reconnecting { background: rgba(234, 179, 8, 0.9) !important; color: #000 !important; }
 .badge-poor { background: rgba(239, 68, 68, 0.9) !important; color: #fff !important; }
+.badge-quality-good { background: rgba(34, 197, 94, 0.9) !important; color: #fff !important; }
 
 /* Unread Badge */
 .unread-chat-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; font-size: 11px; font-weight: 700; background: #ef4444; color: #fff; border-radius: 9px; margin-left: 6px; }

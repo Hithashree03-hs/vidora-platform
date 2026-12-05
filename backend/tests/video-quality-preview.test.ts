@@ -200,6 +200,50 @@ describe("Video Quality Selection & Preview Thumbnails (Backend)", () => {
     it("rejects invalid or expired stream tokens with CourseAccessError(401)", async () => {
       await expect(getAuthorizedLessonStream("invalid-token")).rejects.toThrow(CourseAccessError);
     });
+
+    it("enforces plan quality cap when Cloudinary falls back to local generated-videos renditions", async () => {
+      const lessonId = "cmv58nsd50004zjyk0woo53aw";
+      prismaMock.lesson.findFirst.mockResolvedValue({
+        id: lessonId,
+        title: "Introduction to Web Development",
+        videoUrl: "https://res.cloudinary.com/xhrqpyre/video/upload/01-introduction-to-web-development.mp4",
+        courseId: "course-1",
+        course: { minimumPlan: "FREE" },
+      });
+
+      const fetchMock = vi.fn().mockRejectedValue(new Error("network offline"));
+      vi.stubGlobal("fetch", fetchMock);
+
+      try {
+        const freeToken = jwt.sign({ kind: "lesson-stream", userId: "free-user", lessonId }, TEST_SECRET);
+        const { upstream } = await getAuthorizedLessonStream(freeToken, "bytes=0-9", "auto");
+        const expected480p = getLocalVideoPathAtMaxHeight(lessonId, 480);
+
+        expect(expected480p).toContain(".480p.mp4");
+        expect(upstream.status).toBe(206);
+        expect(upstream.headers.get("content-range")).toBe(`bytes 0-9/${fs.statSync(expected480p!).size}`);
+        await upstream.body?.cancel();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("excludes non-existent 360p option when VIDORA_PREFER_LOCAL_MEDIA=1 for local renditions", () => {
+      const prev = process.env.VIDORA_PREFER_LOCAL_MEDIA;
+      process.env.VIDORA_PREFER_LOCAL_MEDIA = "1";
+      try {
+        const qualities = getAvailableQualitiesForLesson(
+          "user-1",
+          "cmv58nsd50004zjyk0woo53aw",
+          "https://res.cloudinary.com/xhrqpyre/video/upload/01-introduction-to-web-development.mp4",
+          "GOLD",
+        );
+        expect(qualities.map((q) => q.id)).toEqual(["auto", "1080p", "720p", "480p"]);
+      } finally {
+        if (prev === undefined) delete process.env.VIDORA_PREFER_LOCAL_MEDIA;
+        else process.env.VIDORA_PREFER_LOCAL_MEDIA = prev;
+      }
+    });
   });
 
   describe("4. Static Thumbnail Preview", () => {

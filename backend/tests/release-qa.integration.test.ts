@@ -322,12 +322,13 @@ describe.skipIf(!usesIsolatedQaSchema)("Release QA integrations (isolated databa
       data: { passwordHash: await bcrypt.hash(oldPassword, 10) },
     });
     const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0";
-    const metadata = { userAgent };
-    const deviceHash = createHash("sha256").update(`${userAgent}|unknown`).digest("hex");
+    const metadata = { ipAddress: "127.0.0.1", userAgent };
+    const deviceHash = createHash("sha256").update(`${userAgent}|127.0.0.1`).digest("hex");
     await prisma.trustedDevice.create({
       data: {
         userId,
         deviceHash,
+        ipAddress: "127.0.0.1",
         trustedUntil: new Date(Date.now() + 60 * 60_000),
       },
     });

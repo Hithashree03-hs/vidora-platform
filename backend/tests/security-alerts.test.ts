@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { prepareDisposablePostgresSuite } from "./helpers/accountSecurityDbSafety.js";
 
 const { emailMock } = vi.hoisted(() => ({
   emailMock: {
@@ -13,23 +14,40 @@ vi.mock("../src/services/email.service.js", () => emailMock);
 
 import request from "supertest";
 import bcrypt from "bcryptjs";
-import app from "../src/app.js";
-import prisma from "../src/config/prisma.js";
-import {
-  changeUserPassword,
-  createUserSession,
-  loginUser,
-  terminateOtherSessions,
-  terminateSession,
-  verifyLoginOtp,
-} from "../src/services/auth.service.js";
-import {
-  createSecurityAlert,
-  listSecurityNotifications,
-  markAllSecurityNotificationsRead,
-  markSecurityNotificationRead,
-  SecurityEventTypes,
-} from "../src/services/security-notification.service.js";
+
+const databasePreparation = await prepareDisposablePostgresSuite({
+  disposableMarker: "VIDORA_SECURITY_ALERTS_TEST_DB_DISPOSABLE",
+  databaseNamePrefix: "vidora_security_alerts_it_",
+  suiteLabel: "security-alerts",
+  dataDirectoryLabel: "security-alerts-it",
+});
+
+if (databasePreparation.state === "skipped") {
+  describe.skip(`Security alerts (${databasePreparation.reason})`, () => {
+    it.skip("requires an explicitly opted-in disposable PostgreSQL database", () => {});
+  });
+} else {
+  const prisma = databasePreparation.prisma;
+  const [{ default: app }, authService, securityNotificationService] = await Promise.all([
+    import("../src/app.js"),
+    import("../src/services/auth.service.js"),
+    import("../src/services/security-notification.service.js"),
+  ]);
+  const {
+    changeUserPassword,
+    createUserSession,
+    loginUser,
+    terminateOtherSessions,
+    terminateSession,
+    verifyLoginOtp,
+  } = authService;
+  const {
+    createSecurityAlert,
+    listSecurityNotifications,
+    markAllSecurityNotificationsRead,
+    markSecurityNotificationRead,
+    SecurityEventTypes,
+  } = securityNotificationService;
 
 const testSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 const testUserIds: string[] = [];
@@ -59,6 +77,10 @@ describe("Task 2 Phase 5: Security Alerts and Notifications", () => {
       await prisma.trustedDevice.deleteMany({ where: { userId: { in: testUserIds } } });
       await prisma.user.deleteMany({ where: { id: { in: testUserIds } } });
     }
+  });
+
+  afterAll(async () => {
+    await prisma.$disconnect();
   });
 
   async function createTestUser(initialPassword = "ValidPassword123!") {
@@ -545,3 +567,4 @@ describe("Task 2 Phase 5: Security Alerts and Notifications", () => {
     });
   });
 });
+}

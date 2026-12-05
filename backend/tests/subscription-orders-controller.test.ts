@@ -2,10 +2,11 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { abandonOrderMock, cancelSubscriptionMock, createOrderMock, prismaMock } = vi.hoisted(() => ({
+const { abandonOrderMock, cancelSubscriptionMock, createOrderMock, lifecycleNotificationMock, prismaMock } = vi.hoisted(() => ({
   abandonOrderMock: vi.fn(),
   cancelSubscriptionMock: vi.fn(),
   createOrderMock: vi.fn(),
+  lifecycleNotificationMock: vi.fn(),
   prismaMock: {
     subscription: { findFirst: vi.fn(), findFirstOrThrow: vi.fn() },
     user: { findUnique: vi.fn() },
@@ -13,7 +14,7 @@ const { abandonOrderMock, cancelSubscriptionMock, createOrderMock, prismaMock } 
 }));
 
 vi.mock("../src/config/prisma.js", () => ({ default: prismaMock }));
-vi.mock("../src/services/email.service.js", () => ({ sendSubscriptionReceipt: vi.fn() }));
+vi.mock("../src/services/email.service.js", () => ({ sendSubscriptionReceipt: vi.fn(), sendSubscriptionLifecycleNotification: lifecycleNotificationMock }));
 vi.mock("../src/services/subscription.service.js", () => ({
   getCurrentSubscription: vi.fn(),
   getSubscriptionHistory: vi.fn(),
@@ -58,9 +59,35 @@ function makeApp(userId: string | null = "user-1") {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  lifecycleNotificationMock.mockResolvedValue({ sent: true });
 });
 
 describe("Razorpay order creation response", () => {
+  it("confirms cancellation and emails the remaining paid access date without changing the API result", async () => {
+    const expiresAt = new Date("2027-01-03T00:00:00.000Z");
+    cancelSubscriptionMock.mockResolvedValueOnce({ plan: "BRONZE", status: "CANCELLED", expiresAt });
+    prismaMock.user.findUnique.mockResolvedValueOnce({ name: "Learner", email: "learner@example.test" });
+
+    const response = await request(makeApp()).post("/subscriptions/cancel").expect(200);
+
+    expect(response.body).toMatchObject({ success: true, data: { plan: "BRONZE", status: "CANCELLED" } });
+    expect(lifecycleNotificationMock).toHaveBeenCalledWith({
+      name: "Learner", email: "learner@example.test", plan: "BRONZE", event: "CANCELLED", expiresAt,
+    });
+  });
+
+  it("keeps a completed cancellation when lifecycle email delivery fails", async () => {
+    cancelSubscriptionMock.mockResolvedValueOnce({ plan: "SILVER", status: "CANCELLED", expiresAt: new Date("2027-02-01T00:00:00.000Z") });
+    prismaMock.user.findUnique.mockResolvedValueOnce({ name: "Learner", email: "learner@example.test" });
+    lifecycleNotificationMock.mockRejectedValueOnce(new Error("mock delivery failure"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const response = await request(makeApp()).post("/subscriptions/cancel").expect(200);
+
+    expect(response.body).toMatchObject({ success: true, data: { plan: "SILVER", status: "CANCELLED" } });
+    expect(error).toHaveBeenCalledWith("Subscription status email failed.");
+  });
+
   it("returns a visible 503 when test credentials are not configured", async () => {
     createOrderMock.mockRejectedValueOnce(new Error("RAZORPAY_NOT_CONFIGURED"));
 

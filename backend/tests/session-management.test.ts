@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { prepareDisposablePostgresSuite } from "./helpers/accountSecurityDbSafety.js";
 
 const { emailMock } = vi.hoisted(() => ({
   emailMock: {
@@ -14,20 +15,36 @@ vi.mock("../src/services/email.service.js", () => emailMock);
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
-import app from "../src/app.js";
-import prisma from "../src/config/prisma.js";
-import {
-  cleanupExpiredSessions,
-  createUserSession,
-  listUserSessions,
-  loginUser,
-  registerUser,
-  revokeTrustedDevice,
-  terminateCurrentSession,
-  terminateOtherSessions,
-  terminateSession,
-  verifyLoginOtp,
-} from "../src/services/auth.service.js";
+
+const databasePreparation = await prepareDisposablePostgresSuite({
+  disposableMarker: "VIDORA_SESSION_MANAGEMENT_TEST_DB_DISPOSABLE",
+  databaseNamePrefix: "vidora_session_management_it_",
+  suiteLabel: "session-management",
+  dataDirectoryLabel: "session-management-it",
+});
+
+if (databasePreparation.state === "skipped") {
+  describe.skip(`Session management (${databasePreparation.reason})`, () => {
+    it.skip("requires an explicitly opted-in disposable PostgreSQL database", () => {});
+  });
+} else {
+  const prisma = databasePreparation.prisma;
+  const [{ default: app }, authService] = await Promise.all([
+    import("../src/app.js"),
+    import("../src/services/auth.service.js"),
+  ]);
+  const {
+    cleanupExpiredSessions,
+    createUserSession,
+    listUserSessions,
+    loginUser,
+    registerUser,
+    revokeTrustedDevice,
+    terminateCurrentSession,
+    terminateOtherSessions,
+    terminateSession,
+    verifyLoginOtp,
+  } = authService;
 
 const testSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 const testUserIds: string[] = [];
@@ -51,6 +68,10 @@ describe("Task 2 Phase 3: Active Session Management and Immediate Revocation", (
       await prisma.trustedDevice.deleteMany({ where: { userId: { in: testUserIds } } });
       await prisma.user.deleteMany({ where: { id: { in: testUserIds } } });
     }
+  });
+
+  afterAll(async () => {
+    await prisma.$disconnect();
   });
 
   async function createTestUser(emailPrefix = "session_user") {
@@ -593,3 +614,4 @@ describe("Task 2 Phase 3: Active Session Management and Immediate Revocation", (
     });
   });
 });
+}

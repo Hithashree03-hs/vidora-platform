@@ -64,9 +64,24 @@ const UNLOAD_REFRESH_GRACE_MS = 15_000;
 const DEFAULT_TURN_CREDENTIAL_TTL_SECONDS = 60 * 60;
 const MIN_TURN_CREDENTIAL_TTL_SECONDS = 60;
 const MAX_TURN_CREDENTIAL_TTL_SECONDS = 24 * 60 * 60;
+const MAX_P2P_MESH_PARTICIPANTS = 4;
+const DEFAULT_PRODUCTION_API_PUBLIC_URL = "https://vidora-platform.onrender.com";
+
+function hasValidLiveKitConfiguration(): boolean {
+  const url = process.env.LIVEKIT_URL?.trim();
+  const apiKey = process.env.LIVEKIT_API_KEY?.trim();
+  const apiSecret = process.env.LIVEKIT_API_SECRET?.trim();
+  return Boolean(url && /^(?:wss?|https?):\/\/[^\s]+$/iu.test(url) && apiKey && apiSecret && apiSecret.length >= 16);
+}
+
+function effectiveRoomParticipantLimit(requestedLimit: number): number {
+  const topologyLimit = hasValidLiveKitConfiguration() ? 100 : MAX_P2P_MESH_PARTICIPANTS;
+  return Math.min(requestedLimit > 0 ? requestedLimit : 50, topologyLimit);
+}
 
 function turnCredentialTtlSeconds(): number {
-  const configured = Number(process.env.TURN_CREDENTIAL_TTL_SECONDS);
+  const rawTtl = process.env.TURN_CREDENTIAL_TTL_SECONDS?.trim() || process.env.TURN_TTL_SECONDS?.trim();
+  const configured = rawTtl ? Number(rawTtl) : Number.NaN;
   return Number.isSafeInteger(configured) &&
     configured >= MIN_TURN_CREDENTIAL_TTL_SECONDS &&
     configured <= MAX_TURN_CREDENTIAL_TTL_SECONDS
@@ -123,6 +138,35 @@ export class CallError extends Error {
     super(message);
     this.name = "CallError";
   }
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127(?:\.\d{1,3}){3}$/u.test(host);
+}
+
+function getCallSignalingServerUrl(): string {
+  const isProduction = process.env.NODE_ENV?.trim().toLowerCase() === "production";
+  const configuredBase = process.env.API_PUBLIC_URL?.trim();
+  const base = configuredBase || (isProduction ? DEFAULT_PRODUCTION_API_PUBLIC_URL : "http://localhost:5000");
+  let parsed: URL;
+  try {
+    parsed = new URL(base);
+  } catch {
+    throw new CallError("Public call signaling URL is invalid.", 503);
+  }
+
+  if (
+    !["http:", "https:"].includes(parsed.protocol) ||
+    parsed.username.length > 0 || parsed.password.length > 0 || parsed.search.length > 0 || parsed.hash.length > 0 ||
+    (isProduction && (parsed.protocol !== "https:" || isLoopbackHost(parsed.hostname)))
+  ) {
+    throw new CallError("Public call signaling URL is invalid.", 503);
+  }
+
+  const websocketProtocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+  const basePath = parsed.pathname.replace(/\/+$/u, "");
+  return `${websocketProtocol}//${parsed.host}${basePath}/api/v1/calls/ws`;
 }
 
 export type CallSignalListener = (roomId: string, signal: Signal) => void;
@@ -375,7 +419,7 @@ function setScreenShareState(room: Room, userId: string, sharing: boolean) {
 }
 
 export function generateMeetingCode(): string {
-  return randomUUID().replace(/-/gu, "").slice(0, 12).toUpperCase();
+  return randomUUID().replace(/-/gu, "").toUpperCase();
 }
 
 export function buildMeetingInvitationLink(code: string): string {
@@ -405,11 +449,12 @@ export async function createMeeting(
     : (titleOrInput.title?.trim() || "Vidora meeting");
   const description = typeof titleOrInput === "object" ? titleOrInput.description?.trim() : undefined;
   const type = typeof titleOrInput === "object" && titleOrInput.type === "ONE_TO_ONE" ? "ONE_TO_ONE" : "GROUP";
+  const requestedMaxParticipants = typeof titleOrInput === "object" && Number.isInteger(titleOrInput.maxParticipants) && (titleOrInput.maxParticipants ?? 0) > 0
+    ? Math.min(100, titleOrInput.maxParticipants!)
+    : 50;
   const maxParticipants = type === "ONE_TO_ONE"
     ? 2
-    : (typeof titleOrInput === "object" && Number.isInteger(titleOrInput.maxParticipants) && (titleOrInput.maxParticipants ?? 0) > 0
-      ? Math.min(100, titleOrInput.maxParticipants!)
-      : 50);
+    : effectiveRoomParticipantLimit(requestedMaxParticipants);
 
   const user = await prisma.user.findUnique({
     where: { id: userId },
@@ -577,7 +622,7 @@ export async function getMeetingDetails(userId: string, codeOrId: string) {
     hostId: room.hostId,
     status: room.ended ? "ENDED" : "ACTIVE",
     isLocked: room.locked,
-    maxParticipants: room.maxParticipants,
+    maxParticipants: effectiveRoomParticipantLimit(room.maxParticipants),
     participantCount: room.participants.size,
     invitationLink: buildMeetingInvitationLink(room.id),
     startedAt: new Date(room.createdAt).toISOString(),
@@ -636,7 +681,7 @@ export async function joinMeeting(userId: string, id: string) {
     throw new CallError("The host locked this meeting.", 403);
   }
 
-  const limit = room.maxParticipants || 50;
+  const limit = effectiveRoomParticipantLimit(room.maxParticipants);
   if (room.participants.size >= limit) {
     throw new CallError(`This meeting has reached its ${limit} participant limit.`, 409);
   }
@@ -995,8 +1040,9 @@ export async function generateParticipantMeetingToken(userId: string, roomId: st
   const livekitUrl = process.env.LIVEKIT_URL?.trim();
   const livekitApiKey = process.env.LIVEKIT_API_KEY?.trim();
   const livekitApiSecret = process.env.LIVEKIT_API_SECRET?.trim();
+  const livekitUrlValid = Boolean(livekitUrl && /^(?:wss?|https?):\/\/[^\s]+$/iu.test(livekitUrl));
 
-  if (livekitUrl && livekitApiKey && livekitApiSecret && livekitApiSecret.length >= 16) {
+  if (livekitUrlValid && livekitApiKey && livekitApiSecret && livekitApiSecret.length >= 16) {
     const now = Math.floor(Date.now() / 1000);
     const token = jwt.sign(
       {
@@ -1023,13 +1069,21 @@ export async function generateParticipantMeetingToken(userId: string, roomId: st
     return {
       token,
       provider: "livekit" as const,
-      serverUrl: livekitUrl,
+      serverUrl: livekitUrl!,
       roomCode: room.id,
       meetingId: room.dbId ?? room.id,
       role,
       expiresAt,
     };
   }
+
+  const fallbackReason = !livekitUrl && !livekitApiKey && !livekitApiSecret
+    ? "livekit_not_configured"
+    : !livekitUrlValid
+      ? "livekit_invalid_url"
+      : !livekitApiSecret || livekitApiSecret.length < 16
+        ? "livekit_secret_too_short"
+        : "livekit_incomplete_credentials";
 
   // Fallback to Vidora signaling token
   const secret = process.env.JWT_SECRET?.trim();
@@ -1055,13 +1109,12 @@ export async function generateParticipantMeetingToken(userId: string, roomId: st
     { algorithm: "HS256" },
   );
 
-  const serverUrl = process.env.API_PUBLIC_URL
-    ? `${process.env.API_PUBLIC_URL.replace(/^http/iu, "ws")}/api/v1/calls/ws`
-    : "ws://localhost:5000/api/v1/calls/ws";
+  const serverUrl = getCallSignalingServerUrl();
 
   return {
     token,
     provider: "webrtc-signaling" as const,
+    fallbackReason,
     serverUrl,
     roomCode: room.id,
     meetingId: room.dbId ?? room.id,
@@ -1226,24 +1279,58 @@ export function getMeetingState(userId: string, roomId: string) {
   };
 }
 
+type IceServerEntry = { urls: string | string[]; username?: string; credential?: string };
+
+let lastTurnWarnKey = "";
+let lastManagedTurnWarnKey = "";
+
+function parseIceUrlList(rawValue: string | undefined, pattern: RegExp): string[] {
+  return (rawValue ?? "")
+    .split(/[,\s;]+/u)
+    .map((entry) => entry.trim().replace(/^['"]|['"]$/gu, ""))
+    .filter((entry) => pattern.test(entry));
+}
+
+function normalizeDynamicIceServers(raw: unknown): IceServerEntry[] {
+  const items = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? [raw] : [];
+  if (items.length === 0) return [];
+  const entries: IceServerEntry[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const server = item as { urls?: unknown; username?: unknown; credential?: unknown };
+    const urls = (Array.isArray(server.urls) ? server.urls : [server.urls])
+      .filter((url): url is string => typeof url === "string" && /^turns?:[^\s,@]+$/iu.test(url.trim()))
+      .map((url) => url.trim());
+    if (
+      urls.length > 0 &&
+      typeof server.username === "string" &&
+      server.username.length > 0 &&
+      typeof server.credential === "string" &&
+      server.credential.length > 0
+    ) {
+      entries.push({
+        urls: urls.length === 1 ? urls[0] : urls,
+        username: server.username,
+        credential: server.credential,
+      });
+    }
+  }
+  return entries;
+}
+
 export function getCallIceConfig(userId: string, roomId: string) {
   const room = roomOrThrow(roomId.toUpperCase());
   if (room.ended) throw new CallError("This meeting has ended.", 410);
   participantOrThrow(room, userId);
 
-  const configuredStunUrls = (process.env.CALL_STUN_URL ?? "")
-    .split(",")
-    .map((url) => url.trim())
-    .filter((url) => /^stuns?:[^\s,@]+$/iu.test(url));
+  const configuredStunUrls = parseIceUrlList(process.env.CALL_STUN_URL, /^stuns?:[^\s,@]+$/iu);
   const stunEntry = configuredStunUrls.length > 1
     ? { urls: configuredStunUrls }
     : { urls: configuredStunUrls[0] ?? "stun:stun.l.google.com:19302" };
 
-  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [stunEntry];
-  const turnUrls = (process.env.TURN_URLS ?? "")
-    .split(",")
-    .map((url) => url.trim())
-    .filter((url) => /^turns?:[^\s,@]+$/iu.test(url));
+  const iceServers: IceServerEntry[] = [stunEntry];
+  const rawTurnUrls = process.env.TURN_URLS?.trim() ? process.env.TURN_URLS : process.env.TURN_URL;
+  const turnUrls = parseIceUrlList(rawTurnUrls, /^turns?:[^\s,@]+$/iu);
   const sharedSecret = process.env.TURN_SHARED_SECRET?.trim();
   const staticUsername = process.env.TURN_USERNAME?.trim();
   const staticCredential = process.env.TURN_CREDENTIAL?.trim();
@@ -1255,8 +1342,100 @@ export function getCallIceConfig(userId: string, roomId: string) {
     iceServers.push({ urls: turnUrls, username, credential });
   } else if (turnUrls.length && staticUsername && staticCredential) {
     iceServers.push({ urls: turnUrls, username: staticUsername, credential: staticCredential });
+  } else if (rawTurnUrls?.trim()) {
+    const warnKey = `${turnUrls.length}:${Boolean(sharedSecret)}:${sharedSecret?.length ?? 0}:${Boolean(staticUsername && staticCredential)}`;
+    if (warnKey !== lastTurnWarnKey) {
+      lastTurnWarnKey = warnKey;
+      console.warn(
+        `[call-ice] TURN_URLS/TURN_URL ignored because credentials are incomplete or invalid (validTurnUrls=${turnUrls.length}, sharedSecretLenOk=${Boolean(sharedSecret && sharedSecret.length >= 32)}, staticCredsSet=${Boolean(staticUsername && staticCredential)}).`,
+      );
+    }
   }
   return { iceServers };
+}
+
+export async function resolveCallIceConfig(userId: string, roomId: string) {
+  const baseConfig = getCallIceConfig(userId, roomId);
+  const hasTurn = baseConfig.iceServers.some((entry) => {
+    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    return urls.some((url) => /^turns?:/iu.test(url));
+  });
+  if (hasTurn) return baseConfig;
+
+  const cfTokenId = process.env.CLOUDFLARE_TURN_TOKEN_ID?.trim();
+  const cfApiToken = process.env.CLOUDFLARE_TURN_API_TOKEN?.trim();
+  if (cfTokenId && cfApiToken) {
+    try {
+      const response = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cfTokenId)}/credentials/generate-ice-servers`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${cfApiToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ttl: turnCredentialTtlSeconds() }),
+          signal: AbortSignal.timeout(3000),
+        },
+      );
+      if (response.ok) {
+        const data = await response.json() as { iceServers?: unknown };
+        const turnEntries = normalizeDynamicIceServers(data?.iceServers);
+        if (turnEntries.length > 0) {
+          return { iceServers: [...baseConfig.iceServers, ...turnEntries] };
+        }
+        if (lastManagedTurnWarnKey !== "cf:empty") {
+          lastManagedTurnWarnKey = "cf:empty";
+          console.warn("[call-ice] Managed Cloudflare TURN response did not contain usable TURN servers; falling back to STUN.");
+        }
+      } else if (lastManagedTurnWarnKey !== `cf:${response.status}`) {
+        lastManagedTurnWarnKey = `cf:${response.status}`;
+        console.warn(`[call-ice] Managed Cloudflare TURN request failed with HTTP ${response.status}; falling back to STUN.`);
+      }
+    } catch {
+      console.warn("[call-ice] Managed Cloudflare TURN credential fetch failed; falling back to STUN.");
+    }
+  }
+
+  const meteredQueryKeyApproved = process.env.METERED_TURN_QUERY_KEY_APPROVED?.trim().toLowerCase() === "true";
+  const meteredDomain = process.env.METERED_TURN_DOMAIN?.trim().replace(/^https?:\/\//iu, "").replace(/\/+$/u, "");
+  const meteredCredentialApiKey = process.env.METERED_TURN_CREDENTIAL_API_KEY?.trim();
+  if (meteredDomain && meteredCredentialApiKey && !meteredQueryKeyApproved) {
+    if (lastManagedTurnWarnKey !== "metered:unapproved") {
+      lastManagedTurnWarnKey = "metered:unapproved";
+      console.warn("[call-ice] METERED_TURN_DOMAIN and METERED_TURN_CREDENTIAL_API_KEY are set, but METERED_TURN_QUERY_KEY_APPROVED is not \"true\"; skipping Metered TURN.");
+    }
+  } else if (meteredQueryKeyApproved && meteredDomain && meteredCredentialApiKey && /^[A-Za-z0-9.-]+$/u.test(meteredDomain)) {
+    try {
+      // Metered documents apiKey as a required query parameter for this endpoint.
+      // This stays opt-in because query strings can be captured by provider/proxy logs.
+      const response = await fetch(
+        `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredCredentialApiKey)}`,
+        { signal: AbortSignal.timeout(3000) },
+      );
+      if (response.ok) {
+        const data = await response.json() as unknown;
+        const payload = data && typeof data === "object" && "iceServers" in data
+          ? (data as { iceServers?: unknown }).iceServers
+          : data;
+        const turnEntries = normalizeDynamicIceServers(payload);
+        if (turnEntries.length > 0) {
+          return { iceServers: [...baseConfig.iceServers, ...turnEntries] };
+        }
+        if (lastManagedTurnWarnKey !== "metered:empty") {
+          lastManagedTurnWarnKey = "metered:empty";
+          console.warn("[call-ice] Managed Metered TURN response did not contain usable TURN servers; falling back to STUN.");
+        }
+      } else if (lastManagedTurnWarnKey !== `metered:${response.status}`) {
+        lastManagedTurnWarnKey = `metered:${response.status}`;
+        console.warn(`[call-ice] Managed Metered TURN request failed with HTTP ${response.status}; falling back to STUN.`);
+      }
+    } catch {
+      console.warn("[call-ice] Managed Metered TURN credential fetch failed; falling back to STUN.");
+    }
+  }
+
+  return baseConfig;
 }
 
 export function setParticipantState(

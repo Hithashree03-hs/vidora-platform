@@ -54,6 +54,23 @@ describe("API URL and WebSocket origin resolution", () => {
     ).toBe("https://backend-tunnel.trycloudflare.com/api/v1");
   });
 
+  it("rejects insecure or loopback production API overrides and uses the deployed HTTPS API", () => {
+    const productionRuntime = {
+      isDev: false,
+      origin: "https://vidora-platform-umber.vercel.app",
+      hostname: "vidora-platform-umber.vercel.app",
+    };
+    for (const unsafeBase of [
+      "http://localhost:5000/api/v1",
+      "http://api.vidora.example/api/v1",
+      "https://127.0.0.1/api/v1",
+      "https://user:pass@api.vidora.example/api/v1",
+      "not-a-url",
+    ]) {
+      expect(resolveApiBaseUrl(unsafeBase, productionRuntime)).toBe("https://vidora-platform.onrender.com/api/v1");
+    }
+  });
+
   it("resolves WebSocket origins matching HTTPS tunnels and HTTP localhost", () => {
     expect(
       resolveApiWebSocketUrl("/calls/ws?roomId=ROOM12", "https://vidora-dev.trycloudflare.com/api/v1"),
@@ -66,6 +83,17 @@ describe("API URL and WebSocket origin resolution", () => {
     expect(
       resolveApiWebSocketUrl("/calls/ws?roomId=ROOM12", "/api/v1", "https://vidora-dev.trycloudflare.com"),
     ).toBe("wss://vidora-dev.trycloudflare.com/api/v1/calls/ws?roomId=ROOM12");
+  });
+
+  it("does not let a production localhost API override create a localhost WebSocket URL", () => {
+    expect(
+      resolveApiWebSocketUrl(
+        "/calls/ws?roomId=ROOM12",
+        "http://localhost:5000/api/v1",
+        "https://vidora-platform-umber.vercel.app",
+        false,
+      ),
+    ).toBe("wss://vidora-platform.onrender.com/api/v1/calls/ws?roomId=ROOM12");
   });
 });
 

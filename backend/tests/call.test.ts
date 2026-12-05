@@ -4,7 +4,7 @@ import { createCipheriv, createHmac, randomBytes } from "node:crypto";
 const { prismaMock } = vi.hoisted(() => ({ prismaMock: { user: { findUnique: vi.fn() } } }));
 vi.mock("../src/config/prisma.js", () => ({ default: { user: prismaMock.user } }));
 
-import { buildMeetingInvitationLink, createMeeting, generateParticipantMeetingToken, getCallIceConfig, getCallSignals, getMeetingState, hostControl, joinMeeting, leaveMeeting, sendCallSignal, setParticipantScreenSharing, touchParticipantActivity } from "../src/services/call.service.js";
+import { buildMeetingInvitationLink, createMeeting, generateMeetingCode, generateParticipantMeetingToken, getCallIceConfig, getCallSignals, getMeetingState, hostControl, joinMeeting, leaveMeeting, resolveCallIceConfig, sendCallSignal, setParticipantScreenSharing, touchParticipantActivity } from "../src/services/call.service.js";
 
 function encryptedChat(plaintext: string): string {
   const key = randomBytes(32);
@@ -41,6 +41,49 @@ afterEach(() => {
 });
 
 describe("call signal permissions", () => {
+  it("uses high-entropy room IDs that fit the API room-code limit", () => {
+    const first = generateMeetingCode();
+    const second = generateMeetingCode();
+
+    expect(first).toMatch(/^[A-F0-9]{32}$/u);
+    expect(second).toMatch(/^[A-F0-9]{32}$/u);
+    expect(second).not.toBe(first);
+  });
+
+  it("caps P2P mesh rooms at four participants and permits larger rooms with a valid SFU", async () => {
+    const previousLiveKitUrl = process.env.LIVEKIT_URL;
+    const previousLiveKitKey = process.env.LIVEKIT_API_KEY;
+    const previousLiveKitSecret = process.env.LIVEKIT_API_SECRET;
+    try {
+      delete process.env.LIVEKIT_URL;
+      delete process.env.LIVEKIT_API_KEY;
+      delete process.env.LIVEKIT_API_SECRET;
+      const p2pRoom = await createMeeting("host-p2p", { title: "P2P group cap", maxParticipants: 50 });
+      expect(p2pRoom.maxParticipants).toBe(4);
+
+      process.env.LIVEKIT_URL = "wss://sfu.example.test";
+      process.env.LIVEKIT_API_KEY = "test-api-key";
+      process.env.LIVEKIT_API_SECRET = "test-livekit-secret-at-least-sixteen";
+      const sfuRoom = await createMeeting("host-sfu", { title: "SFU group cap", maxParticipants: 50 });
+      expect(sfuRoom.maxParticipants).toBe(50);
+
+      delete process.env.LIVEKIT_URL;
+      delete process.env.LIVEKIT_API_KEY;
+      delete process.env.LIVEKIT_API_SECRET;
+      await joinMeeting("sfu-guest-1", sfuRoom.id);
+      await joinMeeting("sfu-guest-2", sfuRoom.id);
+      await joinMeeting("sfu-guest-3", sfuRoom.id);
+      await expect(joinMeeting("sfu-guest-4", sfuRoom.id)).rejects.toMatchObject({ statusCode: 409 });
+    } finally {
+      if (previousLiveKitUrl === undefined) delete process.env.LIVEKIT_URL;
+      else process.env.LIVEKIT_URL = previousLiveKitUrl;
+      if (previousLiveKitKey === undefined) delete process.env.LIVEKIT_API_KEY;
+      else process.env.LIVEKIT_API_KEY = previousLiveKitKey;
+      if (previousLiveKitSecret === undefined) delete process.env.LIVEKIT_API_SECRET;
+      else process.env.LIVEKIT_API_SECRET = previousLiveKitSecret;
+    }
+  });
+
   it("builds production invitation links on the canonical Vercel frontend", () => {
     const previousNodeEnv = process.env.NODE_ENV;
     const previousFrontendUrl = process.env.FRONTEND_URL;
@@ -55,6 +98,61 @@ describe("call signal permissions", () => {
       else process.env.NODE_ENV = previousNodeEnv;
       if (previousFrontendUrl === undefined) delete process.env.FRONTEND_URL;
       else process.env.FRONTEND_URL = previousFrontendUrl;
+    }
+  });
+
+  it("returns a public HTTPS signaling URL in production and rejects loopback overrides", async () => {
+    const previousNodeEnv = process.env.NODE_ENV;
+    const previousApiPublicUrl = process.env.API_PUBLIC_URL;
+    const previousJwtSecret = process.env.JWT_SECRET;
+    const previousLiveKitUrl = process.env.LIVEKIT_URL;
+    const previousLiveKitApiKey = process.env.LIVEKIT_API_KEY;
+    const previousLiveKitApiSecret = process.env.LIVEKIT_API_SECRET;
+    try {
+      process.env.NODE_ENV = "production";
+      delete process.env.API_PUBLIC_URL;
+      process.env.JWT_SECRET = "test-signing-secret-that-is-at-least-thirty-two-characters";
+      delete process.env.LIVEKIT_URL;
+      delete process.env.LIVEKIT_API_KEY;
+      delete process.env.LIVEKIT_API_SECRET;
+      const room = await createMeeting("signaling-host", "Signaling URL resolution");
+
+      await expect(generateParticipantMeetingToken("signaling-host", room.id)).resolves.toMatchObject({
+        serverUrl: "wss://vidora-platform.onrender.com/api/v1/calls/ws",
+      });
+
+      process.env.API_PUBLIC_URL = "http://localhost:5000";
+      await expect(generateParticipantMeetingToken("signaling-host", room.id)).rejects.toMatchObject({ statusCode: 503 });
+
+      for (const invalidProductionUrl of [
+        "ftp://calls.example.test",
+        "https://user:pass@calls.example.test",
+        "https://calls.example.test?token=not-allowed",
+      ]) {
+        process.env.API_PUBLIC_URL = invalidProductionUrl;
+        await expect(generateParticipantMeetingToken("signaling-host", room.id)).rejects.toMatchObject({
+          statusCode: 503,
+          message: "Public call signaling URL is invalid.",
+        });
+      }
+
+      process.env.API_PUBLIC_URL = "https://calls.example.test";
+      await expect(generateParticipantMeetingToken("signaling-host", room.id)).resolves.toMatchObject({
+        serverUrl: "wss://calls.example.test/api/v1/calls/ws",
+      });
+    } finally {
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previousNodeEnv;
+      if (previousApiPublicUrl === undefined) delete process.env.API_PUBLIC_URL;
+      else process.env.API_PUBLIC_URL = previousApiPublicUrl;
+      if (previousJwtSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = previousJwtSecret;
+      if (previousLiveKitUrl === undefined) delete process.env.LIVEKIT_URL;
+      else process.env.LIVEKIT_URL = previousLiveKitUrl;
+      if (previousLiveKitApiKey === undefined) delete process.env.LIVEKIT_API_KEY;
+      else process.env.LIVEKIT_API_KEY = previousLiveKitApiKey;
+      if (previousLiveKitApiSecret === undefined) delete process.env.LIVEKIT_API_SECRET;
+      else process.env.LIVEKIT_API_SECRET = previousLiveKitApiSecret;
     }
   });
 
@@ -361,6 +459,167 @@ describe("call signal permissions", () => {
       else process.env.TURN_USERNAME = prevUser;
       if (prevCred === undefined) delete process.env.TURN_CREDENTIAL;
       else process.env.TURN_CREDENTIAL = prevCred;
+      if (prevLkUrl === undefined) delete process.env.LIVEKIT_URL;
+      else process.env.LIVEKIT_URL = prevLkUrl;
+      if (prevLkKey === undefined) delete process.env.LIVEKIT_API_KEY;
+      else process.env.LIVEKIT_API_KEY = prevLkKey;
+      if (prevLkSecret === undefined) delete process.env.LIVEKIT_API_SECRET;
+      else process.env.LIVEKIT_API_SECRET = prevLkSecret;
+      if (prevJwt === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwt;
+    }
+  });
+
+  it("supports singular TURN_URL, semicolon lists, TURN_TTL_SECONDS, LiveKit fallbackReason, and managed TURN APIs without leaking secrets", async () => {
+    const prevTurnUrl = process.env.TURN_URL;
+    const prevTtlAlias = process.env.TURN_TTL_SECONDS;
+    const prevCfTokenId = process.env.CLOUDFLARE_TURN_TOKEN_ID;
+    const prevCfApiToken = process.env.CLOUDFLARE_TURN_API_TOKEN;
+    const prevMeteredDomain = process.env.METERED_TURN_DOMAIN;
+    const prevMeteredCredentialApiKey = process.env.METERED_TURN_CREDENTIAL_API_KEY;
+    const prevMeteredQueryKeyApproval = process.env.METERED_TURN_QUERY_KEY_APPROVED;
+    const prevMeteredLegacySecret = process.env.METERED_TURN_SECRET_KEY;
+    const prevLkUrl = process.env.LIVEKIT_URL;
+    const prevLkKey = process.env.LIVEKIT_API_KEY;
+    const prevLkSecret = process.env.LIVEKIT_API_SECRET;
+    const prevJwt = process.env.JWT_SECRET;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const room = await createMeeting("host", "Extended ICE & LiveKit test");
+
+      // Supports TURN_URL alias, semicolon delimiter, quoted URLs, and TURN_TTL_SECONDS
+      delete process.env.TURN_URLS;
+      process.env.TURN_URL = `'turn:turn1.example.com:3478?transport=udp'; "turns:turn2.example.com:5349?transport=tcp"`;
+      process.env.TURN_SHARED_SECRET = "turn-shared-secret-value-at-least-32-bytes";
+      process.env.TURN_TTL_SECONDS = "1800";
+      const singularConfig = getCallIceConfig("host", room.id);
+      const singularTurn = singularConfig.iceServers.find((entry) => Array.isArray(entry.urls));
+      expect(singularTurn?.urls).toEqual([
+        "turn:turn1.example.com:3478?transport=udp",
+        "turns:turn2.example.com:5349?transport=tcp",
+      ]);
+      const [exp] = (singularTurn?.username ?? "").split(":");
+      expect(Number(exp)).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 1805);
+
+      // Warns once without leaking secret when TURN secret is too short (<32 chars) and omits incomplete TURN entry
+      process.env.TURN_SHARED_SECRET = "short-secret";
+      const rejectedConfig = getCallIceConfig("host", room.id);
+      expect(rejectedConfig.iceServers).toEqual([{ urls: "stun:stun.l.google.com:19302" }]);
+      expect(warnSpy).toHaveBeenCalled();
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("short-secret");
+
+      // Managed Cloudflare TURN resolution when no self-hosted TURN is configured
+      delete process.env.TURN_URL;
+      delete process.env.TURN_SHARED_SECRET;
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          iceServers: [{
+            urls: ["turn:global.turn.example.com:3478?transport=udp", "turns:global.turn.example.com:5349?transport=tcp"],
+            username: "ephemeral-cf-user",
+            credential: "ephemeral-cf-cred",
+          }],
+        }),
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      process.env.CLOUDFLARE_TURN_TOKEN_ID = "cf-key-id";
+      delete process.env.CLOUDFLARE_TURN_API_TOKEN;
+      const incompleteCf = await resolveCallIceConfig("host", room.id);
+      expect(incompleteCf.iceServers).toEqual([{ urls: "stun:stun.l.google.com:19302" }]);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      process.env.CLOUDFLARE_TURN_API_TOKEN = "cf-secret-token";
+      const cfResolved = await resolveCallIceConfig("host", room.id);
+      expect(cfResolved.iceServers).toEqual([
+        { urls: "stun:stun.l.google.com:19302" },
+        {
+          urls: ["turn:global.turn.example.com:3478?transport=udp", "turns:global.turn.example.com:5349?transport=tcp"],
+          username: "ephemeral-cf-user",
+          credential: "ephemeral-cf-cred",
+        },
+      ]);
+      expect(fetchMock.mock.calls[0]?.[0]).toBe("https://rtc.live.cloudflare.com/v1/turn/keys/cf-key-id/credentials/generate-ice-servers");
+      expect(fetchMock.mock.calls[0]?.[1]?.headers?.Authorization).toBe("Bearer cf-secret-token");
+      expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain("cf-secret-token");
+      expect(JSON.stringify(cfResolved)).not.toContain("cf-secret-token");
+
+      // Metered fallback when Cloudflare env vars are absent
+      delete process.env.CLOUDFLARE_TURN_TOKEN_ID;
+      delete process.env.CLOUDFLARE_TURN_API_TOKEN;
+      process.env.METERED_TURN_DOMAIN = "app.metered.example.com";
+      process.env.METERED_TURN_SECRET_KEY = "legacy-secret-name-is-not-enabled";
+      delete process.env.METERED_TURN_CREDENTIAL_API_KEY;
+      delete process.env.METERED_TURN_QUERY_KEY_APPROVED;
+      fetchMock.mockClear();
+      const legacyMeteredConfig = await resolveCallIceConfig("host", room.id);
+      expect(legacyMeteredConfig.iceServers).toEqual([{ urls: "stun:stun.l.google.com:19302" }]);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      process.env.METERED_TURN_CREDENTIAL_API_KEY = "unit-test-credential-api-key";
+      const unapprovedMeteredConfig = await resolveCallIceConfig("host", room.id);
+      expect(unapprovedMeteredConfig.iceServers).toEqual([{ urls: "stun:stun.l.google.com:19302" }]);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      process.env.METERED_TURN_QUERY_KEY_APPROVED = "true";
+      fetchMock.mockRejectedValueOnce(new Error("request failed with apiKey=unit-test-credential-api-key"));
+      const failedMeteredConfig = await resolveCallIceConfig("host", room.id);
+      expect(failedMeteredConfig.iceServers).toEqual([{ urls: "stun:stun.l.google.com:19302" }]);
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("unit-test-credential-api-key");
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("app.metered.example.com");
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("request failed");
+
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ([{
+          urls: "turns:a.relay.example.com:443?transport=tcp",
+          username: "metered-user",
+          credential: "metered-cred",
+        }]),
+      });
+      const meteredResolved = await resolveCallIceConfig("host", room.id);
+      expect(meteredResolved.iceServers[1]).toEqual({
+        urls: "turns:a.relay.example.com:443?transport=tcp",
+        username: "metered-user",
+        credential: "metered-cred",
+      });
+      expect(JSON.stringify(meteredResolved)).not.toContain("unit-test-credential-api-key");
+      expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain("apiKey=unit-test-credential-api-key");
+
+      // LiveKit fallbackReason surfaces exact non-secret config gap
+      process.env.JWT_SECRET = "jwt-signing-secret-with-at-least-32-characters";
+      delete process.env.LIVEKIT_URL;
+      delete process.env.LIVEKIT_API_KEY;
+      delete process.env.LIVEKIT_API_SECRET;
+      expect((await generateParticipantMeetingToken("host", room.id)).fallbackReason).toBe("livekit_not_configured");
+
+      process.env.LIVEKIT_URL = "ftp://invalid-scheme.example.com";
+      process.env.LIVEKIT_API_KEY = "lk-key";
+      process.env.LIVEKIT_API_SECRET = "livekit-secret-at-least-16";
+      expect((await generateParticipantMeetingToken("host", room.id)).fallbackReason).toBe("livekit_invalid_url");
+
+      process.env.LIVEKIT_URL = "wss://livekit.example.com";
+      process.env.LIVEKIT_API_SECRET = "too-short";
+      expect((await generateParticipantMeetingToken("host", room.id)).fallbackReason).toBe("livekit_secret_too_short");
+    } finally {
+      warnSpy.mockRestore();
+      vi.unstubAllGlobals();
+      if (prevTurnUrl === undefined) delete process.env.TURN_URL;
+      else process.env.TURN_URL = prevTurnUrl;
+      if (prevTtlAlias === undefined) delete process.env.TURN_TTL_SECONDS;
+      else process.env.TURN_TTL_SECONDS = prevTtlAlias;
+      if (prevCfTokenId === undefined) delete process.env.CLOUDFLARE_TURN_TOKEN_ID;
+      else process.env.CLOUDFLARE_TURN_TOKEN_ID = prevCfTokenId;
+      if (prevCfApiToken === undefined) delete process.env.CLOUDFLARE_TURN_API_TOKEN;
+      else process.env.CLOUDFLARE_TURN_API_TOKEN = prevCfApiToken;
+      if (prevMeteredDomain === undefined) delete process.env.METERED_TURN_DOMAIN;
+      else process.env.METERED_TURN_DOMAIN = prevMeteredDomain;
+      if (prevMeteredCredentialApiKey === undefined) delete process.env.METERED_TURN_CREDENTIAL_API_KEY;
+      else process.env.METERED_TURN_CREDENTIAL_API_KEY = prevMeteredCredentialApiKey;
+      if (prevMeteredQueryKeyApproval === undefined) delete process.env.METERED_TURN_QUERY_KEY_APPROVED;
+      else process.env.METERED_TURN_QUERY_KEY_APPROVED = prevMeteredQueryKeyApproval;
+      if (prevMeteredLegacySecret === undefined) delete process.env.METERED_TURN_SECRET_KEY;
+      else process.env.METERED_TURN_SECRET_KEY = prevMeteredLegacySecret;
       if (prevLkUrl === undefined) delete process.env.LIVEKIT_URL;
       else process.env.LIVEKIT_URL = prevLkUrl;
       if (prevLkKey === undefined) delete process.env.LIVEKIT_API_KEY;

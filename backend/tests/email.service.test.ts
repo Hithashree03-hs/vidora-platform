@@ -13,6 +13,7 @@ import {
   OtpEmailDeliveryError,
   sendLoginOtp,
   sendSecurityAlertEmail,
+  sendSubscriptionLifecycleNotification,
   sendSubscriptionReceipt,
 } from "../src/services/email.service.js";
 
@@ -317,6 +318,37 @@ describe("sendLoginOtp", () => {
     expect(requestBody.to).toBe("learner@example.test");
     expect(requestBody.subject).toContain("VID-2026-001");
     expect(requestBody.body).toContain("Support: Vidora Support");
+  });
+
+  it("sends mocked cancellation and expiry notices with the correct access dates", async () => {
+    process.env.EMAIL_PROVIDER = "apps_script";
+    process.env.GOOGLE_APPS_SCRIPT_URL = "https://script.google.com/macros/s/test-deployment/exec";
+    process.env.GOOGLE_APPS_SCRIPT_SECRET = "test-apps-script-secret";
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({ success: true }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const common = {
+      email: "learner@example.test",
+      name: "Learner",
+      plan: "BRONZE",
+      expiresAt: new Date("2027-01-03T00:00:00.000Z"),
+    };
+    await expect(sendSubscriptionLifecycleNotification({ ...common, event: "CANCELLED" })).resolves.toEqual({ sent: true });
+    await expect(sendSubscriptionLifecycleNotification({ ...common, event: "EXPIRED" })).resolves.toEqual({ sent: true });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const cancellation = JSON.parse(fetchMock.mock.calls[0][1].body as string) as Record<string, string>;
+    const expiry = JSON.parse(fetchMock.mock.calls[1][1].body as string) as Record<string, string>;
+    expect(cancellation.subject).toContain("cancellation confirmed");
+    expect(cancellation.body).toContain("Auto-renewal is off");
+    expect(cancellation.body).toContain("renew manually");
+    expect(expiry.subject).toContain("subscription has ended");
+    expect(expiry.body).toContain("Free plan");
+    expect(expiry.body).toContain("learning history");
   });
 
   it("delivers security alert emails through Apps Script even when EMAIL_FROM is unset", async () => {

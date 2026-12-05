@@ -7,6 +7,7 @@ import {
   ALLOWED_REPORT_REASONS,
   computeOptimisticReaction,
   formatReactionAriaLabel,
+  getReportReasonLabel,
   isUserModerator,
   isValidReportReason,
   sanitizeReportDetails,
@@ -122,10 +123,15 @@ describe("formatReactionAriaLabel", () => {
 
 describe("isValidReportReason and ALLOWED_REPORT_REASONS", () => {
   it("recognizes all standard report reasons", () => {
-    expect(ALLOWED_REPORT_REASONS).toEqual(["SPAM", "HARASSMENT", "OFFENSIVE", "OTHER"]);
+    expect(ALLOWED_REPORT_REASONS).toEqual([
+      "SPAM", "HARASSMENT", "HATE_SPEECH", "OFFENSIVE", "IMPERSONATION", "MISINFORMATION", "OTHER",
+    ]);
     expect(isValidReportReason("SPAM")).toBe(true);
     expect(isValidReportReason("HARASSMENT")).toBe(true);
+    expect(isValidReportReason("HATE_SPEECH")).toBe(true);
     expect(isValidReportReason("OFFENSIVE")).toBe(true);
+    expect(isValidReportReason("IMPERSONATION")).toBe(true);
+    expect(isValidReportReason("MISINFORMATION")).toBe(true);
     expect(isValidReportReason("OTHER")).toBe(true);
   });
 
@@ -133,6 +139,16 @@ describe("isValidReportReason and ALLOWED_REPORT_REASONS", () => {
     expect(isValidReportReason("INVALID")).toBe(false);
     expect(isValidReportReason("")).toBe(false);
     expect(isValidReportReason("spam")).toBe(false);
+  });
+
+  it("provides readable labels for the report form and moderation queue", () => {
+    expect(getReportReasonLabel("SPAM")).toBe("Spam");
+    expect(getReportReasonLabel("HARASSMENT")).toBe("Harassment or bullying");
+    expect(getReportReasonLabel("HATE_SPEECH")).toBe("Hate speech");
+    expect(getReportReasonLabel("OFFENSIVE")).toBe("Inappropriate or abusive content");
+    expect(getReportReasonLabel("IMPERSONATION")).toBe("Impersonation");
+    expect(getReportReasonLabel("MISINFORMATION")).toBe("Misinformation");
+    expect(getReportReasonLabel("OTHER")).toBe("Other");
   });
 });
 

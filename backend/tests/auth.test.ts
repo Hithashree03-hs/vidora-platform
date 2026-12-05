@@ -183,7 +183,7 @@ describe("authentication", () => {
     expect(sendLoginOtpMock).toHaveBeenCalledWith(user.email, user.name, expect.stringMatching(/^\d{6}$/u));
     expect(prismaMock.loginRecord.findFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({
-        userId: user.id, successful: true, city: "Paris", region: "Ile-de-France", country: "France",
+        userId: user.id, successful: true, city: "Paris", state: "Ile-de-France", country: "France",
       }),
     }));
   });

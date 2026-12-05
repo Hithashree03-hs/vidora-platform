@@ -264,4 +264,32 @@ describe("streamLessonVideo controller", () => {
 
     expect(cancelCallCount).toBe(1);
   });
+
+  it("forwards 416 Range Not Satisfiable headers for out-of-range seeks", async () => {
+    serviceMocks.getAuthorizedLessonStream.mockResolvedValue({
+      title: "Sample Lesson",
+      upstream: {
+        status: 416,
+        ok: false,
+        headers: new Headers({
+          "content-type": "video/mp4",
+          "content-length": "0",
+          "content-range": "bytes */5000",
+          "accept-ranges": "bytes",
+        }),
+        body: new ReadableStream({
+          start(controller) {
+            controller.close();
+          },
+        }),
+      },
+    });
+
+    const res = makeResponse();
+    await streamLessonVideo(makeRequest("bytes=999999-"), res);
+    await waitFor(() => res.writableFinished);
+
+    expect(res.statusCode).toBe(416);
+    expect(res.headers.get("Content-Range")).toBe("bytes */5000");
+  });
 });

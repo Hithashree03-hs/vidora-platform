@@ -75,7 +75,7 @@ Refer to `.env.example`, `backend/.env.example`, `frontend/.env.example`, and [E
 - **Backend core**: `PORT`, `NODE_ENV`, `DATABASE_URL`, `JWT_SECRET`, `FRONTEND_URL`, `API_PUBLIC_URL`, `TRUST_PROXY`, `TRUSTED_DEVICE_DAYS`
 - **Email / OTP**: `EMAIL_PROVIDER`, `EMAIL_FROM`, `SUPPORT_EMAIL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `RESEND_API_KEY`, `GOOGLE_APPS_SCRIPT_URL`, `GOOGLE_APPS_SCRIPT_SECRET`, `DEV_OTP_ENABLED`
 - **Payments (Razorpay Test Mode)**: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_CHECKOUT_CONFIG_ID`, `RAZORPAY_WEBHOOK_SECRET`, `DEMO_PAYMENTS_ENABLED`
-- **Real-time calling**: `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `CALL_STUN_URL`, `TURN_URLS`, `TURN_SHARED_SECRET`, `CALL_PARTICIPANT_TIMEOUT_MS`
+- **Real-time calling**: `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `CALL_STUN_URL`, `TURN_URLS`, `TURN_SHARED_SECRET`, `CLOUDFLARE_TURN_TOKEN_ID`, `CLOUDFLARE_TURN_API_TOKEN`, `METERED_TURN_DOMAIN`, `METERED_TURN_CREDENTIAL_API_KEY`, `METERED_TURN_QUERY_KEY_APPROVED`, `API_PUBLIC_URL`, `CALL_PARTICIPANT_TIMEOUT_MS`
 - **Media & quotas**: `DOWNLOAD_ALLOWED_HOSTS`, `VIDORA_PREFER_LOCAL_MEDIA`, `FFMPEG_PATH`, `LESSON_COMPLETION_THRESHOLD_PERCENT`, `DAILY_WATCH_MINUTES_FREE`, `DAILY_WATCH_MINUTES_BRONZE`, `DAILY_WATCH_MINUTES_SILVER`, `DAILY_WATCH_MINUTES_GOLD`
 - **Moderation, translation & security**: `TURNSTILE_SECRET_KEY`, `TRANSLATION_API_URL`, `TRANSLATION_API_KEY`, `TRANSLATION_PROVIDER`, `TRANSLATION_MODEL`, `BHASINI_API_KEY`, `TRANSLATION_MYMEMORY_EMAIL`, `COMMENT_BLOCKED_TERMS`, `COMMENT_SPAM_TERMS`, `GEOLOCATION_API_URL`, `GEOLOCATION_API_KEY`
 - **Frontend public build variables (`frontend/`)**: `VITE_API_BASE_URL`, `VITE_TURNSTILE_SITE_KEY`, `VITE_STUN_URL`, `VITE_COMMENT_MODERATOR_EMAILS`
@@ -126,7 +126,7 @@ Vidora implements one-to-one and group call flows with LiveKit SFU support and a
 
 ### 1. Media Architecture
 - **Primary Media Engine (SFU)**: When configured, the backend issues short-lived room-scoped LiveKit grants. The client enables adaptive streaming, dynacast, active speaker detection, device selection, and optional frame encryption for complete invitation links.
-- **Peer-to-Peer fallback**: When LiveKit is unavailable, Vidora uses a WebRTC mesh with authenticated WebSocket signaling. TURN credentials are issued only when the backend has a Coturn-compatible relay configured; without TURN, some networks cannot connect.
+- **Peer-to-Peer fallback**: When LiveKit is unavailable, Vidora uses an authenticated WebRTC mesh capped at four participants. A configured SFU supports larger groups; TURN credentials are issued only when a relay is configured. Without TURN, some networks cannot connect.
 
 ### 2. Network Recovery & Session Reliability
 - **Connection Recovery**: Automatic reconnect handling with exponential backoff on network interface transitions (e.g. Wi-Fi drops, Wi-Fi to cellular data switching).

@@ -7,6 +7,12 @@ export const INCOMING_ANSWER_RETRY_DELAYS_MS = [250, 750] as const;
 export const MAX_NEGOTIATION_RESET_RETRIES = 2;
 export const NEGOTIATION_RESET_RETRY_DELAYS_MS = [750, 1_500] as const;
 export const NEGOTIATION_RESET_SEND_TIMEOUT_MS = 2_000;
+export const MAX_P2P_MESH_PARTICIPANTS = 4;
+
+export function canUseP2PFallback(participantCount: number): boolean {
+  return Number.isInteger(participantCount) && participantCount >= 1 && participantCount <= MAX_P2P_MESH_PARTICIPANTS;
+}
+
 export type P2PCameraRecoveryAttemptLatch = { current: boolean };
 
 export function claimP2PCameraRecoveryAttempt(latch: P2PCameraRecoveryAttemptLatch): boolean {
@@ -159,10 +165,11 @@ export type IncomingOfferDecision = "accept" | "rollback" | "reset-and-accept" |
 export function shouldAcceptIncomingOffer(
   peer: Pick<RTCPeerConnection, "signalingState" | "connectionState">,
   isPolite: boolean,
+  options: { iceRestartInProgress?: boolean } = {},
 ): IncomingOfferDecision {
   if (peer.connectionState === "closed") return "reset-and-accept";
   if (peer.signalingState === "stable") return "accept";
-  if (peer.connectionState === "failed") return "reset-and-accept";
+  if (peer.connectionState === "failed" && !options.iceRestartInProgress) return "reset-and-accept";
   return isPolite ? "rollback" : "ignore";
 }
 

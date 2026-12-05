@@ -607,6 +607,46 @@ describe("Task 4 Phase 6A: Backend Reaction Hardening, Un-React & Rate Limiting"
         expect(report2.id).toBe("report-2");
       });
 
+      it("persists a report for an approved reply with its selected reason and optional details", async () => {
+        prismaMock.comment.findFirst.mockResolvedValue({
+          id: "reply-1",
+          parentId: "root-1",
+          userId: "reply-author",
+          lessonId: "lesson-1",
+          status: "APPROVED",
+          deletedAt: null,
+        });
+        prismaMock.commentReport.findUnique.mockResolvedValue(null);
+        prismaMock.commentReport.create.mockResolvedValue({
+          id: "report-reply-1",
+          commentId: "reply-1",
+          reporterId: "reporter-1",
+          reason: "IMPERSONATION",
+          details: "The account is posing as the instructor.",
+        });
+
+        const result = await reportLessonComment(
+          "reporter-1",
+          "reply-1",
+          "IMPERSONATION",
+          "The account is posing as the instructor.",
+        );
+
+        expect(result.id).toBe("report-reply-1");
+        expect(prismaMock.comment.findFirst).toHaveBeenCalledWith({
+          where: { id: "reply-1", status: "APPROVED", deletedAt: null },
+          select: { id: true, userId: true, lessonId: true },
+        });
+        expect(prismaMock.commentReport.create).toHaveBeenCalledWith({
+          data: {
+            commentId: "reply-1",
+            reporterId: "reporter-1",
+            reason: "IMPERSONATION",
+            details: "The account is posing as the instructor.",
+          },
+        });
+      });
+
       it("rejects an author attempting to report their own comment with 400", async () => {
         prismaMock.comment.findFirst.mockResolvedValue({
           id: "comment-1",
@@ -639,6 +679,29 @@ describe("Task 4 Phase 6A: Backend Reaction Hardening, Un-React & Rate Limiting"
         await expect(reportLessonComment("user-1", "comment-1", "SPAM")).rejects.toThrow(
           new CommentAccessError("You already reported this comment.", 409),
         );
+      });
+
+      it("converts a concurrent database uniqueness conflict into a duplicate-report conflict", async () => {
+        prismaMock.comment.findFirst.mockResolvedValue({
+          id: "comment-1",
+          userId: "author-1",
+          lessonId: "lesson-1",
+          status: "APPROVED",
+          deletedAt: null,
+        });
+        prismaMock.commentReport.findUnique.mockResolvedValue(null);
+        prismaMock.commentReport.create.mockRejectedValue({ code: "P2002" });
+
+        await expect(reportLessonComment("user-1", "comment-1", "SPAM"))
+          .rejects.toMatchObject({ statusCode: 409, message: "You already reported this comment." });
+      });
+
+      it("rejects unavailable, pending, and deleted targets", async () => {
+        prismaMock.comment.findFirst.mockResolvedValueOnce(null);
+
+        await expect(reportLessonComment("user-1", "missing-comment", "SPAM"))
+          .rejects.toMatchObject({ statusCode: 404 });
+        expect(prismaMock.commentReport.create).not.toHaveBeenCalled();
       });
     });
 
@@ -915,6 +978,55 @@ describe("Task 4 Phase 6A: Backend Reaction Hardening, Un-React & Rate Limiting"
         await reportComment(req, res as unknown as Response);
 
         expect(res.status).toHaveBeenCalledWith(400);
+      });
+
+      it.each(["HATE_SPEECH", "IMPERSONATION", "MISINFORMATION"])(
+        "accepts the supported report reason %s and optional details",
+        async (reason) => {
+          prismaMock.commentReport.findUnique.mockResolvedValue(null);
+          prismaMock.commentReport.create.mockResolvedValue({
+            id: "report-valid-reason",
+            commentId: "comment-1",
+            reporterId: "user-1",
+            reason,
+            details: "Additional context.",
+          });
+          const req = {
+            userId: "user-1",
+            params: { commentId: "comment-1" },
+            body: { reason, details: "Additional context." },
+          } as unknown as AuthenticatedRequest;
+          const res = makeResponse();
+
+          await reportComment(req, res as unknown as Response);
+
+          expect(res.status).toHaveBeenCalledWith(201);
+          expect(prismaMock.commentReport.create).toHaveBeenCalledWith({
+            data: { commentId: "comment-1", reporterId: "user-1", reason, details: "Additional context." },
+          });
+        },
+      );
+
+      it("rejects report details longer than 500 characters and invalid target IDs", async () => {
+        const tooLongDetails = {
+          userId: "user-1",
+          params: { commentId: "comment-1" },
+          body: { reason: "OTHER", details: "x".repeat(501) },
+        } as unknown as AuthenticatedRequest;
+        const invalidTarget = {
+          userId: "user-1",
+          params: { commentId: "" },
+          body: { reason: "SPAM" },
+        } as unknown as AuthenticatedRequest;
+
+        const detailsResponse = makeResponse();
+        await reportComment(tooLongDetails, detailsResponse as unknown as Response);
+        expect(detailsResponse.status).toHaveBeenCalledWith(400);
+
+        const targetResponse = makeResponse();
+        await reportComment(invalidTarget, targetResponse as unknown as Response);
+        expect(targetResponse.status).toHaveBeenCalledWith(400);
+        expect(prismaMock.commentReport.create).not.toHaveBeenCalled();
       });
 
       it("reviewReport returns 400 for invalid review status", async () => {
@@ -1207,10 +1319,33 @@ describe("moderation queue service scopes", () => {
   });
 
   it("filters open reports to the selected lesson", async () => {
+    prismaMock.user.findUnique.mockResolvedValue({ role: "ADMIN" });
     await listCommentReports("admin-1", { lessonId: "lesson-1" });
 
     expect(prismaMock.commentReport.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { status: "OPEN", comment: { lessonId: "lesson-1" } },
+      include: {
+        reporter: { select: { username: true } },
+        comment: {
+          select: {
+            id: true,
+            content: true,
+            status: true,
+            parentId: true,
+            lesson: { select: { id: true, title: true, course: { select: { id: true, title: true } } } },
+          },
+        },
+      },
     }));
+  });
+
+  it("prevents ordinary users from listing or resolving reports", async () => {
+    prismaMock.user.findUnique.mockResolvedValue({ role: "USER" });
+
+    await expect(listCommentReports("user-1")).rejects.toMatchObject({ statusCode: 403 });
+    await expect(reviewCommentReport("user-1", "report-1", "DISMISSED"))
+      .rejects.toMatchObject({ statusCode: 403 });
+    expect(prismaMock.commentReport.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.commentReport.findFirst).not.toHaveBeenCalled();
   });
 });

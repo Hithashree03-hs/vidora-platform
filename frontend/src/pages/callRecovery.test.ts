@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   claimP2PCameraRecoveryAttempt,
   createAndSendOffer,
+  createPeerOfferCoordinator,
   createPeerRecoveryController,
   createSerialTaskQueue,
   findRtpSenderByKind,
@@ -11,7 +12,9 @@ import {
   getEffectivePeerState,
   ICE_DISCONNECTED_GRACE_MS,
   ICE_RESTART_WAIT_MS,
+  isInitialNegotiationUnstarted,
   isTrackEnded,
+  MAX_INITIAL_OFFER_RETRIES,
   MAX_ICE_RESTART_ATTEMPTS,
   replaceOutgoingTrackByKind,
   resetP2PCameraRecoveryAttempt,
@@ -20,6 +23,8 @@ import {
   shouldAutoJoinMeeting,
   shouldDispatchUnloadLeave,
   shouldReconcileMissingPeer,
+  canUseP2PFallback,
+  MAX_P2P_MESH_PARTICIPANTS,
 } from "./callRecovery";
 
 const callsPageSource = readFileSync(new URL("./CallsPage.tsx", import.meta.url), "utf8");
@@ -39,6 +44,15 @@ function mockPeer(overrides: Partial<RTCPeerConnection> = {}) {
 }
 
 describe("call refresh recovery", () => {
+  it("allows P2P fallback only for small rooms", () => {
+    expect(MAX_P2P_MESH_PARTICIPANTS).toBe(4);
+    expect(canUseP2PFallback(1)).toBe(true);
+    expect(canUseP2PFallback(4)).toBe(true);
+    expect(canUseP2PFallback(5)).toBe(false);
+    expect(canUseP2PFallback(0)).toBe(false);
+    expect(canUseP2PFallback(4.5)).toBe(false);
+  });
+
   it("automatically rejoins a meeting URL once after page refresh", () => {
     expect(shouldAutoJoinMeeting("ABC123", false)).toBe(true);
     expect(shouldAutoJoinMeeting("ABC123", true)).toBe(false);
@@ -70,6 +84,62 @@ describe("call refresh recovery", () => {
     await expect(createAndSendOffer(unstablePeer, vi.fn())).resolves.toBe(false);
     await expect(createAndSendOffer(peer, vi.fn().mockRejectedValue(new Error("signal failed")))).resolves.toBe(false);
     expect(unstablePeer.createOffer).not.toHaveBeenCalled();
+  });
+
+  it("rolls back an offer that failed to reach signaling so a bounded initial retry can run", async () => {
+    const state: {
+      signalingState: RTCSignalingState;
+      connectionState: RTCPeerConnectionState;
+      localDescription: RTCSessionDescription | null;
+      remoteDescription: RTCSessionDescription | null;
+    } = {
+      signalingState: "stable",
+      connectionState: "new",
+      localDescription: null,
+      remoteDescription: null,
+    };
+    const peer = {
+      ...state,
+      get signalingState() { return state.signalingState; },
+      get connectionState() { return state.connectionState; },
+      get localDescription() { return state.localDescription; },
+      get remoteDescription() { return state.remoteDescription; },
+      createOffer: vi.fn().mockResolvedValue({ type: "offer", sdp: "fresh-offer" }),
+      setLocalDescription: vi.fn(async (description: RTCSessionDescriptionInit) => {
+        if (description.type === "rollback") {
+          state.signalingState = "stable";
+          state.localDescription = null;
+        } else {
+          state.signalingState = "have-local-offer";
+          state.localDescription = description as RTCSessionDescription;
+        }
+      }),
+    } as unknown as RTCPeerConnection;
+
+    await expect(createAndSendOffer(peer, vi.fn().mockRejectedValue(new Error("HTTP signaling unavailable")))).resolves.toBe(false);
+
+    expect(peer.setLocalDescription).toHaveBeenCalledTimes(2);
+    expect(peer.setLocalDescription).toHaveBeenLastCalledWith({ type: "rollback" });
+    expect(isInitialNegotiationUnstarted(peer)).toBe(true);
+    expect(MAX_INITIAL_OFFER_RETRIES).toBe(2);
+  });
+
+  it("does not send an offer after its peer is closed during local description setup", async () => {
+    const state = { signalingState: "stable" as RTCSignalingState, connectionState: "new" as RTCPeerConnectionState };
+    const peer = {
+      get signalingState() { return state.signalingState; },
+      get connectionState() { return state.connectionState; },
+      localDescription: { type: "offer", sdp: "fresh-offer" } as RTCSessionDescription,
+      createOffer: vi.fn().mockResolvedValue({ type: "offer", sdp: "fresh-offer" }),
+      setLocalDescription: vi.fn(async () => {
+        state.signalingState = "closed";
+        state.connectionState = "closed";
+      }),
+    } as unknown as RTCPeerConnection;
+    const sendOffer = vi.fn().mockResolvedValue(undefined);
+
+    await expect(createAndSendOffer(peer, sendOffer)).resolves.toBe(false);
+    expect(sendOffer).not.toHaveBeenCalled();
   });
 
   it("calculates call duration from the room timestamp so refreshes retain elapsed time", () => {
@@ -189,6 +259,64 @@ describe("mobile & WebRTC P2P connection resilience", () => {
     };
   }
 
+  it("coalesces requests behind an active offer and discards queued work for a closed peer", async () => {
+    const peer = createStatefulMockPeer({ signalingState: "have-local-offer" });
+    let finishFirstOffer: (() => void) | undefined;
+    let activeOffers = 0;
+    let maxActiveOffers = 0;
+    const runOffer = vi.fn(async (currentPeer: RTCPeerConnection, _remoteUserId: string, _iceRestart: boolean) => {
+      activeOffers += 1;
+      maxActiveOffers = Math.max(maxActiveOffers, activeOffers);
+      if (runOffer.mock.calls.length === 1) {
+        await new Promise<void>((resolve) => { finishFirstOffer = resolve; });
+        (currentPeer as RTCPeerConnection & { signalingState: RTCSignalingState }).signalingState = "stable";
+      }
+      activeOffers -= 1;
+      return true;
+    });
+    const coordinator = createPeerOfferCoordinator(runOffer);
+
+    await expect(coordinator.send(peer, "peer-1")).resolves.toBe(true);
+    expect(runOffer).not.toHaveBeenCalled();
+    (peer as RTCPeerConnection & { signalingState: RTCSignalingState }).signalingState = "stable";
+    coordinator.flush(peer);
+    await vi.waitFor(() => expect(runOffer).toHaveBeenCalledTimes(1));
+    expect(coordinator.isInFlight(peer)).toBe(true);
+
+    (peer as RTCPeerConnection & { signalingState: RTCSignalingState }).signalingState = "have-local-offer";
+    await expect(coordinator.send(peer, "peer-1")).resolves.toBe(true);
+    await expect(coordinator.send(peer, "peer-1", true)).resolves.toBe(true);
+    finishFirstOffer?.();
+    await vi.waitFor(() => expect(runOffer).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(coordinator.isInFlight(peer)).toBe(false));
+    expect(runOffer.mock.calls[1]).toEqual([peer, "peer-1", true]);
+    expect(maxActiveOffers).toBe(1);
+
+    const stalePeer = createStatefulMockPeer({ signalingState: "have-local-offer" });
+    await coordinator.send(stalePeer, "peer-2", true);
+    coordinator.clearPeer(stalePeer);
+    (stalePeer as RTCPeerConnection & { connectionState: RTCPeerConnectionState }).connectionState = "closed";
+    (stalePeer as RTCPeerConnection & { signalingState: RTCSignalingState }).signalingState = "stable";
+    coordinator.flush(stalePeer);
+    expect(runOffer).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps queued offers paused while an incoming offer answer is still being signaled", async () => {
+    const peer = createStatefulMockPeer();
+    let incomingOfferInProgress = true;
+    const runOffer = vi.fn().mockResolvedValue(true);
+    const coordinator = createPeerOfferCoordinator(runOffer, () => !incomingOfferInProgress);
+
+    await expect(coordinator.send(peer, "peer-1")).resolves.toBe(true);
+    expect(runOffer).not.toHaveBeenCalled();
+    coordinator.flush(peer);
+    expect(runOffer).not.toHaveBeenCalled();
+
+    incomingOfferInProgress = false;
+    coordinator.flush(peer);
+    await vi.waitFor(() => expect(runOffer).toHaveBeenCalledTimes(1));
+  });
+
   it("ignores transient disconnects that self-heal within the grace window", async () => {
     vi.useFakeTimers();
     const peer = createStatefulMockPeer();
@@ -271,6 +399,39 @@ describe("mobile & WebRTC P2P connection resilience", () => {
 
     expect(onFailure).toHaveBeenCalledTimes(1);
     expect(onFailure.mock.calls[0]?.[1]).toContain("Could not restore a participant connection after two ICE restart attempts");
+    controller.clearAll();
+  });
+
+  it("defers ICE restart while a camera or initial offer is in flight without consuming an attempt", async () => {
+    vi.useFakeTimers();
+    const peer = createStatefulMockPeer();
+    peer.connectionState = "failed";
+    peer.iceConnectionState = "failed";
+    let offerInFlight = true;
+    const createOffer = vi.fn().mockResolvedValue(true);
+    const controller = createPeerRecoveryController({
+      getPeer: () => peer,
+      refreshIceConfig: vi.fn().mockResolvedValue(undefined),
+      sendOffer: vi.fn().mockResolvedValue(undefined),
+      isNegotiationInFlight: () => offerInFlight,
+      createAndSendOffer: createOffer,
+      onConnectionStateChange: vi.fn(),
+      onRemoteStreamCleared: vi.fn(),
+      onNotice: vi.fn(),
+      onFailure: vi.fn(),
+    });
+
+    controller.syncPeerState("peer-1", peer);
+    expect(controller.getAttempts("peer-1")).toBe(0);
+    expect(controller.isRecovering("peer-1")).toBe(false);
+    expect(createOffer).not.toHaveBeenCalled();
+
+    offerInFlight = false;
+    controller.handleSignalingStable("peer-1", peer);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(createOffer).toHaveBeenCalledWith("peer-1", peer, true);
+    expect(controller.getAttempts("peer-1")).toBe(1);
     controller.clearAll();
   });
 
@@ -422,5 +583,41 @@ describe("mobile & WebRTC P2P connection resilience", () => {
     for (const block of diagnosticBlocks) {
       expect(block).not.toMatch(/meetingEncryptionKey|invitationUrl|Bearer|\btoken\b|password/iu);
     }
+  });
+
+  it("reports P2P peers as connecting until ICE completes, loads ICE before media capture, and verifies peer RTP stats", () => {
+    expect(callsPageSource).toContain('connectionStates[p.userId] ?? (callProvider === "p2p" ? "connecting" : "connected")');
+    expect(callsPageSource).toContain('connectionStates[participant.userId] ?? (callProvider === "p2p" ? "connecting" : "connected")');
+    expect(callsPageSource).not.toContain('connectionStates[p.userId] ?? "connected"');
+    expect(callsPageSource).not.toContain('connectionStates[participant.userId] ?? "connected"');
+    expect(callsPageSource).toContain("schedulePeerMediaVerification(remoteUserId, peer");
+    expect(callsPageSource).toContain("inspectPeerTransportStats(peer)");
+
+    const p2pFallbackStart = callsPageSource.indexOf("// 3. Fallback: Local P2P WebRTC mesh");
+    const p2pFallbackSection = callsPageSource.slice(p2pFallbackStart, p2pFallbackStart + 500);
+    expect(p2pFallbackSection.indexOf("loadIceConfiguration(roomId)")).toBeLessThan(p2pFallbackSection.indexOf("startLocalMedia(settings)"));
+    expect(callsPageSource).toContain("CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS");
+    expect(callsPageSource).toContain("missingOrBlockedVideo || missingAudio");
+    expect(callsPageSource).not.toContain('LiveKit SFU not configured on backend.');
+  });
+
+  it("reconciles an idle peer after a failed initial offer without retrying indefinitely", () => {
+    expect(callsPageSource).toContain("isInitialNegotiationUnstarted(peer)");
+    expect(callsPageSource).toContain("initialOfferRetryCountsRef");
+    expect(callsPageSource).toContain("MAX_INITIAL_OFFER_RETRIES");
+    expect(callsPageSource).toContain("sendPeerOffer(peer, remoteId)");
+    expect(callsPageSource).toContain("failedInitialOffersRef.current.add(remoteId)");
+    expect(callsPageSource).toContain("isNegotiationInFlight: (peer) => peerOfferCoordinatorRef.current?.isInFlight(peer) ?? false");
+    expect(callsPageSource).toContain("createAndSendOffer: (remoteUserId, peer, iceRestart) => sendPeerOffer(peer, remoteUserId, iceRestart)");
+    expect(callsPageSource).toContain("peerOfferCoordinatorRef.current?.flush(peer)");
+    expect(callsPageSource).toContain("peerOfferCoordinatorRef.current?.clearPeer(peer)");
+    expect(callsPageSource).toContain("if (!remoteOfferInProgressRef.current.has(peer))");
+    expect(callsPageSource).toContain("remoteOfferInProgressRef.current.add(peer)");
+    const cameraRenegotiation = callsPageSource.slice(
+      callsPageSource.indexOf("const peersToRenegotiate = new Set<RTCPeerConnection>"),
+      callsPageSource.indexOf("const activeMeeting = meetingRef.current", callsPageSource.indexOf("const peersToRenegotiate = new Set<RTCPeerConnection>")),
+    );
+    expect(cameraRenegotiation).toContain("await sendPeerOffer(peer, remoteUserId)");
+    expect(cameraRenegotiation).not.toContain('peer.signalingState === "stable"');
   });
 });

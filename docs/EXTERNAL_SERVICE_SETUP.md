@@ -129,6 +129,25 @@ TURN_SHARED_SECRET=<coturn-static-auth-secret-at-least-32-characters>
 The API derives short-lived HMAC credentials from the shared secret. Keep that
 secret in the backend environment only. Open the relay ports in the TURN
 provider's firewall and confirm that the URLs match its TLS configuration.
+The credential lifetime defaults to one hour and is bounded to 60 seconds
+through 24 hours. Static `TURN_USERNAME`/`TURN_CREDENTIAL` credentials are
+supported for compatibility but do not expire automatically; prefer the shared
+secret method for production.
+
+Cloudflare managed TURN is optional and is contacted only when both
+`CLOUDFLARE_TURN_TOKEN_ID` and `CLOUDFLARE_TURN_API_TOKEN` are configured.
+Metered is disabled unless `METERED_TURN_QUERY_KEY_APPROVED=true` is explicitly
+set alongside `METERED_TURN_DOMAIN` and a credential-scoped
+`METERED_TURN_CREDENTIAL_API_KEY`. [Metered's credential endpoint requires
+`apiKey` in the query string](https://www.metered.ca/docs/turn-rest-api/get-credential/),
+so provider or proxy logs may retain it. Do not put an account-wide Metered
+secret in this variable. Prefer self-hosted Coturn when query-string key
+exposure is not acceptable.
+
+For P2P signaling, set `API_PUBLIC_URL` to the public HTTPS API origin in
+production. If unset, Vidora uses its canonical Render API URL; insecure or
+loopback production overrides are rejected. The frontend also rejects insecure
+or loopback production API overrides and falls back to the canonical HTTPS API.
 
 ## Manual live-call verification
 

@@ -1,6 +1,7 @@
 import "dotenv/config";
 import crypto from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { prepareDisposablePostgresSuite } from "./helpers/accountSecurityDbSafety.js";
 
 const { razorpayMock } = vi.hoisted(() => {
   return {
@@ -23,14 +24,30 @@ vi.mock("../src/services/razorpay.service.js", () => razorpayMock);
 
 import request from "supertest";
 import jwt from "jsonwebtoken";
-import app from "../src/app.js";
-import prisma from "../src/config/prisma.js";
-import { SubscriptionPlan, SubscriptionStatus } from "@prisma/client";
-import {
-  getCurrentSubscription,
-  recoverSubscriptionPayment,
-  verifySubscriptionPayment,
-} from "../src/services/subscription.service.js";
+
+const databasePreparation = await prepareDisposablePostgresSuite({
+  disposableMarker: "VIDORA_DEMO_PLAN_SWITCHING_TEST_DB_DISPOSABLE",
+  databaseNamePrefix: "vidora_demo_plan_switching_it_",
+  suiteLabel: "demo-plan-switching",
+  dataDirectoryLabel: "demo-plan-switching-it",
+});
+
+if (databasePreparation.state === "skipped") {
+  describe.skip(`Demo Subscription Plan-Switching & Security Verification (${databasePreparation.reason})`, () => {
+    it.skip("requires an explicitly opted-in disposable PostgreSQL database", () => {});
+  });
+} else {
+  const prisma = databasePreparation.prisma;
+  const [{ default: app }, { SubscriptionPlan, SubscriptionStatus }, subscriptionService] = await Promise.all([
+    import("../src/app.js"),
+    import("@prisma/client"),
+    import("../src/services/subscription.service.js"),
+  ]);
+  const {
+    getCurrentSubscription,
+    recoverSubscriptionPayment,
+    verifySubscriptionPayment,
+  } = subscriptionService;
 
 const testUserIds: string[] = [];
 const testCourseIds: string[] = [];
@@ -72,6 +89,10 @@ describe("Demo Subscription Plan-Switching & Security Verification", () => {
       await prisma.lesson.deleteMany({ where: { courseId: { in: testCourseIds } } });
       await prisma.course.deleteMany({ where: { id: { in: testCourseIds } } });
     }
+  });
+
+  afterAll(async () => {
+    await prisma.$disconnect();
   });
 
   // =========================================================================
@@ -692,3 +713,4 @@ describe("Demo Subscription Plan-Switching & Security Verification", () => {
     });
   });
 });
+}

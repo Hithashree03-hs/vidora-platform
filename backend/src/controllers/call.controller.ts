@@ -6,7 +6,6 @@ import {
   CallError,
   createMeeting,
   generateParticipantMeetingToken,
-  getCallIceConfig,
   getCallSignals,
   getMeetingChatHistory,
   getMeetingDetails,
@@ -18,6 +17,7 @@ import {
   listMeetingFiles,
   listUserMeetings,
   postMeetingChat,
+  resolveCallIceConfig,
   sendCallSignal,
   setParticipantScreenSharing,
   setParticipantState,
@@ -95,6 +95,7 @@ export async function getCallToken(req: AuthenticatedRequest, res: Response) {
   if (!id.success) return void res.status(400).json({ success: false, message: "Meeting code is invalid." });
   try {
     const data = await generateParticipantMeetingToken(req.userId, id.data);
+    res.setHeader("Cache-Control", "no-store");
     res.json({ success: true, data });
   } catch (error) {
     fail(res, error);
@@ -117,7 +118,8 @@ export async function getCallIceConfiguration(req: AuthenticatedRequest, res: Re
   const id = roomIdSchema.safeParse(req.params.roomId);
   if (!id.success) return void res.status(400).json({ success: false, message: "Meeting code is invalid." });
   try {
-    res.json({ success: true, data: getCallIceConfig(req.userId, id.data) });
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ success: true, data: await resolveCallIceConfig(req.userId, id.data) });
   } catch (error) {
     fail(res, error);
   }

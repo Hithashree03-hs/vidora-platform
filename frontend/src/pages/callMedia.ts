@@ -146,8 +146,8 @@ export async function waitForVideoTrackFrame(
   video.autoplay = true;
   video.muted = true;
   video.playsInline = true;
-  // Keep the probe inside the viewport with minimal non-zero opacity so mobile
-  // Chromium does not skip frame compositing or requestVideoFrameCallback.
+  // Keep the probe unoccluded in the viewport with minimal non-zero opacity so
+  // mobile Chromium does not skip frame compositing or requestVideoFrameCallback.
   video.style.position = "fixed";
   video.style.left = "0";
   video.style.top = "0";
@@ -155,18 +155,51 @@ export async function waitForVideoTrackFrame(
   video.style.height = "1px";
   video.style.opacity = "0.001";
   video.style.pointerEvents = "none";
-  video.style.zIndex = "-1";
+  video.style.zIndex = "0";
+  const probeController = new AbortController();
+  const onOuterAbort = () => probeController.abort();
+  options.signal?.addEventListener("abort", onOuterAbort, { once: true });
   const stream = new MediaStream([track]);
   try {
     (document.body ?? document.documentElement).appendChild(video);
-    return await attachVideoStream(video, stream, {
-      signal: options.signal,
-      firstFrameTimeoutMs: options.timeoutMs,
-      requireFreshFrame: false,
-    });
+    if (video.srcObject !== stream) {
+      video.srcObject = stream;
+    }
+    const framePromise = typeof video.addEventListener === "function"
+      ? waitForRenderedVideoFrame(video, options.timeoutMs, probeController.signal, false)
+      : null;
+    try {
+      await video.play();
+    } catch (playError) {
+      const errName = playError && typeof playError === "object" && "name" in playError ? String(playError.name) : "";
+      if (errName !== "NotAllowedError") {
+        probeController.abort();
+        return false;
+      }
+      // On strict mobile autoplay policies after async retries, muted play() may reject
+      // while metadata/frames still load on the attached stream. Wait briefly for non-zero dimensions.
+      if (framePromise) {
+        return await Promise.race([
+          framePromise,
+          new Promise<boolean>((resolve) => setTimeout(() => resolve(video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0), 300)),
+        ]);
+      }
+      probeController.abort();
+      return false;
+    }
+    if (options.signal?.aborted) {
+      probeController.abort();
+      return false;
+    }
+    return framePromise
+      ? await framePromise
+      : await waitForRenderedVideoFrame(video, options.timeoutMs, probeController.signal, false);
   } catch {
+    probeController.abort();
     return false;
   } finally {
+    probeController.abort();
+    options.signal?.removeEventListener("abort", onOuterAbort);
     video.pause();
     video.srcObject = null;
     video.remove();

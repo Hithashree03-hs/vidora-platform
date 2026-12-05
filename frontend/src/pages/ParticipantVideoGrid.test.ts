@@ -207,11 +207,13 @@ describe("ParticipantVideoGrid", () => {
     expect(localMutedHtml).not.toContain("<video");
   });
 
-  it("recovers remote tile overlay state when decoded frames resume after a switch stall without unmute/resize", () => {
+  it("recovers remote tile overlay state when decoded frames resume after a switch stall without unmute/resize and avoids aborting actively rendering streams on late unmute", () => {
     const gridSource = readFileSync(new URL("./ParticipantVideoGrid.tsx", import.meta.url), "utf8");
     expect(gridSource).toContain("startFrameRecoveryMonitor()");
     expect(gridSource).toContain("stopFrameRecoveryMonitor()");
     expect(gridSource).toContain("requestVideoFrameCallback");
     expect(gridSource).toContain("cancelVideoFrameCallback");
+    expect(gridSource).toContain('reportedVideoStateRef.current === "rendering"');
+    expect(gridSource).toContain("detachResumeHandler()");
   });
 });

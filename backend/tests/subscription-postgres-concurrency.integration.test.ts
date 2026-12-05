@@ -1,8 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute, normalize, resolve, sep } from "node:path";
-import { tmpdir } from "node:os";
-import { PrismaClient, BillingPeriod, SubscriptionPlan, SubscriptionStatus } from "@prisma/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  PrismaClient,
+  SubscriptionPlan as SubscriptionPlanType,
+  SubscriptionStatus as SubscriptionStatusType,
+} from "@prisma/client";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  prepareDisposablePostgresSuite,
+  verifyDisposablePostgresIdentity,
+  type DisposablePostgresIdentity,
+} from "./helpers/accountSecurityDbSafety.js";
 
 const razorpayMocks = vi.hoisted(() => ({
   createRazorpayOrder: vi.fn(),
@@ -37,24 +44,14 @@ type SubscriptionService = typeof import("../src/services/subscription.service.j
 const providerOrders = new Map<string, OrderSnapshot>();
 const providerPayments = new Map<string, PaymentSnapshot>();
 const testUserIds: string[] = [];
-// DATABASE_URL may be auto-loaded from backend/.env by the test runner. It is
-// deliberately not enough to enable these tests without the explicit test-only
-// database identity fields supplied by the isolated-cluster runner.
-const postgresIdentityEnv = [
-  process.env.VIDORA_PG_TEST_DB,
-  process.env.VIDORA_PG_TEST_PORT,
-  process.env.VIDORA_PG_TEST_DATA_DIR,
-];
-const noPostgresIdentityProvided = postgresIdentityEnv.every((value) => !value);
-const describePostgres = noPostgresIdentityProvided ? describe.skip : describe;
 let prisma: PrismaClient | undefined;
 let observer: PrismaClient | undefined;
 let blocker: PrismaClient | undefined;
-let subscriptions: SubscriptionService;
+let subscriptions!: SubscriptionService;
+let BillingPeriod!: typeof import("@prisma/client").BillingPeriod;
+let SubscriptionPlan!: typeof import("@prisma/client").SubscriptionPlan;
+let SubscriptionStatus!: typeof import("@prisma/client").SubscriptionStatus;
 let testUrl = "";
-let testDbName = "";
-let testPort = 0;
-let testDataDir = "";
 
 function deferred<T = void>() {
   let resolvePromise!: (value: T | PromiseLike<T>) => void;
@@ -126,8 +123,8 @@ async function createUser(label: string) {
 
 async function createStoredOrder(
   userId: string,
-  plan: SubscriptionPlan,
-  status: SubscriptionStatus,
+  plan: SubscriptionPlanType,
+  status: SubscriptionStatusType,
   createdAt = new Date(Date.now() - 5_000),
 ) {
   if (!prisma) throw new Error("Test Prisma client is not ready.");
@@ -197,83 +194,63 @@ async function waitForDatabaseLockWaiter(ownerPid: number, timeoutMs = 8_000): P
   throw new Error(`No PostgreSQL advisory-lock waiter appeared for backend ${ownerPid}.`);
 }
 
-beforeAll(async () => {
-  if (noPostgresIdentityProvided) return;
-  testUrl = process.env.DATABASE_URL ?? "";
-  testDbName = process.env.VIDORA_PG_TEST_DB ?? "";
-  testPort = Number(process.env.VIDORA_PG_TEST_PORT ?? "0");
-  testDataDir = process.env.VIDORA_PG_TEST_DATA_DIR ?? "";
-
-  if (!testUrl || !testDbName || !testPort || !testDataDir) {
-    throw new Error("Refusing PostgreSQL tests without explicit disposable-database identity variables.");
-  }
-  const parsed = new URL(testUrl);
-  const databaseName = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
-  const tempRoot = resolve(tmpdir()).toLowerCase();
-  const dataPath = resolve(testDataDir);
-  if (
-    parsed.protocol !== "postgresql:" ||
-    parsed.hostname !== "127.0.0.1" ||
-    Number(parsed.port) !== testPort ||
-    parsed.username !== "postgres" ||
-    parsed.password !== "" ||
-    parsed.searchParams.get("schema") !== "public" ||
-    !/^vidora_subscription_it_[a-z\d]+$/u.test(databaseName) ||
-    databaseName !== testDbName ||
-    !isAbsolute(dataPath) ||
-    !dataPath.toLowerCase().startsWith(`${tempRoot}${sep.toLowerCase()}`)
-  ) {
-    throw new Error("Refusing database URL; it does not identify the expected loopback-only disposable test database.");
-  }
-
-  const { default: appPrisma } = await import("../src/config/prisma.js");
-  prisma = appPrisma;
-  subscriptions = await import("../src/services/subscription.service.js");
-  observer = new PrismaClient({ datasources: { db: { url: testUrl } } });
-  blocker = new PrismaClient({ datasources: { db: { url: testUrl } } });
-
-  const [observerIdentity, applicationIdentity] = await Promise.all([
-    observer.$queryRaw<Array<{
-      databaseName: string;
-      address: string | null;
-      port: number;
-      dataDirectory: string;
-      serverVersion: string;
-    }>>`
-      SELECT current_database() AS "databaseName",
-             inet_server_addr()::text AS address,
-             inet_server_port() AS port,
-             current_setting('data_directory') AS "dataDirectory",
-             current_setting('server_version') AS "serverVersion"
-    `,
-    prisma.$queryRaw<Array<{
-      databaseName: string;
-      address: string | null;
-      port: number;
-      dataDirectory: string;
-      serverVersion: string;
-    }>>`
-      SELECT current_database() AS "databaseName",
-             inet_server_addr()::text AS address,
-             inet_server_port() AS port,
-             current_setting('data_directory') AS "dataDirectory",
-             current_setting('server_version') AS "serverVersion"
-    `,
-  ]);
-  const actual = observerIdentity[0];
-  const applicationActual = applicationIdentity[0];
-  const matchesExpectedCluster = (candidate: typeof actual) => Boolean(
-    candidate &&
-    candidate.databaseName === testDbName &&
-    candidate.address?.startsWith("127.0.0.1") &&
-    candidate.port === testPort &&
-    normalize(candidate.dataDirectory).toLowerCase() === normalize(dataPath).toLowerCase()
-  );
-  if (!matchesExpectedCluster(actual) || !matchesExpectedCluster(applicationActual)) {
-    throw new Error("Observer or application Prisma client did not connect to the verified disposable cluster.");
-  }
+const databasePreparation = await prepareDisposablePostgresSuite({
+  disposableMarker: "VIDORA_SUBSCRIPTION_POSTGRES_CONCURRENCY_TEST_DB_DISPOSABLE",
+  databaseNamePrefix: "vidora_subscription_it_",
+  suiteLabel: "subscription-postgres-concurrency",
+  dataDirectoryLabel: "subscription-it",
 });
 
+if (databasePreparation.state === "skipped") {
+  describe.skip(`subscription reliability with isolated PostgreSQL (${databasePreparation.reason})`, () => {
+    it.skip("requires an explicitly opted-in disposable PostgreSQL database", () => {});
+  });
+} else {
+  const applicationPrisma = databasePreparation.prisma;
+  prisma = applicationPrisma;
+  testUrl = process.env.DATABASE_URL ?? "";
+  const { PrismaClient, BillingPeriod: billingPeriod, SubscriptionPlan: subscriptionPlan, SubscriptionStatus: subscriptionStatus } = await import("@prisma/client");
+  BillingPeriod = billingPeriod;
+  SubscriptionPlan = subscriptionPlan;
+  SubscriptionStatus = subscriptionStatus;
+  const observerClient = new PrismaClient({ datasources: { db: { url: testUrl } } });
+  const blockerClient = new PrismaClient({ datasources: { db: { url: testUrl } } });
+  observer = observerClient;
+  blocker = blockerClient;
+
+  try {
+    await Promise.all([observerClient.$connect(), blockerClient.$connect()]);
+    const readIdentity = async (client: PrismaClient) => {
+      const rows = await client.$queryRaw<DisposablePostgresIdentity[]>`
+        SELECT current_database() AS "databaseName",
+               inet_server_addr()::text AS address,
+               inet_server_port() AS port,
+               current_setting('data_directory') AS "dataDirectory"
+      `;
+      return rows[0];
+    };
+    const [observerIdentity, blockerIdentity] = await Promise.all([
+      readIdentity(observerClient),
+      readIdentity(blockerClient),
+    ]);
+    if (
+      !verifyDisposablePostgresIdentity(databasePreparation.config, observerIdentity).ok ||
+      !verifyDisposablePostgresIdentity(databasePreparation.config, blockerIdentity).ok
+    ) {
+      throw new Error("Database identity mismatch.");
+    }
+    subscriptions = await import("../src/services/subscription.service.js");
+  } catch {
+    await Promise.allSettled([
+      applicationPrisma.$disconnect(),
+      observerClient.$disconnect(),
+      blockerClient.$disconnect(),
+    ]);
+    throw new Error("Subscription PostgreSQL tests blocked: all connected clients could not be verified. No test records were written.");
+  }
+}
+
+if (databasePreparation.state === "ready") {
 beforeEach(() => {
   providerOrders.clear();
   providerPayments.clear();
@@ -304,7 +281,7 @@ afterAll(async () => {
   await Promise.allSettled([prisma?.$disconnect(), observer?.$disconnect(), blocker?.$disconnect()]);
 });
 
-describePostgres("subscription reliability with isolated PostgreSQL", () => {
+describe("subscription reliability with isolated PostgreSQL", () => {
   it("records a late capture on an older failed order after a newer checkout fences it", async () => {
     if (!prisma) throw new Error("Test Prisma client is not ready.");
     const user = await createUser("supersession");
@@ -538,3 +515,4 @@ describePostgres("subscription reliability with isolated PostgreSQL", () => {
       .toBe(1);
   });
 });
+}

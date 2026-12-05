@@ -1,23 +1,35 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { tmpdir } from "node:os";
-import { isAbsolute, normalize, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import jwt, { type JwtPayload } from "jsonwebtoken";
-import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { prepareDisposablePostgresSuite } from "./helpers/accountSecurityDbSafety.js";
 
-const prisma = new PrismaClient();
 const TEST_SECRET = "test-only-comment-captcha-shared-state-secret";
-const dbIdentity = [
-  process.env.VIDORA_COMMENT_CAPTCHA_TEST_DB,
-  process.env.VIDORA_COMMENT_CAPTCHA_TEST_PORT,
-  process.env.VIDORA_COMMENT_CAPTCHA_TEST_DATA_DIR,
-];
-const noDatabaseIdentity = dbIdentity.every((value) => !value);
-const describeWithDisposableDb = noDatabaseIdentity ? describe.skip : describe;
 const userIds: string[] = [];
 const originalSecret = process.env.JWT_SECRET;
+
+const captchaGuardEnvironment: NodeJS.ProcessEnv = { ...process.env };
+if (process.env.VIDORA_COMMENT_CAPTCHA_TEST_DB !== undefined) {
+  captchaGuardEnvironment.VIDORA_PG_TEST_DB = process.env.VIDORA_COMMENT_CAPTCHA_TEST_DB;
+}
+if (process.env.VIDORA_COMMENT_CAPTCHA_TEST_PORT !== undefined) {
+  captchaGuardEnvironment.VIDORA_PG_TEST_PORT = process.env.VIDORA_COMMENT_CAPTCHA_TEST_PORT;
+}
+if (process.env.VIDORA_COMMENT_CAPTCHA_TEST_DATA_DIR !== undefined) {
+  captchaGuardEnvironment.VIDORA_PG_TEST_DATA_DIR = process.env.VIDORA_COMMENT_CAPTCHA_TEST_DATA_DIR;
+}
+
+const databasePreparation = await prepareDisposablePostgresSuite({
+  disposableMarker: "VIDORA_COMMENT_CAPTCHA_TEST_DB_DISPOSABLE",
+  databaseNamePrefix: "vidora_comment_captcha_it_",
+  suiteLabel: "comment-captcha-shared",
+  dataDirectoryLabel: "comment-captcha-it",
+}, captchaGuardEnvironment, undefined, async () => {
+  const { PrismaClient } = await import("@prisma/client");
+  return new PrismaClient();
+});
 
 function solve(question: string): string {
   const match = question.match(/^Solve: (\d+) (.+?) (\d+) \+ (\d+) = \?$/u);
@@ -77,55 +89,15 @@ async function verifyFromFreshProcess(userId: string, challenge: Challenge): Pro
   return (JSON.parse(output) as { accepted: boolean }).accepted;
 }
 
-describeWithDisposableDb("shared comment CAPTCHA challenge storage", () => {
+if (databasePreparation.state === "skipped") {
+  describe.skip(`shared comment CAPTCHA challenge storage (${databasePreparation.reason})`, () => {
+    it.skip("requires an explicitly opted-in disposable PostgreSQL database", () => {});
+  });
+} else {
+  const prisma = databasePreparation.prisma;
+
+describe("shared comment CAPTCHA challenge storage", () => {
   beforeAll(async () => {
-    const databaseUrl = process.env.DATABASE_URL ?? "";
-    const databaseName = process.env.VIDORA_COMMENT_CAPTCHA_TEST_DB ?? "";
-    const testPort = Number(process.env.VIDORA_COMMENT_CAPTCHA_TEST_PORT ?? "0");
-    const dataPath = resolve(process.env.VIDORA_COMMENT_CAPTCHA_TEST_DATA_DIR ?? "");
-    if (!databaseUrl || !databaseName || !testPort || !process.env.VIDORA_COMMENT_CAPTCHA_TEST_DATA_DIR) {
-      throw new Error("CAPTCHA integration tests require explicit disposable database identity variables.");
-    }
-    const parsed = new URL(databaseUrl);
-    const parsedDatabase = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
-    const tempRoot = resolve(tmpdir()).toLowerCase();
-    if (
-      parsed.protocol !== "postgresql:" ||
-      parsed.hostname !== "127.0.0.1" ||
-      Number(parsed.port) !== testPort ||
-      parsed.username !== "postgres" ||
-      parsed.password !== "" ||
-      parsed.searchParams.get("schema") !== "public" ||
-      !/^vidora_comment_captcha_it_[a-z\d]+$/u.test(databaseName) ||
-      parsedDatabase !== databaseName ||
-      !isAbsolute(dataPath) ||
-      !dataPath.toLowerCase().startsWith(`${tempRoot}${sep.toLowerCase()}`)
-    ) {
-      throw new Error("Refusing CAPTCHA integration database; expected a loopback-only disposable PostgreSQL cluster under the system temp directory.");
-    }
-
-    const identity = await prisma.$queryRaw<Array<{
-      databaseName: string;
-      address: string | null;
-      port: number;
-      dataDirectory: string;
-    }>>`
-      SELECT current_database() AS "databaseName",
-             inet_server_addr()::text AS address,
-             inet_server_port() AS port,
-             current_setting('data_directory') AS "dataDirectory"
-    `;
-    const actual = identity[0];
-    if (
-      !actual ||
-      actual.databaseName !== databaseName ||
-      !actual.address?.startsWith("127.0.0.1") ||
-      actual.port !== testPort ||
-      normalize(actual.dataDirectory).toLowerCase() !== normalize(dataPath).toLowerCase()
-    ) {
-      throw new Error("Prisma did not connect to the verified disposable CAPTCHA test database.");
-    }
-
     process.env.JWT_SECRET = TEST_SECRET;
   }, 30_000);
 
@@ -195,3 +167,4 @@ describeWithDisposableDb("shared comment CAPTCHA challenge storage", () => {
     await expect(verifyFromFreshProcess(userId, challenge)).resolves.toBe(true);
   }, 30_000);
 });
+}

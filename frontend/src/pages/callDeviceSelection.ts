@@ -380,6 +380,10 @@ export async function replaceOutgoingVideoTrackAcrossPeers(
     totalActivePeers += 1;
     const inspection = inspectPeerVideoTransceiver(peer);
     if (inspection.sender) {
+      if (inspection.sender.transport?.state === "closed") {
+        if (nextTrack !== null) peersNeedingRenegotiation.add(peer);
+        continue;
+      }
       if (nextTrack !== null) {
         if (inspection.transceiver && (inspection.transceiver.direction === "recvonly" || inspection.transceiver.direction === "inactive")) {
           try {
@@ -542,8 +546,71 @@ export function isCameraHardwareBusyError(cause: unknown): boolean {
   if (name === "NotReadableError" || name === "TrackStartError") return true;
   if (name !== "AbortError") return false;
   const message = cause instanceof Error ? cause.message.toLowerCase() : "";
-  return /camera|videoinput|video source|video capture|capture device|track start|hardware|device in use/.test(message) &&
-    /busy|start|capture|unavailable|failed|abort|in use|error|timeout/.test(message);
+  return /camera|video|videoinput|video source|video capture|capture device|track start|hardware|device in use/.test(message) &&
+    /busy|start|capture|unavailable|failed|abort|in use|error|timeout|timed out/.test(message);
+}
+
+export const CAMERA_GET_USER_MEDIA_TIMEOUT_MS = 4_500;
+
+export async function acquireUserMediaWithTimeout(
+  constraints: MediaStreamConstraints,
+  signal?: AbortSignal,
+  timeoutMs = CAMERA_GET_USER_MEDIA_TIMEOUT_MS,
+): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new CameraSwitchError("Camera access is not supported by this browser.");
+  }
+  if (signal?.aborted) {
+    throw new CameraOperationCancelledError();
+  }
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const request = navigator.mediaDevices.getUserMedia(constraints).then(
+    (stream) => {
+      if (settled) {
+        stopUnusedStreamTracks(stream);
+      }
+      return stream;
+    },
+  );
+  return new Promise<MediaStream>((resolve, reject) => {
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new CameraOperationCancelledError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const timeoutError = new Error("Starting video source timed out.");
+      timeoutError.name = "AbortError";
+      reject(timeoutError);
+    }, Math.max(100, timeoutMs));
+    void request.then(
+      (stream) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(stream);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
 }
 
 export const CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS = [200, 400, 700, 1000] as const;
@@ -699,6 +766,7 @@ export async function acquireCameraTrackWithLockRecovery(options: {
   restoreConstraintsList?: MediaTrackConstraints[];
   signal?: AbortSignal;
   frameTimeoutMs?: number;
+  getUserMediaTimeoutMs?: number;
 }): Promise<{ nextTrack: MediaStreamTrack; previousTrackStopped: boolean; verification: CameraTrackVerification }> {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new CameraSwitchError("Camera access is not supported by this browser.");
@@ -719,7 +787,11 @@ export async function acquireCameraTrackWithLockRecovery(options: {
       throwIfCameraOperationCancelled(options.signal);
       let candidateStream: MediaStream | null = null;
       try {
-        candidateStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
+        candidateStream = await acquireUserMediaWithTimeout(
+          { video: videoConstraint, audio: false },
+          options.signal,
+          options.getUserMediaTimeoutMs,
+        );
         if (options.signal?.aborted) {
           throw new CameraOperationCancelledError();
         }
@@ -800,7 +872,8 @@ export async function acquireCameraTrackWithLockRecovery(options: {
   const triggerName = triggerLockError && typeof triggerLockError === "object" && "name" in triggerLockError
     ? String(triggerLockError.name)
     : "";
-  if (triggerName === "AbortError" && !options.signal?.aborted) {
+  const triggerMessage = triggerLockError instanceof Error ? triggerLockError.message.toLowerCase() : "";
+  if (triggerName === "AbortError" && !options.signal?.aborted && !/timed out/u.test(triggerMessage)) {
     // Android Chromium sometimes reports a transient camera startup AbortError
     // without the hardware-specific message used by isCameraHardwareBusyError.
     // Retry once without stopping the current camera. A real operation cancel
@@ -848,7 +921,11 @@ export async function acquireCameraTrackWithLockRecovery(options: {
         for (const restoreConstraint of restoreCandidates) {
           let restoreStream: MediaStream | null = null;
           try {
-            restoreStream = await navigator.mediaDevices.getUserMedia({ video: restoreConstraint, audio: false });
+            restoreStream = await acquireUserMediaWithTimeout(
+              { video: restoreConstraint, audio: false },
+              options.signal,
+              options.getUserMediaTimeoutMs,
+            );
             throwIfCameraOperationCancelled(options.signal);
             const candidateTrack = restoreStream.getVideoTracks()[0] ?? null;
             const ready = isUsableCameraTrack(candidateTrack, restoreConstraint) &&
@@ -1033,6 +1110,211 @@ export async function collectVideoOutboundStats(
   }
 }
 
+export type RtpDirectionSummary = {
+  bytes: number;
+  packets: number;
+  packetsLost: number;
+  framesEncoded: number;
+  framesSent: number;
+  framesDecoded: number;
+  framesReceived: number;
+};
+
+export type SelectedCandidatePairDiagnostic = {
+  state: string;
+  localCandidateType: string | null;
+  remoteCandidateType: string | null;
+  protocol: string | null;
+  roundTripTimeSeconds: number | null;
+  bytesSent: number;
+  bytesReceived: number;
+};
+
+export type CandidatePairPath = "relay" | "server-reflexive" | "peer-reflexive" | "host" | "unknown";
+
+export function classifyCandidatePairPath(
+  localCandidateType: string | null | undefined,
+  remoteCandidateType: string | null | undefined,
+): CandidatePairPath {
+  const candidateTypes = [localCandidateType, remoteCandidateType];
+  if (candidateTypes.includes("relay")) return "relay";
+  if (candidateTypes.includes("srflx")) return "server-reflexive";
+  if (candidateTypes.includes("prflx")) return "peer-reflexive";
+  if (candidateTypes.includes("host")) return "host";
+  return "unknown";
+}
+
+export type PeerTransportStatsReport = {
+  connectionState: string;
+  iceConnectionState: string;
+  iceGatheringState: string;
+  signalingState: string;
+  selectedCandidatePair: SelectedCandidatePairDiagnostic | null;
+  remoteReportedPacketLossRate: number | null;
+  outboundAudio: RtpDirectionSummary;
+  outboundVideo: RtpDirectionSummary;
+  inboundAudio: RtpDirectionSummary;
+  inboundVideo: RtpDirectionSummary;
+};
+
+function emptyRtpSummary(): RtpDirectionSummary {
+  return {
+    bytes: 0,
+    packets: 0,
+    packetsLost: 0,
+    framesEncoded: 0,
+    framesSent: 0,
+    framesDecoded: 0,
+    framesReceived: 0,
+  };
+}
+
+export async function inspectPeerTransportStats(
+  peer: RTCPeerConnection | null | undefined,
+): Promise<PeerTransportStatsReport | null> {
+  if (!peer || typeof peer.getStats !== "function") return null;
+  try {
+    const stats = await peer.getStats();
+    const candidates = new Map<string, { candidateType: string | null; protocol: string | null }>();
+    let selectedPairId: string | null = null;
+    const rawPairs: Array<{
+      id: string;
+      state: string;
+      nominated: boolean;
+      selected: boolean;
+      localCandidateId: string;
+      remoteCandidateId: string;
+      bytesSent: number;
+      bytesReceived: number;
+      roundTripTimeSeconds: number | null;
+    }> = [];
+    const outboundAudio = emptyRtpSummary();
+    const outboundVideo = emptyRtpSummary();
+    const inboundAudio = emptyRtpSummary();
+    const inboundVideo = emptyRtpSummary();
+    const remoteReportedLossRates: number[] = [];
+
+    stats.forEach((rawReport, statId) => {
+      const report = rawReport as Record<string, unknown>;
+      const type = typeof report.type === "string" ? report.type : "";
+      if (type === "transport" && typeof report.selectedCandidatePairId === "string") {
+        selectedPairId = report.selectedCandidatePairId;
+      } else if (type === "local-candidate" || type === "remote-candidate") {
+        candidates.set(statId, {
+          candidateType: typeof report.candidateType === "string" ? report.candidateType : null,
+          protocol: typeof report.protocol === "string" ? report.protocol : null,
+        });
+      } else if (type === "candidate-pair") {
+        rawPairs.push({
+          id: statId,
+          state: typeof report.state === "string" ? report.state : "unknown",
+          nominated: Boolean(report.nominated),
+          selected: Boolean(report.selected),
+          localCandidateId: typeof report.localCandidateId === "string" ? report.localCandidateId : "",
+          remoteCandidateId: typeof report.remoteCandidateId === "string" ? report.remoteCandidateId : "",
+          bytesSent: Number(report.bytesSent ?? 0),
+          bytesReceived: Number(report.bytesReceived ?? 0),
+          roundTripTimeSeconds: typeof report.currentRoundTripTime === "number" ? report.currentRoundTripTime : null,
+        });
+      } else if (type === "outbound-rtp") {
+        const mediaKind = report.kind ?? report.mediaType;
+        const target = mediaKind === "audio" ? outboundAudio : mediaKind === "video" ? outboundVideo : null;
+        if (target) {
+          target.bytes += Number(report.bytesSent ?? 0);
+          target.packets += Number(report.packetsSent ?? 0);
+          target.framesEncoded += Number(report.framesEncoded ?? 0);
+          target.framesSent += Number(report.framesSent ?? 0);
+        }
+      } else if (type === "inbound-rtp") {
+        const mediaKind = report.kind ?? report.mediaType;
+        const target = mediaKind === "audio" ? inboundAudio : mediaKind === "video" ? inboundVideo : null;
+        if (target) {
+          target.bytes += Number(report.bytesReceived ?? 0);
+          target.packets += Number(report.packetsReceived ?? 0);
+          target.packetsLost += Math.max(0, Number(report.packetsLost ?? 0));
+          target.framesDecoded += Number(report.framesDecoded ?? 0);
+          target.framesReceived += Number(report.framesReceived ?? 0);
+        }
+      } else if (type === "remote-inbound-rtp" && typeof report.fractionLost === "number") {
+        remoteReportedLossRates.push(Math.min(1, Math.max(0, report.fractionLost)));
+      }
+    });
+
+    const chosenPair =
+      rawPairs.find((pair) => selectedPairId && pair.id === selectedPairId) ??
+      rawPairs.find((pair) => pair.selected || (pair.nominated && pair.state === "succeeded")) ??
+      rawPairs.find((pair) => pair.state === "succeeded") ??
+      null;
+    const localCand = chosenPair ? candidates.get(chosenPair.localCandidateId) : undefined;
+    const remoteCand = chosenPair ? candidates.get(chosenPair.remoteCandidateId) : undefined;
+
+    return {
+      connectionState: peer.connectionState ?? "unknown",
+      iceConnectionState: peer.iceConnectionState ?? "unknown",
+      iceGatheringState: peer.iceGatheringState ?? "unknown",
+      signalingState: peer.signalingState ?? "unknown",
+      selectedCandidatePair: chosenPair
+        ? {
+            state: chosenPair.state,
+            localCandidateType: localCand?.candidateType ?? null,
+            remoteCandidateType: remoteCand?.candidateType ?? null,
+            protocol: localCand?.protocol ?? remoteCand?.protocol ?? null,
+            roundTripTimeSeconds: chosenPair.roundTripTimeSeconds,
+            bytesSent: chosenPair.bytesSent,
+            bytesReceived: chosenPair.bytesReceived,
+          }
+        : null,
+      remoteReportedPacketLossRate: remoteReportedLossRates.length > 0 ? Math.max(...remoteReportedLossRates) : null,
+      outboundAudio,
+      outboundVideo,
+      inboundAudio,
+      inboundVideo,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type P2PConnectionQuality = "excellent" | "good" | "poor" | "lost" | "unknown";
+
+export function classifyP2PConnectionQuality(
+  report: PeerTransportStatsReport,
+  previous?: PeerTransportStatsReport,
+): P2PConnectionQuality {
+  if (
+    report.connectionState === "failed" || report.connectionState === "closed" ||
+    report.iceConnectionState === "failed" || report.iceConnectionState === "closed"
+  ) {
+    return "lost";
+  }
+  if (
+    report.connectionState !== "connected" &&
+    report.iceConnectionState !== "connected" &&
+    report.iceConnectionState !== "completed"
+  ) {
+    return "unknown";
+  }
+
+  const rtt = report.selectedCandidatePair?.roundTripTimeSeconds ?? null;
+  const receivedNow = report.inboundAudio.packets + report.inboundVideo.packets;
+  const lostNow = report.inboundAudio.packetsLost + report.inboundVideo.packetsLost;
+  const receivedBefore = previous ? previous.inboundAudio.packets + previous.inboundVideo.packets : 0;
+  const lostBefore = previous ? previous.inboundAudio.packetsLost + previous.inboundVideo.packetsLost : 0;
+  const inboundPackets = previous && receivedNow >= receivedBefore ? receivedNow - receivedBefore : receivedNow;
+  const lostPackets = previous && lostNow >= lostBefore ? lostNow - lostBefore : lostNow;
+  const hasPacketSample = inboundPackets + lostPackets > 0;
+  const inboundLossRate = hasPacketSample ? lostPackets / (inboundPackets + lostPackets) : null;
+  const lossRate = report.remoteReportedPacketLossRate === null
+    ? inboundLossRate
+    : inboundLossRate === null
+      ? report.remoteReportedPacketLossRate
+      : Math.max(inboundLossRate, report.remoteReportedPacketLossRate);
+  if (rtt === null && lossRate === null) return "unknown";
+  if ((rtt !== null && rtt >= 0.8) || (lossRate !== null && lossRate >= 0.1)) return "poor";
+  if ((rtt !== null && rtt >= 0.35) || (lossRate !== null && lossRate >= 0.03)) return "good";
+  return "excellent";
+}
+
 export function recordCameraSwitchDiagnostic(
   event: Omit<CameraSwitchDiagnosticEvent, "timestamp">,
 ): CameraSwitchDiagnosticEvent {
@@ -1081,6 +1363,17 @@ export function buildCameraSwitchConstraints(options: {
   if (facing) {
     constraintsList.push({ facingMode: { exact: facing }, width: { ideal: 1280 }, height: { ideal: 720 } });
     constraintsList.push({ facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } });
+  }
+  // Fallback without resolution hints so cameras that reject 1280x720 can still switch cleanly.
+  for (const id of deviceIds) {
+    constraintsList.push({
+      deviceId: { exact: id },
+      ...(facing ? { facingMode: { ideal: facing } } : {}),
+    });
+  }
+  if (facing) {
+    constraintsList.push({ facingMode: { exact: facing } });
+    constraintsList.push({ facingMode: { ideal: facing } });
   }
   return constraintsList;
 }

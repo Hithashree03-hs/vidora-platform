@@ -1,19 +1,80 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { PrismaClient } from "@prisma/client";
+import "dotenv/config";
+import type { PrismaClient } from "@prisma/client";
 import {
-  createMeeting,
-  joinMeeting,
-  hostControl,
-  sendCallSignal,
-  postMeetingChat,
-  getMeetingChatHistory,
-  uploadMeetingFile,
-  listMeetingFiles,
-  getMeetingFileForDownload,
-  CallError,
-} from "../src/services/call.service.js";
+  hasNoDisposablePostgresSetup,
+  validateDisposablePostgresConfig,
+  verifyDisposablePostgresIdentity,
+  type DisposablePostgresIdentity,
+} from "./helpers/accountSecurityDbSafety.js";
 
-const prisma = new PrismaClient();
+const suiteOptIn = "VIDORA_CALL_COLLABORATION_TEST_DB_DISPOSABLE";
+const databaseSafetyOptions = {
+  disposableMarker: suiteOptIn,
+  databaseNamePrefix: "vidora_call_collaboration_it_",
+  suiteLabel: "call-collaboration",
+  dataDirectoryLabel: "call-collaboration-it",
+} as const;
+const databaseSafety = validateDisposablePostgresConfig(process.env, databaseSafetyOptions);
+const skipForMissingOptIn = !databaseSafety.ok && hasNoDisposablePostgresSetup(process.env, databaseSafetyOptions);
+if (!databaseSafety.ok && !skipForMissingOptIn) {
+  throw new Error(`Call-collaboration integration tests blocked: ${databaseSafety.reason}`);
+}
+
+if (skipForMissingOptIn) {
+  describe.skip("call-collaboration disposable database setup", () => {
+    it.skip("requires the explicit suite and global disposable-database opt-ins", () => {});
+  });
+}
+
+const guardedDescribe: typeof describe = skipForMissingOptIn
+  ? ((_: string, __: () => void) => {}) as typeof describe
+  : describe;
+
+let prisma = undefined as unknown as PrismaClient;
+type CallServiceModule = typeof import("../src/services/call.service.js");
+let createMeeting = undefined as unknown as CallServiceModule["createMeeting"];
+let joinMeeting = undefined as unknown as CallServiceModule["joinMeeting"];
+let hostControl = undefined as unknown as CallServiceModule["hostControl"];
+let sendCallSignal = undefined as unknown as CallServiceModule["sendCallSignal"];
+let postMeetingChat = undefined as unknown as CallServiceModule["postMeetingChat"];
+let getMeetingChatHistory = undefined as unknown as CallServiceModule["getMeetingChatHistory"];
+let uploadMeetingFile = undefined as unknown as CallServiceModule["uploadMeetingFile"];
+let listMeetingFiles = undefined as unknown as CallServiceModule["listMeetingFiles"];
+let getMeetingFileForDownload = undefined as unknown as CallServiceModule["getMeetingFileForDownload"];
+let CallError = undefined as unknown as CallServiceModule["CallError"];
+
+if (databaseSafety.ok) {
+  const { default: verifiedPrisma } = await import("../src/config/prisma.js");
+  try {
+    await verifiedPrisma.$connect();
+    const rows = await verifiedPrisma.$queryRaw<DisposablePostgresIdentity[]>`
+      SELECT current_database() AS "databaseName",
+             inet_server_addr()::text AS address,
+             inet_server_port() AS port,
+             current_setting('data_directory') AS "dataDirectory"
+    `;
+    const identityCheck = verifyDisposablePostgresIdentity(databaseSafety.config, rows[0]);
+    if (!identityCheck.ok) throw new Error("Database identity mismatch.");
+  } catch {
+    await verifiedPrisma.$disconnect().catch(() => undefined);
+    throw new Error("Call-collaboration integration tests blocked: live PostgreSQL identity could not be verified. No test records were written.");
+  }
+  prisma = verifiedPrisma;
+  const callService = await import("../src/services/call.service.js");
+  ({
+    createMeeting,
+    joinMeeting,
+    hostControl,
+    sendCallSignal,
+    postMeetingChat,
+    getMeetingChatHistory,
+    uploadMeetingFile,
+    listMeetingFiles,
+    getMeetingFileForDownload,
+    CallError,
+  } = callService);
+}
 
 const USER_HOST = "collab-test-host-id";
 const USER_GUEST = "collab-test-guest-id";
@@ -40,30 +101,32 @@ async function ensureUser(id: string, name: string, email: string) {
   });
 }
 
-beforeAll(async () => {
-  await ensureUser(USER_HOST, "Collab Host", "collab-host@test.local");
-  await ensureUser(USER_GUEST, "Collab Guest", "collab-guest@test.local");
-  await ensureUser(USER_OUTSIDER, "Collab Outsider", "collab-outsider@test.local");
-});
-
-afterAll(async () => {
-  await prisma.meeting.deleteMany({
-    where: {
-      OR: [
-        { hostId: USER_HOST },
-        { hostId: USER_GUEST },
-      ],
-    },
+if (databaseSafety.ok) {
+  beforeAll(async () => {
+    await ensureUser(USER_HOST, "Collab Host", "collab-host@test.local");
+    await ensureUser(USER_GUEST, "Collab Guest", "collab-guest@test.local");
+    await ensureUser(USER_OUTSIDER, "Collab Outsider", "collab-outsider@test.local");
   });
-  await prisma.user.deleteMany({
-    where: {
-      id: { in: [USER_HOST, USER_GUEST, USER_OUTSIDER] },
-    },
-  });
-  await prisma.$disconnect();
-});
 
-describe("In-call chat and history", () => {
+  afterAll(async () => {
+    await prisma.meeting.deleteMany({
+      where: {
+        OR: [
+          { hostId: USER_HOST },
+          { hostId: USER_GUEST },
+        ],
+      },
+    });
+    await prisma.user.deleteMany({
+      where: {
+        id: { in: [USER_HOST, USER_GUEST, USER_OUTSIDER] },
+      },
+    });
+    await prisma.$disconnect();
+  });
+}
+
+guardedDescribe("In-call chat and history", () => {
   it("persists chat in PostgreSQL and returns history", async () => {
     const meeting = await createMeeting(USER_HOST, "Chat Test");
     await joinMeeting(USER_GUEST, meeting.code);
@@ -115,14 +178,14 @@ describe("In-call chat and history", () => {
   });
 });
 
-describe("Emoji reactions", () => {
+guardedDescribe("Emoji reactions", () => {
   it("broadcasts supported reactions to participants", async () => {
     const meeting = await createMeeting(USER_HOST, "Reaction Test");
     await joinMeeting(USER_GUEST, meeting.code);
 
     const result = sendCallSignal(USER_GUEST, meeting.code, "ALL", "REACTION", { emoji: "🎉" });
-    expect(result.sent).toBe(true);
-    expect((result as any).emoji).toBe("🎉");
+    expect("sent" in result && result.sent).toBe(true);
+    expect("emoji" in result && result.emoji).toBe("🎉");
   });
 
   it("rejects unsupported emojis", async () => {
@@ -135,7 +198,7 @@ describe("Emoji reactions", () => {
   it("rate limits reactions to 1 per second per participant", async () => {
     const meeting = await createMeeting(USER_HOST, "Rate Limit Test");
     const first = sendCallSignal(USER_HOST, meeting.code, "ALL", "REACTION", { emoji: "🔥" });
-    expect(first.sent).toBe(true);
+    expect("sent" in first && first.sent).toBe(true);
 
     expect(() => {
       sendCallSignal(USER_HOST, meeting.code, "ALL", "REACTION", { emoji: "👍" });
@@ -143,7 +206,7 @@ describe("Emoji reactions", () => {
   });
 });
 
-describe("Moderator forced mute", () => {
+guardedDescribe("Moderator forced mute", () => {
   it("allows host to force mute a participant", async () => {
     const meeting = await createMeeting(USER_HOST, "Mute Test");
     await joinMeeting(USER_GUEST, meeting.code);
@@ -170,7 +233,7 @@ describe("Moderator forced mute", () => {
   });
 });
 
-describe("Meeting file sharing", () => {
+guardedDescribe("Meeting file sharing", () => {
   it("uploads a valid file and allows download by meeting participants", async () => {
     const meeting = await createMeeting(USER_HOST, "File Share Test");
     await joinMeeting(USER_GUEST, meeting.code);

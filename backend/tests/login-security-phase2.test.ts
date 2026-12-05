@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { prepareDisposablePostgresSuite } from "./helpers/accountSecurityDbSafety.js";
 
 const { emailMock } = vi.hoisted(() => ({
   emailMock: {
@@ -13,18 +14,27 @@ vi.mock("../src/services/email.service.js", () => emailMock);
 
 import request from "supertest";
 import express from "express";
-import app from "../src/app.js";
-import prisma from "../src/config/prisma.js";
-import {
-  clearGeolocationCache,
-  isPrivateOrLocalIp,
-  lookupIpLocation,
-} from "../src/services/geolocation.service.js";
-import {
-  loginUser,
-  registerUser,
-  verifyLoginOtp,
-} from "../src/services/auth.service.js";
+
+const databasePreparation = await prepareDisposablePostgresSuite({
+  disposableMarker: "VIDORA_LOGIN_SECURITY_PHASE2_TEST_DB_DISPOSABLE",
+  databaseNamePrefix: "vidora_login_security_phase2_it_",
+  suiteLabel: "login-security-phase2",
+  dataDirectoryLabel: "login-security-phase2-it",
+});
+
+if (databasePreparation.state === "skipped") {
+  describe.skip(`Login security phase 2 (${databasePreparation.reason})`, () => {
+    it.skip("requires an explicitly opted-in disposable PostgreSQL database", () => {});
+  });
+} else {
+  const prisma = databasePreparation.prisma;
+  const [{ default: app }, geolocationService, authService] = await Promise.all([
+    import("../src/app.js"),
+    import("../src/services/geolocation.service.js"),
+    import("../src/services/auth.service.js"),
+  ]);
+  const { clearGeolocationCache, isPrivateOrLocalIp, lookupIpLocation } = geolocationService;
+  const { loginUser, registerUser, verifyLoginOtp } = authService;
 
 const testSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 const testUserIds: string[] = [];
@@ -48,6 +58,10 @@ describe("Task 2 Phase 2: Login Security, Geolocation & Event Auditing", () => {
       await prisma.trustedDevice.deleteMany({ where: { userId: { in: testUserIds } } });
       await prisma.user.deleteMany({ where: { id: { in: testUserIds } } });
     }
+  });
+
+  afterAll(async () => {
+    await prisma.$disconnect();
   });
 
   // =========================================================================
@@ -333,3 +347,4 @@ describe("Task 2 Phase 2: Login Security, Geolocation & Event Auditing", () => {
     });
   });
 });
+}

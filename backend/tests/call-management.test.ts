@@ -4,26 +4,82 @@
  * These tests use the real Prisma client and PostgreSQL database.
  * They verify meeting lifecycle, authorization, persistence, and token issuance.
  *
- * Run after `prisma migrate deploy` with DATABASE_URL set.
+ * Run only against a verified, disposable loopback PostgreSQL test cluster.
  */
+import "dotenv/config";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { PrismaClient } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import {
-  CallError,
-  createMeeting,
-  generateParticipantMeetingToken,
-  getMeetingDetails,
-  hostControl,
-  joinMeeting,
-  leaveMeeting,
-  listUserMeetings,
-} from "../src/services/call.service.js";
+  hasNoDisposablePostgresSetup,
+  validateDisposablePostgresConfig,
+  verifyDisposablePostgresIdentity,
+  type DisposablePostgresIdentity,
+} from "./helpers/accountSecurityDbSafety.js";
 
-// ---------------------------------------------------------------------------
-// Real database setup
-// ---------------------------------------------------------------------------
-const prisma = new PrismaClient();
+const suiteOptIn = "VIDORA_CALL_MANAGEMENT_TEST_DB_DISPOSABLE";
+const databaseSafetyOptions = {
+  disposableMarker: suiteOptIn,
+  databaseNamePrefix: "vidora_call_management_it_",
+  suiteLabel: "call-management",
+  dataDirectoryLabel: "call-management-it",
+} as const;
+const databaseSafety = validateDisposablePostgresConfig(process.env, databaseSafetyOptions);
+const skipForMissingOptIn = !databaseSafety.ok && hasNoDisposablePostgresSetup(process.env, databaseSafetyOptions);
+if (!databaseSafety.ok && !skipForMissingOptIn) {
+  throw new Error(`Call-management integration tests blocked: ${databaseSafety.reason}`);
+}
+
+if (skipForMissingOptIn) {
+  describe.skip("call-management disposable database setup", () => {
+    it.skip("requires the explicit suite and global disposable-database opt-ins", () => {});
+  });
+}
+
+const guardedDescribe: typeof describe = skipForMissingOptIn
+  ? ((_: string, __: () => void) => {}) as typeof describe
+  : describe;
+
+let prisma = undefined as unknown as PrismaClient;
+type CallServiceModule = typeof import("../src/services/call.service.js");
+let CallError = undefined as unknown as CallServiceModule["CallError"];
+let createMeeting = undefined as unknown as CallServiceModule["createMeeting"];
+let generateParticipantMeetingToken = undefined as unknown as CallServiceModule["generateParticipantMeetingToken"];
+let getMeetingDetails = undefined as unknown as CallServiceModule["getMeetingDetails"];
+let hostControl = undefined as unknown as CallServiceModule["hostControl"];
+let joinMeeting = undefined as unknown as CallServiceModule["joinMeeting"];
+let leaveMeeting = undefined as unknown as CallServiceModule["leaveMeeting"];
+let listUserMeetings = undefined as unknown as CallServiceModule["listUserMeetings"];
+
+if (databaseSafety.ok) {
+  const { default: verifiedPrisma } = await import("../src/config/prisma.js");
+  try {
+    await verifiedPrisma.$connect();
+    const rows = await verifiedPrisma.$queryRaw<DisposablePostgresIdentity[]>`
+      SELECT current_database() AS "databaseName",
+             inet_server_addr()::text AS address,
+             inet_server_port() AS port,
+             current_setting('data_directory') AS "dataDirectory"
+    `;
+    const identityCheck = verifyDisposablePostgresIdentity(databaseSafety.config, rows[0]);
+    if (!identityCheck.ok) throw new Error("Database identity mismatch.");
+  } catch {
+    await verifiedPrisma.$disconnect().catch(() => undefined);
+    throw new Error("Call-management integration tests blocked: live PostgreSQL identity could not be verified. No test records were written.");
+  }
+  prisma = verifiedPrisma;
+  const callService = await import("../src/services/call.service.js");
+  ({
+    CallError,
+    createMeeting,
+    generateParticipantMeetingToken,
+    getMeetingDetails,
+    hostControl,
+    joinMeeting,
+    leaveMeeting,
+    listUserMeetings,
+  } = callService);
+}
 
 // User IDs created exclusively for this test suite — cleaned up in afterAll
 const USER_HOST = "mgmt-test-host-id";
@@ -48,37 +104,39 @@ async function ensureUser(id: string, name: string, email: string) {
   });
 }
 
-beforeAll(async () => {
-  process.env.JWT_SECRET = TEST_JWT_SECRET;
-  await ensureUser(USER_HOST, "Host User", "mgmt-host@test.local");
-  await ensureUser(USER_GUEST, "Guest User", "mgmt-guest@test.local");
-  await ensureUser(USER_COHOST, "CoHost User", "mgmt-cohost@test.local");
-  await ensureUser(USER_EXTRA, "Extra User", "mgmt-extra@test.local");
-  await ensureUser(USER_OUTSIDER, "Outsider User", "mgmt-outsider@test.local");
-});
+if (databaseSafety.ok) {
+  beforeAll(async () => {
+    process.env.JWT_SECRET = TEST_JWT_SECRET;
+    await ensureUser(USER_HOST, "Host User", "mgmt-host@test.local");
+    await ensureUser(USER_GUEST, "Guest User", "mgmt-guest@test.local");
+    await ensureUser(USER_COHOST, "CoHost User", "mgmt-cohost@test.local");
+    await ensureUser(USER_EXTRA, "Extra User", "mgmt-extra@test.local");
+    await ensureUser(USER_OUTSIDER, "Outsider User", "mgmt-outsider@test.local");
+  });
 
-afterAll(async () => {
-  // Remove meetings (cascades to participants) created during this run
-  await prisma.meeting.deleteMany({
-    where: {
-      OR: [
-        { hostId: USER_HOST },
-        { hostId: USER_COHOST },
-        { hostId: USER_GUEST },
-        { hostId: USER_EXTRA },
-      ],
-    },
+  afterAll(async () => {
+    // Remove meetings (cascades to participants) created during this run
+    await prisma.meeting.deleteMany({
+      where: {
+        OR: [
+          { hostId: USER_HOST },
+          { hostId: USER_COHOST },
+          { hostId: USER_GUEST },
+          { hostId: USER_EXTRA },
+        ],
+      },
+    });
+    // Remove test users
+    await prisma.user.deleteMany({
+      where: {
+        id: { in: [USER_HOST, USER_GUEST, USER_COHOST, USER_EXTRA, USER_OUTSIDER] },
+      },
+    });
+    await prisma.$disconnect();
+    if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originalJwtSecret;
   });
-  // Remove test users
-  await prisma.user.deleteMany({
-    where: {
-      id: { in: [USER_HOST, USER_GUEST, USER_COHOST, USER_EXTRA, USER_OUTSIDER] },
-    },
-  });
-  await prisma.$disconnect();
-  if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
-  else process.env.JWT_SECRET = originalJwtSecret;
-});
+}
 
 // ---------------------------------------------------------------------------
 // Helper: generate a fresh meeting code not shared between tests
@@ -90,7 +148,7 @@ function uniqueTitle(label: string) {
 // ---------------------------------------------------------------------------
 // 1. Meeting creation
 // ---------------------------------------------------------------------------
-describe("Meeting creation", () => {
+guardedDescribe("Meeting creation", () => {
   it("creates a meeting and persists it in PostgreSQL", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("Create basic"));
 
@@ -140,12 +198,22 @@ describe("Meeting creation", () => {
     const dbRow = await prisma.meeting.findFirst({ where: { code: meeting.code } });
     expect(dbRow!.maxParticipants).toBe(3);
   });
+
+  it("enforces maxParticipants=2 for ONE_TO_ONE meetings", async () => {
+    const meeting = await createMeeting(USER_HOST, {
+      title: uniqueTitle("One to one cap"),
+      type: "ONE_TO_ONE",
+    });
+    expect(meeting.maxParticipants).toBe(2);
+    await joinMeeting(USER_GUEST, meeting.code);
+    await expect(joinMeeting(USER_COHOST, meeting.code)).rejects.toMatchObject({ statusCode: 409 });
+  });
 });
 
 // ---------------------------------------------------------------------------
 // 2. Meeting listing
 // ---------------------------------------------------------------------------
-describe("Meeting listing", () => {
+guardedDescribe("Meeting listing", () => {
   it("lists meetings where the user is host or participant", async () => {
     const m1 = await createMeeting(USER_HOST, uniqueTitle("List - host"));
     const m2 = await createMeeting(USER_GUEST, uniqueTitle("List - guest host"));
@@ -168,7 +236,7 @@ describe("Meeting listing", () => {
 // ---------------------------------------------------------------------------
 // 3. Meeting details
 // ---------------------------------------------------------------------------
-describe("Meeting details", () => {
+guardedDescribe("Meeting details", () => {
   it("returns meeting details for a participant", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("Details check"));
     const details = await getMeetingDetails(USER_HOST, meeting.code);
@@ -188,7 +256,7 @@ describe("Meeting details", () => {
 // ---------------------------------------------------------------------------
 // 4. Joining a meeting
 // ---------------------------------------------------------------------------
-describe("Joining a meeting", () => {
+guardedDescribe("Joining a meeting", () => {
   it("allows a user to join and records them in the database", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("Join basic"));
     const joined = await joinMeeting(USER_GUEST, meeting.code);
@@ -276,7 +344,7 @@ describe("Joining a meeting", () => {
 // ---------------------------------------------------------------------------
 // 5. Leaving a meeting
 // ---------------------------------------------------------------------------
-describe("Leaving a meeting", () => {
+guardedDescribe("Leaving a meeting", () => {
   it("removes the participant from the in-memory room and sets leftAt in DB", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("Leave basic"));
     await joinMeeting(USER_GUEST, meeting.code);
@@ -321,7 +389,7 @@ describe("Leaving a meeting", () => {
 // ---------------------------------------------------------------------------
 // 6. Host and co-host authorization
 // ---------------------------------------------------------------------------
-describe("Host and co-host authorization", () => {
+guardedDescribe("Host and co-host authorization", () => {
   it("only allows the host to lock and unlock the meeting", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("Lock/unlock auth"));
     await joinMeeting(USER_GUEST, meeting.code);
@@ -412,7 +480,7 @@ describe("Host and co-host authorization", () => {
 // ---------------------------------------------------------------------------
 // 7. Concurrent worker claim test (concurrent joins)
 // ---------------------------------------------------------------------------
-describe("Concurrent participant handling", () => {
+guardedDescribe("Concurrent participant handling", () => {
   it("does not duplicate a participant when two concurrent joins occur", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("Concurrent join"));
 
@@ -437,7 +505,7 @@ describe("Concurrent participant handling", () => {
 // ---------------------------------------------------------------------------
 // 8. Token authorization
 // ---------------------------------------------------------------------------
-describe("Token authorization", () => {
+guardedDescribe("Token authorization", () => {
   it("issues a valid signed JWT for an active participant", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("Token issuance"));
 
@@ -509,7 +577,7 @@ describe("Token authorization", () => {
 // ---------------------------------------------------------------------------
 // 9. Database persistence across service restarts (cold in-memory)
 // ---------------------------------------------------------------------------
-describe("Database persistence", () => {
+guardedDescribe("Database persistence", () => {
   it("meeting record survives and can be found after creation", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("DB persistence"));
 
@@ -573,7 +641,7 @@ describe("Database persistence", () => {
 // ---------------------------------------------------------------------------
 // 10. Meeting termination via CANCEL
 // ---------------------------------------------------------------------------
-describe("Meeting cancellation", () => {
+guardedDescribe("Meeting cancellation", () => {
   it("marks the meeting as CANCELLED in the database", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("Cancel meeting"));
     await joinMeeting(USER_GUEST, meeting.code);
@@ -596,7 +664,7 @@ describe("Meeting cancellation", () => {
 // ---------------------------------------------------------------------------
 // 11. Unauthorized access
 // ---------------------------------------------------------------------------
-describe("Unauthorized meeting access", () => {
+guardedDescribe("Unauthorized meeting access", () => {
   it("throws 403 when a non-participant tries to get the meeting state", async () => {
     const meeting = await createMeeting(USER_HOST, uniqueTitle("State auth"));
     // USER_OUTSIDER never joined
@@ -619,5 +687,44 @@ describe("Unauthorized meeting access", () => {
     await expect(
       hostControl(USER_GUEST, meeting.code, "ASSIGN_COHOST", USER_COHOST),
     ).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it("denies private room details to non-participants and removed users", async () => {
+    const meeting = await createMeeting(USER_HOST, uniqueTitle("Private room details auth"));
+    await joinMeeting(USER_GUEST, meeting.code);
+
+    await expect(getMeetingDetails(USER_OUTSIDER, meeting.code)).rejects.toMatchObject({
+      statusCode: 403,
+    });
+
+    await hostControl(USER_HOST, meeting.code, "REMOVE", USER_GUEST);
+    await expect(getMeetingDetails(USER_GUEST, meeting.code)).rejects.toMatchObject({
+      statusCode: 403,
+    });
+    const guestMeetings = await listUserMeetings(USER_GUEST);
+    expect(guestMeetings.map((m) => m.code)).not.toContain(meeting.code);
+  });
+
+  it("preserves host-forced mute state on idempotent rejoin", async () => {
+    const meeting = await createMeeting(USER_HOST, uniqueTitle("Forced mute preserved on rejoin"));
+    await joinMeeting(USER_GUEST, meeting.code);
+    await hostControl(USER_HOST, meeting.code, "MUTE_PARTICIPANT", USER_GUEST);
+
+    const rejoined = await joinMeeting(USER_GUEST, meeting.code);
+    const guest = rejoined.participants.find((p) => p.userId === USER_GUEST);
+    expect(guest?.muted).toBe(true);
+  });
+
+  it("allows brief UNLOAD refresh recovery in a locked meeting while blocking explicit leave rejoin", async () => {
+    const meeting = await createMeeting(USER_HOST, uniqueTitle("Locked refresh grace"));
+    await joinMeeting(USER_GUEST, meeting.code);
+    await hostControl(USER_HOST, meeting.code, "LOCK");
+
+    await leaveMeeting(USER_GUEST, meeting.code, "UNLOAD");
+    const refreshed = await joinMeeting(USER_GUEST, meeting.code);
+    expect(refreshed.participants.some((p) => p.userId === USER_GUEST)).toBe(true);
+
+    await leaveMeeting(USER_GUEST, meeting.code);
+    await expect(joinMeeting(USER_GUEST, meeting.code)).rejects.toMatchObject({ statusCode: 403 });
   });
 });

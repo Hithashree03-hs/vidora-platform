@@ -1,10 +1,28 @@
 import "dotenv/config";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+import { prepareDisposablePostgresSuite } from "./helpers/accountSecurityDbSafety.js";
 import jwt from "jsonwebtoken";
-import { getAuthorizedLessonStream } from "../src/services/course.service.js";
-import prisma from "../src/config/prisma.js";
+
+const databasePreparation = await prepareDisposablePostgresSuite({
+  disposableMarker: "VIDORA_STREAM_TOKEN_REPLAY_TEST_DB_DISPOSABLE",
+  databaseNamePrefix: "vidora_stream_token_replay_it_",
+  suiteLabel: "stream-token-replay",
+  dataDirectoryLabel: "stream-token-replay-it",
+});
+
+if (databasePreparation.state === "skipped") {
+  describe.skip(`Stream token replay (${databasePreparation.reason})`, () => {
+    it.skip("requires an explicitly opted-in disposable PostgreSQL database", () => {});
+  });
+} else {
+  const prisma = databasePreparation.prisma;
+  const { getAuthorizedLessonStream } = await import("../src/services/course.service.js");
 
 describe("Stream Token Reusability & Replay Audit", () => {
+  afterAll(async () => {
+    await prisma.$disconnect();
+  });
+
   it("demonstrates that a valid stream token CAN be reused across multiple requests before expiry", async () => {
     // 1. Find a published lesson and enrolled user
     const enrollment = await prisma.enrollment.findFirst({
@@ -77,3 +95,4 @@ describe("Stream Token Reusability & Replay Audit", () => {
     );
   });
 });
+}

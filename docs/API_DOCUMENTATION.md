@@ -199,9 +199,12 @@ when LiveKit credentials are configured, or exchange WebRTC offer/answer/ICE
 messages in the P2P fallback, and support host controls. The call lobby lets the
 host create either a one-to-one room (two participants maximum) or a group room.
 LiveKit mode provides adaptive stream selection and dynamic track publishing
-for group calls. Without LiveKit configuration the app uses its WebRTC mesh
-fallback; keep that fallback to small rooms (four participants or fewer), and
-configure TURN for networks that block direct peer connections. The
+for group calls. Without valid LiveKit credentials the API uses its WebRTC mesh
+fallback and enforces a four-participant maximum; configured SFU rooms can use
+the requested limit up to 100. If SFU connection fails in a room already larger
+than four, the client stops instead of switching the room to an oversized mesh.
+P2P mesh rooms should remain small, and TURN must be configured for networks
+that block direct peer connections. The
 current signaling store is process memory; rooms expire after six hours and an
 ended room is retained for up to one minute so participants can receive the end
 signal. Authenticated signal polling renews each participant's in-memory lease.
@@ -230,9 +233,14 @@ short-lived TURN username and credential. Set server-only `CALL_STUN_URL` to a
 STUN URI (optional), `TURN_URLS` to comma-separated `turn:` or `turns:` URIs,
 and `TURN_SHARED_SECRET` (at least 32 characters) to the shared secret for a
 coturn-compatible server configured with `--use-auth-secret` and the matching
-`static-auth-secret`. The API signs credentials that expire after one hour.
-Keep both TURN variables on the backend; never put
-the shared secret or static TURN credentials in `VITE_` variables. Without
+`static-auth-secret`. The API signs per-user credentials that expire after one
+hour by default. Backend-only `TURN_CREDENTIAL_TTL_SECONDS` (or legacy
+`TURN_TTL_SECONDS`) may set a lifetime from 60 to 86,400 seconds; invalid values
+fall back to one hour. Static `TURN_USERNAME`/`TURN_CREDENTIAL` values remain
+supported but do not expire automatically. Keep all TURN credentials on the
+backend; never put the shared secret or static TURN credentials in `VITE_`
+variables. The authenticated ICE-config response is marked `Cache-Control:
+no-store`. Without
 TURN configuration, calls use the public STUN fallback and may fail across
 restricted networks. `VITE_STUN_URL` is an optional public client fallback.
 

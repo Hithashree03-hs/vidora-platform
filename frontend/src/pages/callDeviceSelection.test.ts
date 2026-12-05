@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireCameraTrackWithLockRecovery,
+  acquireUserMediaWithTimeout,
   buildCameraSwitchConstraints,
+  CAMERA_GET_USER_MEDIA_TIMEOUT_MS,
   CAMERA_HARDWARE_RELEASE_RETRY_DELAYS_MS,
   buildMediaConstraints,
   calculateGridColumns,
@@ -12,6 +14,8 @@ import {
   clearCameraSwitchDiagnostics,
   collectPeerSenderDiagnostics,
   collectVideoOutboundStats,
+  classifyCandidatePairPath,
+  classifyP2PConnectionQuality,
   describeVideoTrackDiagnostics,
   enumerateCallDevices,
   findVideoRtpSender,
@@ -19,6 +23,7 @@ import {
   getCameraTrackVerification,
   getParticipantInitials,
   inferCameraFacingMode,
+  inspectPeerTransportStats,
   inspectPeerVideoTransceiver,
   isCameraHardwareBusyError,
   isCameraTrackHealthy,
@@ -47,6 +52,23 @@ describe("callDeviceSelection", () => {
       }
       vi.stubGlobal("MediaStream", MockMediaStream);
     }
+  });
+
+  describe("selected ICE candidate path", () => {
+    it("reports TURN when either side of the selected pair uses a relay candidate", () => {
+      expect(classifyCandidatePairPath("host", "relay")).toBe("relay");
+      expect(classifyCandidatePairPath("relay", "srflx")).toBe("relay");
+    });
+
+    it("reports STUN when either side uses a server-reflexive or peer-reflexive candidate", () => {
+      expect(classifyCandidatePairPath("host", "srflx")).toBe("server-reflexive");
+      expect(classifyCandidatePairPath("host", "prflx")).toBe("peer-reflexive");
+    });
+
+    it("reports a direct host pair and leaves missing candidate data unknown", () => {
+      expect(classifyCandidatePairPath("host", "host")).toBe("host");
+      expect(classifyCandidatePairPath(null, null)).toBe("unknown");
+    });
   });
 
   describe("camera readiness and operation lifecycle", () => {
@@ -1193,6 +1215,137 @@ describe("callDeviceSelection", () => {
 
       const constraints = buildCameraSwitchConstraints({ deviceIds: ["cam-rear"], facingMode: "environment" });
       expect(constraints[0]).toEqual({ deviceId: { exact: "cam-rear" }, width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: "environment" } });
+    });
+
+    it("inspects selected ICE candidate pair and bidirectional audio/video RTP media flow without leaking IPs", async () => {
+      const peer = {
+        connectionState: "connected",
+        iceConnectionState: "connected",
+        iceGatheringState: "complete",
+        signalingState: "stable",
+        getStats: vi.fn().mockResolvedValue(
+          new Map([
+            ["pair-1", {
+              type: "candidate-pair",
+              nominated: true,
+              state: "succeeded",
+              localCandidateId: "loc-1",
+              remoteCandidateId: "rem-1",
+              bytesSent: 9000,
+              bytesReceived: 12000,
+              currentRoundTripTime: 0.042,
+            }],
+            ["loc-1", { type: "local-candidate", candidateType: "relay", protocol: "udp", ip: "198.51.100.2", port: 50123 }],
+            ["rem-1", { type: "remote-candidate", candidateType: "srflx", protocol: "udp", ip: "203.0.113.9", port: 61001 }],
+            ["out-a", { type: "outbound-rtp", kind: "audio", packetsSent: 20, bytesSent: 1800 }],
+            ["out-v", { type: "outbound-rtp", kind: "video", packetsSent: 50, bytesSent: 42000, framesSent: 25, framesEncoded: 25 }],
+            ["in-a", { type: "inbound-rtp", kind: "audio", packetsReceived: 19, bytesReceived: 1700 }],
+            ["in-v", { type: "inbound-rtp", kind: "video", packetsReceived: 48, bytesReceived: 41000, framesReceived: 24, framesDecoded: 24 }],
+            ["remote-in-v", { type: "remote-inbound-rtp", kind: "video", fractionLost: 0.015 }],
+          ]),
+        ),
+      } as unknown as RTCPeerConnection;
+
+      const report = await inspectPeerTransportStats(peer);
+      expect(report).toMatchObject({
+        connectionState: "connected",
+        iceConnectionState: "connected",
+        iceGatheringState: "complete",
+        selectedCandidatePair: {
+          state: "succeeded",
+          localCandidateType: "relay",
+          remoteCandidateType: "srflx",
+          protocol: "udp",
+          bytesSent: 9000,
+          bytesReceived: 12000,
+        },
+        outboundAudio: { packets: 20, bytes: 1800 },
+        outboundVideo: { packets: 50, bytes: 42000, framesSent: 25, framesEncoded: 25 },
+        inboundAudio: { packets: 19, bytes: 1700 },
+        inboundVideo: { packets: 48, bytes: 41000, framesReceived: 24, framesDecoded: 24 },
+        remoteReportedPacketLossRate: 0.015,
+      });
+      expect(report && classifyP2PConnectionQuality(report)).toBe("excellent");
+      expect(report && classifyP2PConnectionQuality({
+        ...report,
+        selectedCandidatePair: report.selectedCandidatePair
+          ? { ...report.selectedCandidatePair, roundTripTimeSeconds: 0.5 }
+          : null,
+      })).toBe("good");
+      expect(report && classifyP2PConnectionQuality({
+        ...report,
+        selectedCandidatePair: report.selectedCandidatePair
+          ? { ...report.selectedCandidatePair, roundTripTimeSeconds: 0.9 }
+          : null,
+      })).toBe("poor");
+      expect(report && classifyP2PConnectionQuality({
+        ...report,
+        selectedCandidatePair: report.selectedCandidatePair
+          ? { ...report.selectedCandidatePair, roundTripTimeSeconds: 0.1 }
+          : null,
+        inboundAudio: { ...report.inboundAudio, packetsLost: 12 },
+      })).toBe("poor");
+      expect(report && classifyP2PConnectionQuality({ ...report, remoteReportedPacketLossRate: 0.15 })).toBe("poor");
+      expect(report && classifyP2PConnectionQuality({ ...report, iceConnectionState: "failed" })).toBe("lost");
+      expect(report && classifyP2PConnectionQuality(report, {
+        ...report,
+        inboundAudio: { ...report.inboundAudio, packets: 18, packetsLost: 10 },
+        inboundVideo: { ...report.inboundVideo, packets: 45, packetsLost: 10 },
+      })).toBe("excellent");
+      expect(JSON.stringify(report)).not.toContain("198.51.100.2");
+      expect(JSON.stringify(report)).not.toContain("203.0.113.9");
+    });
+
+    it("times out hung getUserMedia calls so Android camera switching never stays permanently busy and skips closed-transport senders", async () => {
+      vi.useFakeTimers();
+      vi.stubGlobal("navigator", {
+        mediaDevices: {
+          getUserMedia: vi.fn(() => new Promise<MediaStream>(() => undefined)),
+        },
+      });
+      const pending = acquireUserMediaWithTimeout({ video: { facingMode: "environment" }, audio: false }, undefined, 100);
+      const rejection = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      await vi.advanceTimersByTimeAsync(110);
+      await rejection;
+      expect(CAMERA_GET_USER_MEDIA_TIMEOUT_MS).toBeGreaterThanOrEqual(3000);
+
+      const videoAbort = new Error("Starting video failed");
+      videoAbort.name = "AbortError";
+      expect(isCameraHardwareBusyError(videoAbort)).toBe(true);
+
+      const nextTrack = { kind: "video", id: "live-cam", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
+      const prevTrack = { kind: "video", id: "old-cam", readyState: "live", enabled: true } as unknown as MediaStreamTrack;
+      const closedSender = { track: prevTrack, transport: { state: "closed" }, replaceTrack: vi.fn().mockRejectedValue(new Error("transport closed")) };
+      const closedPeer = {
+        signalingState: "stable",
+        connectionState: "failed",
+        getSenders: () => [closedSender],
+        getTransceivers: () => [{ mid: "0", stopped: false, direction: "sendrecv", currentDirection: "sendrecv", sender: closedSender, receiver: { track: { kind: "video" } } }],
+      } as unknown as RTCPeerConnection;
+      const healthySender = { track: prevTrack, transport: { state: "connected" }, replaceTrack: vi.fn().mockResolvedValue(undefined) };
+      const healthyPeer = {
+        signalingState: "stable",
+        connectionState: "connected",
+        getSenders: () => [healthySender],
+        getTransceivers: () => [{ mid: "0", stopped: false, direction: "sendrecv", currentDirection: "sendrecv", sender: healthySender, receiver: { track: { kind: "video" } } }],
+      } as unknown as RTCPeerConnection;
+
+      const result = await replaceOutgoingVideoTrackAcrossPeers([closedPeer, healthyPeer], nextTrack, prevTrack);
+      expect(closedSender.replaceTrack).not.toHaveBeenCalled();
+      expect(healthySender.replaceTrack).toHaveBeenCalledWith(nextTrack);
+      expect(result.peersNeedingRenegotiation).toEqual([closedPeer]);
+    });
+
+    it("includes resolution-free fallback constraints in buildCameraSwitchConstraints for sensors that reject 1280x720", () => {
+      const constraints = buildCameraSwitchConstraints({ deviceIds: ["cam-rear"], facingMode: "environment" });
+      expect(constraints).toEqual([
+        { deviceId: { exact: "cam-rear" }, width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: "environment" } },
+        { facingMode: { exact: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        { deviceId: { exact: "cam-rear" }, facingMode: { ideal: "environment" } },
+        { facingMode: { exact: "environment" } },
+        { facingMode: { ideal: "environment" } },
+      ]);
     });
   });
 });

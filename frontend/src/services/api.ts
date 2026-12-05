@@ -8,6 +8,24 @@ function normalizeHost(hostname: string): string {
   return hostname.replace(/^\[|\]$/gu, "").toLowerCase();
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const host = normalizeHost(hostname);
+  return LOOPBACK_HOSTS.has(host) || host.endsWith(".localhost") || /^127(?:\.\d{1,3}){3}$/u.test(host);
+}
+
+function parseApiBaseUrl(value: string): URL | null {
+  try {
+    const parsed = new URL(value);
+    if (
+      !["http:", "https:"].includes(parsed.protocol) ||
+      parsed.username.length > 0 || parsed.password.length > 0 || parsed.search.length > 0 || parsed.hash.length > 0
+    ) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveApiBaseUrl(
   configuredApiBaseUrl: string | undefined = import.meta.env.VITE_API_BASE_URL,
   runtime?: {
@@ -26,25 +44,30 @@ export function resolveApiBaseUrl(
   if (configured?.startsWith("/")) {
     const trimmedPath = configured.replace(/\/+$/u, "");
     if (runtimeOrigin && runtimeOrigin !== "null") {
-      return `${runtimeOrigin.replace(/\/+$/u, "")}${trimmedPath}`;
+      const parsedOrigin = parseApiBaseUrl(runtimeOrigin);
+      if (!parsedOrigin || (!isDev && (parsedOrigin.protocol !== "https:" || isLoopbackHost(parsedOrigin.hostname)))) {
+        return isDev ? DEFAULT_DEVELOPMENT_API_BASE_URL : DEFAULT_PRODUCTION_API_BASE_URL;
+      }
+      return `${parsedOrigin.origin}${trimmedPath}`;
     }
-    return trimmedPath || "/api/v1";
+    return isDev ? trimmedPath || "/api/v1" : DEFAULT_PRODUCTION_API_BASE_URL;
   }
 
   const candidate = (
     configured || (isDev ? DEFAULT_DEVELOPMENT_API_BASE_URL : DEFAULT_PRODUCTION_API_BASE_URL)
   ).replace(/\/+$/u, "");
+  const parsedCandidate = parseApiBaseUrl(candidate);
+  if (!parsedCandidate) return isDev ? DEFAULT_DEVELOPMENT_API_BASE_URL : DEFAULT_PRODUCTION_API_BASE_URL;
+  const configuredHost = normalizeHost(parsedCandidate.hostname);
+  if (!isDev && (parsedCandidate.protocol !== "https:" || isLoopbackHost(configuredHost))) {
+    return DEFAULT_PRODUCTION_API_BASE_URL;
+  }
   if (isDev && runtimeOrigin && runtimeOrigin !== "null" && runtimeHostname) {
-    try {
-      const parsed = new URL(candidate);
-      const configuredHost = normalizeHost(parsed.hostname);
-      const currentHost = normalizeHost(runtimeHostname);
-      if (LOOPBACK_HOSTS.has(configuredHost) && configuredHost !== currentHost) {
-        const apiPath = parsed.pathname.replace(/\/+$/u, "") || "/api/v1";
-        return `${runtimeOrigin.replace(/\/+$/u, "")}${apiPath}`;
-      }
-    } catch {
-      // Preserve explicit non-URL base values
+    const currentHost = normalizeHost(runtimeHostname);
+    if (isLoopbackHost(configuredHost) && configuredHost !== currentHost) {
+      const parsedOrigin = parseApiBaseUrl(runtimeOrigin);
+      const apiPath = parsedCandidate.pathname.replace(/\/+$/u, "") || "/api/v1";
+      if (parsedOrigin) return `${parsedOrigin.origin}${apiPath}`;
     }
   }
 
@@ -55,12 +78,13 @@ export function resolveApiWebSocketUrl(
   path: string,
   apiBaseUrl: string = API_BASE_URL,
   runtimeOrigin: string | undefined = typeof window !== "undefined" ? window.location.origin : undefined,
+  isDev: boolean = Boolean(import.meta.env.DEV),
 ): string {
-  const defaultApiBaseUrl = import.meta.env.DEV
-    ? DEFAULT_DEVELOPMENT_API_BASE_URL
-    : DEFAULT_PRODUCTION_API_BASE_URL;
-  const normalizedBase = apiBaseUrl.trim().replace(/\/+$/u, "") || defaultApiBaseUrl;
-  const fallbackBase = runtimeOrigin && runtimeOrigin !== "null" ? runtimeOrigin : "http://localhost:5173";
+  const hostname = runtimeOrigin && runtimeOrigin !== "null" ? parseApiBaseUrl(runtimeOrigin)?.hostname : undefined;
+  const normalizedBase = resolveApiBaseUrl(apiBaseUrl, { isDev, origin: runtimeOrigin, hostname });
+  const fallbackBase = runtimeOrigin && runtimeOrigin !== "null"
+    ? runtimeOrigin
+    : isDev ? "http://localhost:5173" : DEFAULT_PRODUCTION_API_BASE_URL;
   const parsedApi = new URL(normalizedBase, fallbackBase);
   const wsProtocol = parsedApi.protocol === "https:" ? "wss:" : "ws:";
   const basePath = parsedApi.pathname.replace(/\/+$/u, "");

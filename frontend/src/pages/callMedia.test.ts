@@ -346,4 +346,44 @@ describe("local call media", () => {
     expect(srcAssignments).toBe(2);
     expect(assignedSrc).toBe(stream);
   });
+
+  it("verifies a camera frame even if hidden probe play() throws NotAllowedError when dimensions arrive, while rejecting 0x0 frames", async () => {
+    class TestMediaStream {
+      constructor(private readonly tracks: MediaStreamTrack[] = []) {}
+      getTracks() { return this.tracks; }
+    }
+    const listeners = new Map<string, EventListener>();
+    const playNotAllowed = Object.assign(new Error("play() failed"), { name: "NotAllowedError" });
+    const video = {
+      srcObject: null,
+      style: {} as CSSStyleDeclaration,
+      autoplay: false,
+      muted: false,
+      playsInline: false,
+      readyState: 2,
+      videoWidth: 1280,
+      videoHeight: 720,
+      play: vi.fn().mockRejectedValue(playNotAllowed),
+      pause: vi.fn(),
+      remove: vi.fn(),
+      requestVideoFrameCallback: undefined,
+      cancelVideoFrameCallback: vi.fn(),
+      addEventListener: vi.fn((name: string, listener: EventListener) => {
+        listeners.set(name, listener);
+        if (name === "loadedmetadata") queueMicrotask(() => listener(new Event("loadedmetadata")));
+      }),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    vi.stubGlobal("MediaStream", TestMediaStream);
+    vi.stubGlobal("document", { createElement: vi.fn(() => video), body: { appendChild: vi.fn() }, documentElement: { appendChild: vi.fn() } });
+    const track = { kind: "video", readyState: "live", enabled: true, muted: false } as unknown as MediaStreamTrack;
+
+    await expect(waitForVideoTrackFrame(track, { timeoutMs: 100 })).resolves.toBe(true);
+
+    // 0x0 frame dimensions must still fail verification
+    video.readyState = 0;
+    video.videoWidth = 0;
+    video.videoHeight = 0;
+    await expect(waitForVideoTrackFrame(track, { timeoutMs: 0 })).resolves.toBe(false);
+  });
 });

@@ -113,4 +113,92 @@ describe("saveLessonProgress", () => {
     await expect(saveLessonProgress("failed-save-user", "lesson-1", 25))
       .rejects.toThrow("storage unavailable");
   });
+
+  it("prevents client mediaDurationSeconds from shrinking authoritative lesson duration to cheat completion", async () => {
+    const userId = "tamper-duration-user";
+    await saveLessonProgress(userId, "lesson-1", 0, 10);
+    vi.advanceTimersByTime(10_000);
+    const result = await saveLessonProgress(userId, "lesson-1", 10, 10);
+    expect(result.watchedSeconds).toBe(10);
+    expect(result.completed).toBe(false);
+  });
+
+  it("completes short lessons (<100s) accurately when playback checkpoint starts at 0s", async () => {
+    const userId = "short-lesson-user";
+    prismaMock.lesson.findUnique.mockResolvedValue({
+      id: "lesson-short",
+      courseId: "course-1",
+      durationSec: 93,
+      course: { published: true, title: "Python" },
+    });
+    await saveLessonProgress(userId, "lesson-short", 0, 93);
+    for (let s = 10; s <= 90; s += 10) {
+      vi.advanceTimersByTime(10_000);
+      await saveLessonProgress(userId, "lesson-short", s, 93);
+    }
+    vi.advanceTimersByTime(3_000);
+    const ended = await saveLessonProgress(userId, "lesson-short", 93, 93);
+    expect(ended.completed).toBe(true);
+  });
+
+  it("does not complete on near-end seek even when previous DB watchedSeconds was persisted above threshold", async () => {
+    const userId = "stateful-near-end-seek-user";
+    let stored: { watchedSeconds: number; completed: boolean } | null = null;
+    prismaMock.lessonProgress.findUnique.mockImplementation(async () => stored);
+    prismaMock.lessonProgress.upsert.mockImplementation(async (input: {
+      create: { watchedSeconds: number; completed: boolean };
+      update: { watchedSeconds: number; completed?: boolean };
+    }) => {
+      stored = stored
+        ? {
+            watchedSeconds: input.update.watchedSeconds,
+            completed: input.update.completed ?? stored.completed,
+          }
+        : {
+            watchedSeconds: input.create.watchedSeconds,
+            completed: input.create.completed,
+          };
+      return { lessonId: "lesson-1", ...stored, lastWatchedAt: new Date() };
+    });
+
+    await saveLessonProgress(userId, "lesson-1", 0);
+    vi.advanceTimersByTime(1_000);
+    const seeked = await saveLessonProgress(userId, "lesson-1", 95);
+    expect(seeked.watchedSeconds).toBe(95);
+    expect(seeked.completed).toBe(false);
+
+    vi.advanceTimersByTime(2_000);
+    const ended = await saveLessonProgress(userId, "lesson-1", 100);
+    expect(ended.completed).toBe(false);
+  });
+
+  it("serializes concurrent progress writes per user and lesson without losing order", async () => {
+    const userId = "concurrent-user";
+    const order: number[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+    prismaMock.lessonProgress.upsert.mockImplementation(async (input: {
+      update: { watchedSeconds: number };
+    }) => {
+      const pos = input.update.watchedSeconds;
+      if (pos === 10) await firstGate;
+      order.push(pos);
+      return {
+        lessonId: "lesson-1",
+        watchedSeconds: pos,
+        completed: false,
+        lastWatchedAt: new Date(),
+      };
+    });
+
+    const p1 = saveLessonProgress(userId, "lesson-1", 10);
+    const p2 = saveLessonProgress(userId, "lesson-1", 25);
+    await vi.waitFor(() => expect(prismaMock.lessonProgress.upsert).toHaveBeenCalledTimes(1));
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(order).toEqual([10, 25]);
+    expect(r1.watchedSeconds).toBe(10);
+    expect(r2.watchedSeconds).toBe(25);
+  });
 });

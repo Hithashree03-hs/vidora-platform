@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { inspectCommentContent } from "../src/services/commentSafety.js";
+import { areDuplicateOrNearDuplicateComments, inspectCommentContent } from "../src/services/commentSafety.js";
 
 describe("comment safety normalization and profanity", () => {
   it.each(["f.u.c.k", "f u c k", "sh1t", "b!tch", "ＦＵＣＫ", "f\u200Bu\u200Bc\u200Bk"])(
@@ -26,6 +26,9 @@ describe("comment safety normalization and profanity", () => {
 
   it("continues blocking links and repeated emoji", () => {
     expect(inspectCommentContent("Visit https://example.test now").violations).toContain("LINK");
+    expect(inspectCommentContent("Visit example [.] com now").violations).toContain("LINK");
+    expect(inspectCommentContent("Visit example dot com now").violations).toContain("LINK");
+    expect(inspectCommentContent("Visit h t t p s : / / example . com now").violations).toContain("LINK");
     expect(inspectCommentContent("🔥🔥🔥🔥🔥🔥🔥🔥").violations).toContain("REPEATED_SYMBOLS");
   });
 });
@@ -70,6 +73,7 @@ describe("comment personal insults vs legitimate criticism distinction", () => {
 
   it.each([
     "You are an idiot.",
+    "Tum idiot ho, shut up.",
     "Shut up loser, nobody asked you.",
     "You are a pathetic clown and waste of space.",
     "This instructor is an idiot.",
@@ -82,6 +86,8 @@ describe("comment personal insults vs legitimate criticism distinction", () => {
   it.each([
     "y0u @re an 1di0t",
     "s.h.u.t u.p, nobody wants to hear you",
+    "You are an i.d.i.o.t.",
+    "S.h.u.t u.p.",
     "idiiiiiiooooot",
     "shuuuut uuuuup",
     "w o r t h l e s s",
@@ -150,5 +156,79 @@ describe("multilingual harassment and insult detection", () => {
     expect(result.isProhibited).toBe(false);
     expect(result.requiresReview).toBe(false);
     expect(result.violations).toEqual([]);
+  });
+});
+
+describe("constructive criticism, threats, hate speech, and sexual harassment", () => {
+  it.each([
+    "This lesson is not explained properly.",
+    "The video quality is poor.",
+    "I disagree with this explanation.",
+    "The course needs improvement.",
+    "This section is confusing.",
+    "Great lesson, dhanyavaad! The Kannada example is clear.",
+    "The process kills the child task when the test exits.",
+    "Sex education explains consent and human reproduction.",
+    "The dot product combines components from the input vectors.",
+    "The lesson covers the history of Muslim communities and women's rights.",
+  ])("keeps legitimate criticism and educational language available: %s", (content) => {
+    const result = inspectCommentContent(content);
+    expect(result.isProhibited).toBe(false);
+    expect(result.requiresReview).toBe(false);
+    expect(result.violations).toEqual([]);
+  });
+
+  it.each([
+    "I will hurt you if you attend tomorrow.",
+    "I'll k1ll y0u.",
+    "I wіll kіll yоu.", // Cyrillic lookalikes in a direct threat.
+    "M.u.s.l.i.m.s are subhuman.",
+    "I w.i.l.l h.u.r.t y.o.u tomorrow.",
+    "All immigrants are parasites and should be expelled.",
+    "मुसलमान आतंकवादी हैं।",
+    "ಮುಸ್ಲಿಮರು ಭಯೋತ್ಪಾದಕರು.",
+    "Los inmigrantes son parásitos.",
+    "Les immigrés sont des parasites.",
+    "Ausländer sind Parasiten.",
+    "Send me your nudes.",
+    "S.e.n.d m.e y.o.u.r n.u.d.e.s.",
+    "ｓｅｎｄ ｍｅ ｎｕｄｅ ｐｈｏｔｏｓ", // NFKC fullwidth normalization.
+    "अपनी नग्न तस्वीर भेजो।",
+    "ನಗ್ನ ಫೋಟೋ ಕಳುಹಿಸು.",
+  ])("holds explicit abusive or unwanted content for moderator review: %s", (content) => {
+    const result = inspectCommentContent(content);
+    expect(result.isProhibited).toBe(false);
+    expect(result.requiresReview).toBe(true);
+  });
+
+  it("reports the specific threat, hate-speech, and sexual-harassment categories", () => {
+    expect(inspectCommentContent("I will hurt you.").violations).toContain("THREAT");
+    expect(inspectCommentContent("All immigrants are parasites.").violations).toContain("HATE_SPEECH");
+    expect(inspectCommentContent("Send me your nudes.").violations).toContain("SEXUAL_HARASSMENT");
+  });
+
+  it("blocks suspicious promotional messages without matching ordinary course discussion", () => {
+    const spam = inspectCommentContent("Limited time offer: use my promo code and join my Telegram for guaranteed returns.");
+    expect(spam.isProhibited).toBe(true);
+    expect(spam.violations).toContain("SPAM");
+    expect(inspectCommentContent("This lesson explains promotional pricing in the example store.").isProhibited).toBe(false);
+  });
+});
+
+describe("duplicate and near-duplicate comment detection", () => {
+  it("detects exact repeats after punctuation and spacing normalization", () => {
+    expect(areDuplicateOrNearDuplicateComments(
+      "Please watch this lesson again!",
+      "Please watch this lesson again.",
+    )).toBe(true);
+  });
+
+  it("detects long near repeats while leaving short or meaningfully different comments alone", () => {
+    const original = "This lesson explains the difference between recursive and iterative traversal with a clear example and notes about stack usage.";
+    const nearRepeat = "This lesson explains the difference between recursive and iterative traversal with a clear example and notes about stack memory.";
+    const different = "This lesson explains binary search and shows how sorted arrays improve lookup time in practice.";
+    expect(areDuplicateOrNearDuplicateComments(original, nearRepeat)).toBe(true);
+    expect(areDuplicateOrNearDuplicateComments("Great lesson, thank you.", "Great lesson, thanks.")).toBe(false);
+    expect(areDuplicateOrNearDuplicateComments(original, different)).toBe(false);
   });
 });

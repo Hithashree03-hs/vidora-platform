@@ -1,17 +1,75 @@
 import "dotenv/config";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { SubscriptionPlan, SubscriptionStatus } from "@prisma/client";
-import prisma from "../src/config/prisma.js";
+import type { PrismaClient } from "@prisma/client";
 import {
-  applySubscriptionPlanChange,
-  getCurrentSubscription,
-  expireSubscriptions,
-} from "../src/services/subscription.service.js";
-import {
-  DownloadLimitError,
-  getDownloadUsage,
-  recordLessonDownload,
-} from "../src/services/download.service.js";
+  hasNoDisposablePostgresSetup,
+  validateDisposablePostgresConfig,
+  verifyDisposablePostgresIdentity,
+  type DisposablePostgresIdentity,
+} from "./helpers/accountSecurityDbSafety.js";
+
+const suiteOptIn = "VIDORA_SUBSCRIPTIONS_DOWNLOADS_TEST_DB_DISPOSABLE";
+const databaseSafetyOptions = {
+  disposableMarker: suiteOptIn,
+  databaseNamePrefix: "vidora_subscriptions_downloads_it_",
+  suiteLabel: "subscriptions-downloads",
+  dataDirectoryLabel: "subscriptions-downloads-it",
+} as const;
+const databaseSafety = validateDisposablePostgresConfig(process.env, databaseSafetyOptions);
+const skipForMissingOptIn = !databaseSafety.ok && hasNoDisposablePostgresSetup(process.env, databaseSafetyOptions);
+if (!databaseSafety.ok && !skipForMissingOptIn) {
+  throw new Error(`Subscriptions/downloads integration tests blocked: ${databaseSafety.reason}`);
+}
+
+if (skipForMissingOptIn) {
+  describe.skip("subscriptions/downloads disposable database setup", () => {
+    it.skip("requires the explicit suite and global disposable-database opt-ins", () => {});
+  });
+}
+
+const guardedDescribe: typeof describe = skipForMissingOptIn
+  ? ((_: string, __: () => void) => {}) as typeof describe
+  : describe;
+
+let prisma = undefined as unknown as PrismaClient;
+let SubscriptionPlan = undefined as unknown as typeof import("@prisma/client").SubscriptionPlan;
+let SubscriptionStatus = undefined as unknown as typeof import("@prisma/client").SubscriptionStatus;
+type SubscriptionService = typeof import("../src/services/subscription.service.js");
+type DownloadService = typeof import("../src/services/download.service.js");
+let applySubscriptionPlanChange = undefined as unknown as SubscriptionService["applySubscriptionPlanChange"];
+let getCurrentSubscription = undefined as unknown as SubscriptionService["getCurrentSubscription"];
+let expireSubscriptions = undefined as unknown as SubscriptionService["expireSubscriptions"];
+let DownloadLimitError = undefined as unknown as DownloadService["DownloadLimitError"];
+let getDownloadUsage = undefined as unknown as DownloadService["getDownloadUsage"];
+let recordLessonDownload = undefined as unknown as DownloadService["recordLessonDownload"];
+
+if (databaseSafety.ok) {
+  const { default: verifiedPrisma } = await import("../src/config/prisma.js");
+  try {
+    await verifiedPrisma.$connect();
+    const rows = await verifiedPrisma.$queryRaw<DisposablePostgresIdentity[]>`
+      SELECT current_database() AS "databaseName",
+             inet_server_addr()::text AS address,
+             inet_server_port() AS port,
+             current_setting('data_directory') AS "dataDirectory"
+    `;
+    const identityCheck = verifyDisposablePostgresIdentity(databaseSafety.config, rows[0]);
+    if (!identityCheck.ok) throw new Error("Database identity mismatch.");
+  } catch {
+    await verifiedPrisma.$disconnect().catch(() => undefined);
+    throw new Error("Subscriptions/downloads integration tests blocked: live PostgreSQL identity could not be verified. No test records were written.");
+  }
+  prisma = verifiedPrisma;
+  const [prismaClient, subscriptionService, downloadService] = await Promise.all([
+    import("@prisma/client"),
+    import("../src/services/subscription.service.js"),
+    import("../src/services/download.service.js"),
+  ]);
+  SubscriptionPlan = prismaClient.SubscriptionPlan;
+  SubscriptionStatus = prismaClient.SubscriptionStatus;
+  ({ applySubscriptionPlanChange, getCurrentSubscription, expireSubscriptions } = subscriptionService);
+  ({ DownloadLimitError, getDownloadUsage, recordLessonDownload } = downloadService);
+}
 
 const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 let userId = "";
@@ -30,7 +88,7 @@ function verifiedPayment(label: string) {
 
 let originalAllowedHosts: string | undefined;
 
-describe("subscriptions and download quotas (database integration)", () => {
+guardedDescribe("subscriptions and download quotas (database integration)", () => {
   beforeAll(async () => {
     originalAllowedHosts = process.env.DOWNLOAD_ALLOWED_HOSTS;
     // Allow the MDN sample video host used as test fixture media.
@@ -223,7 +281,11 @@ describe("subscriptions and download quotas (database integration)", () => {
     });
 
     // The scheduler must run first — getCurrentSubscription() is read-only.
-    await expireSubscriptions();
+    const expiryRun = await expireSubscriptions();
+    expect(expiryRun.expiredCount).toBe(1);
+    expect(expiryRun.expiredSubscriptions).toEqual([
+      expect.objectContaining({ userId, plan: SubscriptionPlan.GOLD, expiresAt: expect.any(Date) }),
+    ]);
 
     const current = await getCurrentSubscription(userId);
     expect(current.plan).toBe(SubscriptionPlan.FREE);
@@ -233,6 +295,10 @@ describe("subscriptions and download quotas (database integration)", () => {
     expect(
       (await prisma.subscription.findFirstOrThrow({ where: { userId } })).status,
     ).toBe(SubscriptionStatus.EXPIRED);
+
+    const repeatedRun = await expireSubscriptions();
+    expect(repeatedRun.expiredCount).toBe(0);
+    expect(repeatedRun.expiredSubscriptions).toEqual([]);
   });
 
   it("keeps cancelled subscription access until its expiry", async () => {

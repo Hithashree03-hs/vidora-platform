@@ -18,11 +18,16 @@ describe("Task 2 Phase 1: IST Automatic Theme Personalization Test Suite", () =>
   // 1. Exact IST Boundaries
   // =========================================================================
   describe("1. Exact IST Schedule Boundaries (05:00 to 11:59:59 Light, 12:00 to 04:59:59 Dark)", () => {
-    it("04:59:59 AM IST resolves to DARK", () => {
+    it("04:59:00 AM and 04:59:59 AM IST resolve to DARK", () => {
+      // 04:59:00 IST = 23:29:00 UTC previous day
+      const minuteBoundary = new Date("2026-11-08T23:29:00.000Z");
+      expect(isISTLightHours(minuteBoundary)).toBe(false);
+      expect(resolveDarkMode("AUTO", minuteBoundary)).toBe(true);
+
       // 04:59:59 IST = 23:29:59 UTC previous day
-      const date = new Date("2026-11-08T23:29:59.000Z");
-      expect(isISTLightHours(date)).toBe(false);
-      expect(resolveDarkMode("AUTO", date)).toBe(true); // Dark mode = true
+      const secondBoundary = new Date("2026-11-08T23:29:59.000Z");
+      expect(isISTLightHours(secondBoundary)).toBe(false);
+      expect(resolveDarkMode("AUTO", secondBoundary)).toBe(true); // Dark mode = true
     });
 
     it("05:00:00 AM IST resolves to LIGHT", () => {
@@ -32,18 +37,28 @@ describe("Task 2 Phase 1: IST Automatic Theme Personalization Test Suite", () =>
       expect(resolveDarkMode("AUTO", date)).toBe(false); // Light mode = false
     });
 
-    it("11:59:59 AM IST resolves to LIGHT", () => {
+    it("11:59:00 AM and 11:59:59 AM IST resolve to LIGHT", () => {
+      // 11:59:00 IST = 06:29:00 UTC
+      const minuteBoundary = new Date("2026-11-09T06:29:00.000Z");
+      expect(isISTLightHours(minuteBoundary)).toBe(true);
+      expect(resolveDarkMode("AUTO", minuteBoundary)).toBe(false);
+
       // 11:59:59 IST = 06:29:59 UTC
-      const date = new Date("2026-11-09T06:29:59.000Z");
-      expect(isISTLightHours(date)).toBe(true);
-      expect(resolveDarkMode("AUTO", date)).toBe(false); // Light mode = false
+      const secondBoundary = new Date("2026-11-09T06:29:59.000Z");
+      expect(isISTLightHours(secondBoundary)).toBe(true);
+      expect(resolveDarkMode("AUTO", secondBoundary)).toBe(false); // Light mode = false
     });
 
-    it("12:00:00 PM IST resolves to DARK", () => {
+    it("12:00:00 PM and 12:01:00 PM IST resolve to DARK", () => {
       // 12:00:00 IST = 06:30:00 UTC
-      const date = new Date("2026-11-09T06:30:00.000Z");
-      expect(isISTLightHours(date)).toBe(false);
-      expect(resolveDarkMode("AUTO", date)).toBe(true); // Dark mode = true
+      const boundary = new Date("2026-11-09T06:30:00.000Z");
+      expect(isISTLightHours(boundary)).toBe(false);
+      expect(resolveDarkMode("AUTO", boundary)).toBe(true); // Dark mode = true
+
+      // 12:01:00 IST = 06:31:00 UTC
+      const afterBoundary = new Date("2026-11-09T06:31:00.000Z");
+      expect(isISTLightHours(afterBoundary)).toBe(false);
+      expect(resolveDarkMode("AUTO", afterBoundary)).toBe(true);
     });
 
     it("Midnight (00:00:00 IST) resolves to DARK", () => {
@@ -97,6 +112,29 @@ describe("Task 2 Phase 1: IST Automatic Theme Personalization Test Suite", () =>
   // 3. Independence from Local Browser Timezone
   // =========================================================================
   describe("3. Local Browser Timezone Independence", () => {
+    it("stays independent of local browser timezone and DST transitions", () => {
+      const originalTz = process.env.TZ;
+      try {
+        // Simulate US DST fall-back day (2026-11-01): 01:30 EDT -> EST, yet IST is strictly UTC+05:30
+        process.env.TZ = "America/New_York";
+        expect(isISTLightHours(new Date("2026-11-01T00:00:00.000Z"))).toBe(true); // 05:30 IST
+        expect(isISTLightHours(new Date("2026-11-01T06:29:59.000Z"))).toBe(true); // 11:59:59 IST
+        expect(isISTLightHours(new Date("2026-11-01T06:30:00.000Z"))).toBe(false); // 12:00:00 IST
+
+        // Simulate US DST spring-forward day (2026-03-08)
+        expect(isISTLightHours(new Date("2026-03-08T23:29:59.000Z"))).toBe(false); // 04:59:59 IST on Mar 9
+        expect(isISTLightHours(new Date("2026-03-08T23:30:00.000Z"))).toBe(true); // 05:00:00 IST on Mar 9
+
+        // Simulated European BST timezone
+        process.env.TZ = "Europe/London";
+        expect(resolveDarkMode("AUTO", new Date("2026-07-01T04:00:00.000Z"))).toBe(false); // 09:30 IST
+        expect(resolveDarkMode("AUTO", new Date("2026-07-01T06:31:00.000Z"))).toBe(true); // 12:01 IST
+      } finally {
+        if (originalTz === undefined) delete process.env.TZ;
+        else process.env.TZ = originalTz;
+      }
+    });
+
     it("calculates identical IST mode across different global timestamps", () => {
       // At instant 2026-11-09T02:00:00Z:
       // IST is 07:30 AM (Light mode)
@@ -156,6 +194,28 @@ describe("Task 2 Phase 1: IST Automatic Theme Personalization Test Suite", () =>
 
       expect(ms).toBeGreaterThanOrEqual(61200000);
       expect(ms).toBeLessThanOrEqual(61200100);
+    });
+
+    it("automatically transitions theme on scheduled timeout at 05:00 IST and 12:00 IST without page reload", () => {
+      const documentRoot = { documentElement: { dataset: { theme: "dark" } } } as unknown as Pick<Document, "documentElement">;
+
+      // Step 1: Start at 04:59:55 IST (dark), schedule exact transition -> lands inside Light window (>= 05:00:00 IST)
+      const preDawn = new Date("2026-11-08T23:29:55.000Z");
+      applyThemePreferenceToDocument(documentRoot, "AUTO", preDawn);
+      expect(documentRoot.documentElement.dataset.theme).toBe("dark");
+      const waitMorningMs = getMillisecondsUntilNextISTThemeChange(preDawn);
+      const afterDawn = new Date(preDawn.getTime() + waitMorningMs);
+      applyThemePreferenceToDocument(documentRoot, "AUTO", afterDawn);
+      expect(documentRoot.documentElement.dataset.theme).toBe("light");
+
+      // Step 2: Start at 11:59:55 IST (light), schedule exact transition -> lands inside Dark window (>= 12:00:00 IST)
+      const preNoon = new Date("2026-11-09T06:29:55.000Z");
+      applyThemePreferenceToDocument(documentRoot, "AUTO", preNoon);
+      expect(documentRoot.documentElement.dataset.theme).toBe("light");
+      const waitNoonMs = getMillisecondsUntilNextISTThemeChange(preNoon);
+      const afterNoon = new Date(preNoon.getTime() + waitNoonMs);
+      applyThemePreferenceToDocument(documentRoot, "AUTO", afterNoon);
+      expect(documentRoot.documentElement.dataset.theme).toBe("dark");
     });
   });
 

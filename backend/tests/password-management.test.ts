@@ -265,7 +265,10 @@ describe("Task 2 Phase 4: Password Management and Security Hardening", () => {
       await expect(loginUser({ email, password: initialPassword })).rejects.toThrow("INVALID_CREDENTIALS");
 
       // Verify new password successfully initiates login challenge
-      const loginRes = await loginUser({ email, password: newPassword });
+      const loginRes = await loginUser(
+        { email, password: newPassword },
+        { ipAddress: "127.0.0.1", userAgent: "Vidora password-management integration test" },
+      );
       expect(loginRes.verificationRequired).toBe(true);
 
       // Verify PASSWORD_CHANGED event recorded in LoginRecord

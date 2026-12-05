@@ -48,4 +48,32 @@ describe("local-video-stream service", () => {
     expect(upstream.headers.get("content-length")).toBe("1024");
     expect(upstream.headers.get("content-range")).toMatch(/^bytes 0-1023\/\d+$/);
   });
+
+  it("supports suffix and open-ended byte ranges", async () => {
+    const videoPath = getLocalVideoPathForLesson("cmv58nseg000izjyklzcyewtn")!;
+    const suffix = createLocalFileStreamResponse(videoPath, "bytes=-256");
+    expect(suffix.status).toBe(206);
+    expect(suffix.headers.get("content-length")).toBe("256");
+    expect(suffix.headers.get("content-range")).toMatch(/^bytes \d+-\d+\/\d+$/);
+    await suffix.body?.cancel();
+
+    const openEnded = createLocalFileStreamResponse(videoPath, "bytes=1000-");
+    expect(openEnded.status).toBe(206);
+    expect(Number(openEnded.headers.get("content-length"))).toBeGreaterThan(1_000_000);
+    await openEnded.body?.cancel();
+  });
+
+  it("returns 416 Range Not Satisfiable for inverted or out-of-bounds byte ranges", async () => {
+    const videoPath = getLocalVideoPathForLesson("cmv58nseg000izjyklzcyewtn")!;
+    const inverted = createLocalFileStreamResponse(videoPath, "bytes=500-100");
+    expect(inverted.status).toBe(416);
+    expect(inverted.ok).toBe(false);
+    expect(inverted.headers.get("content-range")).toMatch(/^bytes \*\/\d+$/);
+    await inverted.body?.cancel();
+
+    const outOfBounds = createLocalFileStreamResponse(videoPath, "bytes=999999999-");
+    expect(outOfBounds.status).toBe(416);
+    expect(outOfBounds.headers.get("content-range")).toMatch(/^bytes \*\/\d+$/);
+    await outOfBounds.body?.cancel();
+  });
 });
