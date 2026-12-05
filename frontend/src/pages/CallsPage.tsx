@@ -1894,7 +1894,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         (effectiveState === "disconnected" || effectiveState === "failed")
       ) {
         if (!peerRecoveryRef.current?.isRecovering(remoteUserId)) {
-          attemptIceRestart(remoteUserId, peer, { resetAttempts: true });
+          attemptIceRestart(remoteUserId, peer, {
+            resetAttempts: reason === "online" || reason === "network-change",
+          });
         }
       }
     }

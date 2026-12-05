@@ -161,6 +161,71 @@ export class HttpTranslationProvider implements TranslationProvider {
     return getTranslationEndpoints().length > 0;
   }
 
+  private normalizeGoogleGtxLanguage(language: string, isSource = false): string {
+    const trimmed = language.trim();
+    const normalized = trimmed.toLowerCase();
+    if (isSource && (normalized === "und" || normalized === "auto" || !normalized)) {
+      return "auto";
+    }
+    if (normalized === "zh-hans" || normalized === "zh-cn" || normalized === "zh") {
+      return "zh-CN";
+    }
+    if (normalized === "zh-hant" || normalized === "zh-tw") {
+      return "zh-TW";
+    }
+    return trimmed;
+  }
+
+  private async translateWithGoogleGtx(request: TranslationRequest): Promise<string | null> {
+    const source = this.normalizeGoogleGtxLanguage(request.sourceLanguage, true);
+    const target = this.normalizeGoogleGtxLanguage(request.targetLanguage);
+    if (source !== "auto" && source.toLowerCase() === target.toLowerCase()) {
+      return null;
+    }
+
+    const trimmed = request.text.trim();
+    if (!trimmed) return null;
+
+    const chunks = new TextEncoder().encode(trimmed).length <= 1200
+      ? [trimmed]
+      : splitMyMemoryText(trimmed, 1200);
+    if (chunks.length === 0) return null;
+
+    const translatedChunks: string[] = [];
+    for (const chunk of chunks) {
+      try {
+        const url = new URL("https://translate.googleapis.com/translate_a/single");
+        url.searchParams.set("client", "gtx");
+        url.searchParams.set("sl", source);
+        url.searchParams.set("tl", target);
+        url.searchParams.set("dt", "t");
+        url.searchParams.set("q", chunk);
+
+        const response = await fetch(url.toString(), {
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!response.ok) return null;
+
+        const data = (await response.json()) as unknown;
+        if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
+
+        const translatedChunk = (data[0] as unknown[])
+          .map((segment) => (Array.isArray(segment) && typeof segment[0] === "string" ? segment[0] : ""))
+          .join("")
+          .trim();
+
+        if (!translatedChunk) return null;
+        translatedChunks.push(translatedChunk);
+      }
+      catch {
+        return null;
+      }
+    }
+
+    const joined = translatedChunks.join(" ").trim();
+    return joined || null;
+  }
+
   async translate(request: TranslationRequest): Promise<TranslationResult> {
     const hasConfiguredEndpoint = Boolean(process.env.TRANSLATION_API_URL?.trim());
     const indianLanguages = new Set(["kn", "hi"]);
@@ -176,7 +241,10 @@ export class HttpTranslationProvider implements TranslationProvider {
         let sourceLanguage = normalizedSource;
         if (!["en", "kn", "hi"].includes(sourceLanguage)) {
           const sourceRequest = { ...request, sourceLanguage, targetLanguage: "en" as const };
-          const englishText = await this.translateWithMyMemory(sourceRequest) ?? await this.translateWithLibre(sourceRequest);
+          const englishText =
+            await this.translateWithMyMemory(sourceRequest)
+            ?? await this.translateWithLibre(sourceRequest)
+            ?? await this.translateWithGoogleGtx(sourceRequest);
           if (!englishText) throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
           text = englishText;
           sourceLanguage = "en";
@@ -199,6 +267,15 @@ export class HttpTranslationProvider implements TranslationProvider {
             provider: "mymemory",
           };
         }
+        const gtxFallbackText = await this.translateWithGoogleGtx(request);
+        if (gtxFallbackText) {
+          return {
+            translatedText: gtxFallbackText,
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            provider: "google-gtx",
+          };
+        }
         throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
       }
 
@@ -219,6 +296,15 @@ export class HttpTranslationProvider implements TranslationProvider {
             sourceLanguage: request.sourceLanguage,
             targetLanguage: request.targetLanguage,
             provider: "mymemory",
+          };
+        }
+        const gtxFallbackText = await this.translateWithGoogleGtx(request);
+        if (gtxFallbackText) {
+          return {
+            translatedText: gtxFallbackText,
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            provider: "google-gtx",
           };
         }
         throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
@@ -247,6 +333,15 @@ export class HttpTranslationProvider implements TranslationProvider {
             provider: "mymemory",
           };
         }
+        const gtxFallbackText = await this.translateWithGoogleGtx(request);
+        if (gtxFallbackText) {
+          return {
+            translatedText: gtxFallbackText,
+            sourceLanguage: request.sourceLanguage,
+            targetLanguage: request.targetLanguage,
+            provider: "google-gtx",
+          };
+        }
         throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
       }
 
@@ -269,6 +364,7 @@ export class HttpTranslationProvider implements TranslationProvider {
       try {
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 0) break;
+        const attemptTimeoutMs = hasConfiguredEndpoint ? remainingMs : Math.min(remainingMs, 2_500);
         const response = await fetch(endpoint, {
           method: "POST",
           headers: {
@@ -282,7 +378,7 @@ export class HttpTranslationProvider implements TranslationProvider {
             format: "text",
             ...(apiKey ? { api_key: apiKey } : {}),
           }),
-          signal: AbortSignal.timeout(remainingMs),
+          signal: AbortSignal.timeout(attemptTimeoutMs),
         });
 
         if (response.status === 429) {
@@ -308,6 +404,17 @@ export class HttpTranslationProvider implements TranslationProvider {
 
     if (rateLimited) {
       throw new CommentAccessError("Translation rate limit exceeded. Please try again later.", 429);
+    }
+    if (!hasConfiguredEndpoint) {
+      const gtxFallbackText = await this.translateWithGoogleGtx(request);
+      if (gtxFallbackText) {
+        return {
+          translatedText: gtxFallbackText,
+          sourceLanguage: request.sourceLanguage,
+          targetLanguage: request.targetLanguage,
+          provider: "google-gtx",
+        };
+      }
     }
     throw new CommentAccessError("Translation is unavailable. Please try again later.", 503);
   }
@@ -368,6 +475,9 @@ export class HttpTranslationProvider implements TranslationProvider {
       ? detectIndicOrCjkSourceLanguage(request.text) ?? "en"
       : normalizeMyMemoryLanguage(request.sourceLanguage);
     const target = normalizeMyMemoryLanguage(request.targetLanguage);
+    if (source === target) {
+      return null;
+    }
     const chunks = splitMyMemoryText(request.text);
     if (!chunks.length) return null;
 

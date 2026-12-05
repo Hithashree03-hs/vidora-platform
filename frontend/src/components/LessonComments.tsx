@@ -472,6 +472,7 @@ export default function LessonComments({
   const [locationSaving, setLocationSaving] = useState(false);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const autoTranslationKey = useRef("");
+  const translationRunRef = useRef(0);
   const commentListRequestVersion = useRef(0);
   const [mentionSuggestions, setMentionSuggestions] = useState<MentionUser[]>([]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -597,6 +598,7 @@ export default function LessonComments({
   }, [commentPagination?.nextCursor, lessonId, loadingMoreComments, sort, token]);
 
   useEffect(() => {
+    translationRunRef.current += 1;
     setComments([]);
     setCommentPagination(null);
     void loadComments().catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Unable to load comments."));
@@ -945,6 +947,15 @@ export default function LessonComments({
         body: JSON.stringify({ content: editDraft, language: submittedLanguage }),
       }) as { message?: string };
       setEditingCommentId(null);
+      setTranslations((current) => Object.fromEntries(
+        Object.entries(current).filter(([key]) => !key.startsWith(`${comment.id}:`)),
+      ));
+      setShowingOriginal((current) => {
+        if (!(comment.id in current)) return current;
+        const next = { ...current };
+        delete next[comment.id];
+        return next;
+      });
       setCommentActionStatuses((current) => ({ ...current, [comment.id]: response.message ?? "Comment updated and sent for review." }));
       if (isModerator) void loadModerationQueue();
       try {
@@ -1063,6 +1074,7 @@ export default function LessonComments({
       return;
     }
 
+    const runId = ++translationRunRef.current;
     setTranslationBatchProgress({ completed: 0, total: candidates.length });
     setError("");
     let translatedCount = 0;
@@ -1070,6 +1082,7 @@ export default function LessonComments({
     let lastFailureMessage = "";
     try {
       for (let index = 0; index < candidates.length; index += 1) {
+        if (translationRunRef.current !== runId) return;
         const comment = candidates[index];
         setTranslatingId(comment.id);
         try {
@@ -1077,15 +1090,18 @@ export default function LessonComments({
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ targetLanguage: effectiveTarget }),
           }) as { data: { translatedText: string } };
+          if (translationRunRef.current !== runId) return;
           setTranslations((current) => ({ ...current, [`${comment.id}:${effectiveTarget}`]: response.data.translatedText }));
           setShowingOriginal((current) => ({ ...current, [comment.id]: false }));
           translatedCount += 1;
         } catch (cause) {
+          if (translationRunRef.current !== runId) return;
           failedCount += 1;
           lastFailureMessage = cause instanceof Error ? cause.message : "Unable to translate comments.";
         }
         setTranslationBatchProgress({ completed: index + 1, total: candidates.length });
       }
+      if (translationRunRef.current !== runId) return;
       if (failedCount > 0) {
         setTranslationError(
           translatedCount > 0
@@ -1096,8 +1112,10 @@ export default function LessonComments({
         setTranslationMessage(`Translated ${translatedCount} ${translatedCount === 1 ? "comment" : "comments"} to ${targetLabel}.`);
       }
     } finally {
-      setTranslatingId(null);
-      setTranslationBatchProgress(null);
+      if (translationRunRef.current === runId) {
+        setTranslatingId(null);
+        setTranslationBatchProgress(null);
+      }
     }
   };
 

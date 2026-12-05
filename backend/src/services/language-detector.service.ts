@@ -227,9 +227,21 @@ export function isScriptMismatch(text: string, declaredLanguage: string): boolea
   const hasCjk = HAS_CJK_CHARACTERS.test(norm);
 
   if (hasKannada && lang !== "kn") return true;
-  if (hasDevanagari && lang !== "hi") return true;
+  if (hasDevanagari && lang !== "hi" && lang !== "mr" && lang !== "ne") return true;
   if (hasJapanese && lang !== "ja") return true;
   if (hasCjk && !hasJapanese && lang !== "zh") return true;
+
+  if (/[\u0600-\u06FF]/u.test(norm) && !["ar", "ur"].includes(lang)) return true;
+  if (/[\u0980-\u09FF]/u.test(norm) && lang !== "bn") return true;
+  if (/[\u0A80-\u0AFF]/u.test(norm) && lang !== "gu") return true;
+  if (/[\u0B00-\u0B7F]/u.test(norm) && lang !== "or") return true;
+  if (/[\u0B80-\u0BFF]/u.test(norm) && lang !== "ta") return true;
+  if (/[\u0C00-\u0C7F]/u.test(norm) && lang !== "te") return true;
+  if (/[\u0D00-\u0D7F]/u.test(norm) && lang !== "ml") return true;
+  if (/[\u0D80-\u0DFF]/u.test(norm) && lang !== "si") return true;
+  if (/[\uAC00-\uD7AF]/u.test(norm) && lang !== "ko") return true;
+  if (/[\u0400-\u04FF]/u.test(norm) && !["bg", "ru", "uk"].includes(lang)) return true;
+  if (/[\u0E00-\u0E7F]/u.test(norm) && lang !== "th") return true;
 
   return false;
 }
