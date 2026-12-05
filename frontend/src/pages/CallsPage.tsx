@@ -5,24 +5,38 @@ import { getExpiredIncomingFileIds, isCompleteIncomingFile, retainRecentSharedFi
 import { getLocalTrackEnabled, getMediaAccessError, mergeRemoteMediaTracks, removeRemoteMediaTrack, setLocalTrackEnabled, stopMediaStream, waitForVideoTrackFrame } from "./callMedia";
 import {
   claimP2PCameraRecoveryAttempt,
+  clearPeerNegotiationWork,
   createAndSendOffer,
+  createInitialOfferRetryController,
+  createNegotiationResetController,
+  createPeerNegotiationId,
   createPeerRecoveryController,
   createSerialTaskQueue,
   findRtpSenderByKind,
   flushPendingIceCandidates,
   getCallElapsedSeconds,
   getEffectivePeerState,
+  getNegotiationRecoveryFailureMessage,
+  INCOMING_ANSWER_RETRY_DELAYS_MS,
+  sendIncomingAnswerWithRecovery,
+  isInitialNegotiationUnstarted,
   isTrackEnded,
+  createPeerOfferCoordinator,
+  MAX_INITIAL_OFFER_RETRIES,
   replaceOutgoingTrackByKind,
   shouldAcceptIncomingOffer,
   shouldDispatchUnloadLeave,
-  shouldReconcileMissingPeer,
   resetP2PCameraRecoveryAttempt,
   saveActiveMeetingSession,
   getActiveMeetingSession,
   clearActiveMeetingSession,
   dispatchUnloadBeacon,
   mapLiveKitQuality,
+  parsePeerNegotiationDescription,
+  sendRecoveryNoticeOverChat,
+  supportsNegotiationReset,
+  type PeerNegotiationContext,
+  type NegotiationResetSupport,
 } from "./callRecovery";
 import { isParticipantFeatureBlocked } from "./callPermissions";
 import { createAudioActivityMonitor } from "./callSpeaking";
@@ -207,7 +221,48 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (socketRef.current === ws) socketRef.current = null;
   };
   const missingPeerSinceRef = useRef(new Map<string, number>());
-  const postSignalRef = useRef<(toUserId: string, kind: string, payload: unknown) => Promise<void>>(async () => undefined);
+  const initialOfferRetryCountsRef = useRef(new Map<string, number>());
+  const failedInitialOffersRef = useRef(new Set<string>());
+  const initialOfferRetryControllerRef = useRef<ReturnType<typeof createInitialOfferRetryController> | null>(null);
+  const postSignalRef = useRef<(toUserId: string, kind: string, payload: unknown, expectedRoomId?: string, forceHttp?: boolean) => Promise<void>>(async () => undefined);
+  const remoteOfferInProgressRef = useRef(new WeakSet<RTCPeerConnection>());
+  const incomingAnswerAbortControllersRef = useRef(new Map<string, AbortController>());
+  const answeredOfferSdpRef = useRef(new WeakMap<RTCPeerConnection, string>());
+  const localOfferContextsRef = useRef(new WeakMap<RTCPeerConnection, PeerNegotiationContext>());
+  const remoteOfferContextsRef = useRef(new WeakMap<RTCPeerConnection, PeerNegotiationContext>());
+  const peerNegotiationSupportRef = useRef(new WeakMap<RTCPeerConnection, NegotiationResetSupport>());
+  const recoveryNoticeSentRef = useRef(new WeakSet<RTCPeerConnection>());
+  const peerOfferCoordinatorRef = useRef<ReturnType<typeof createPeerOfferCoordinator> | null>(null);
+  if (!peerOfferCoordinatorRef.current) {
+    peerOfferCoordinatorRef.current = createPeerOfferCoordinator(async (peer, remoteUserId, iceRestart) => {
+      const roomId = meetingRef.current?.id;
+      if (!roomId) return false;
+      const context = { roomId, negotiationId: createPeerNegotiationId() };
+      localOfferContextsRef.current.set(peer, context);
+      const sent = await createAndSendOffer(
+        peer,
+        (description) => postSignalRef.current(remoteUserId, "OFFER", {
+          type: description.type,
+          sdp: description.sdp,
+          negotiationResetVersion: 1,
+          ...context,
+        }, roomId),
+        iceRestart,
+      );
+      if (!sent && localOfferContextsRef.current.get(peer)?.negotiationId === context.negotiationId) {
+        localOfferContextsRef.current.delete(peer);
+      }
+      return sent;
+    }, (peer) => !remoteOfferInProgressRef.current.has(peer));
+  }
+  const sendPeerOffer = (peer: RTCPeerConnection, remoteUserId: string, iceRestart = false): Promise<boolean> => {
+    return peerOfferCoordinatorRef.current!.send(peer, remoteUserId, iceRestart).then((sent) => {
+      if (peer.signalingState === "stable" && !remoteOfferInProgressRef.current.has(peer)) {
+        peerRecoveryRef.current?.handleSignalingStable(remoteUserId, peer);
+      }
+      return sent;
+    });
+  };
   const loadIceConfigurationRef = useRef<(roomId: string) => Promise<boolean>>(async () => false);
   const peerRecoveryRef = useRef<ReturnType<typeof createPeerRecoveryController> | null>(null);
   if (!peerRecoveryRef.current) {
@@ -226,6 +281,8 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         }
       },
       sendOffer: (remoteUserId, description) => postSignalRef.current(remoteUserId, "OFFER", description),
+      isNegotiationInFlight: (peer) => peerOfferCoordinatorRef.current?.isInFlight(peer) ?? false,
+      createAndSendOffer: (remoteUserId, peer, iceRestart) => sendPeerOffer(peer, remoteUserId, iceRestart),
       onConnectionStateChange: (remoteUserId, state) => {
         setConnectionStates((current) => current[remoteUserId] === state ? current : { ...current, [remoteUserId]: state });
       },
@@ -239,6 +296,111 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       },
       onNotice: (message) => setNotice(message),
       onFailure: (_remoteUserId, message) => setError(message),
+    });
+  }
+  if (!initialOfferRetryControllerRef.current) {
+    initialOfferRetryControllerRef.current = createInitialOfferRetryController({
+      retryCounts: initialOfferRetryCountsRef.current,
+      failedPeers: failedInitialOffersRef.current,
+      maxRetries: MAX_INITIAL_OFFER_RETRIES,
+      getPeer: (remoteUserId) => peerConnections.current.get(remoteUserId),
+      canRetry: (remoteUserId, peer) =>
+        callProviderRef.current === "p2p" &&
+        Boolean(meetingRef.current?.participants.some((participant) => participant.userId === remoteUserId)) &&
+        peerOfferCoordinatorRef.current?.isInFlight(peer) !== true &&
+        !remoteOfferInProgressRef.current.has(peer),
+      sendOffer: (remoteId, peer) => sendPeerOffer(peer, remoteId),
+      onFailure: (remoteId) => {
+        failedInitialOffersRef.current.add(remoteId);
+        missingPeerSinceRef.current.delete(remoteId);
+        setConnectionStates((current) => current[remoteId] === "failed" ? current : { ...current, [remoteId]: "failed" });
+        setError("Call signaling could not reach a participant after repeated attempts. Check both connections and rejoin the meeting.");
+      },
+    });
+  }
+  function discardDeferredPeerNegotiation(remoteUserId: string, peer: RTCPeerConnection) {
+    remoteOfferInProgressRef.current.add(peer);
+    clearPeerNegotiationWork(remoteUserId, peer, {
+      pendingCandidates: pendingCandidates.current,
+      offerCoordinator: peerOfferCoordinatorRef.current ?? undefined,
+      initialOfferRetries: initialOfferRetryControllerRef.current ?? undefined,
+      peerRecovery: peerRecoveryRef.current ?? undefined,
+    });
+  }
+  const notifyPeerOfRecoveryFailure = (
+    remoteUserId: string,
+    peer: RTCPeerConnection,
+    roomId: string,
+    message: string,
+  ) => {
+    const activeMeeting = meetingRef.current;
+    const encryptionKey = meetingEncryptionKeyRef.current;
+    if (
+      recoveryNoticeSentRef.current.has(peer) || !encryptionKey || activeMeeting?.id !== roomId ||
+      peerConnections.current.get(remoteUserId) !== peer ||
+      !activeMeeting.participants.some((participant) => participant.userId === remoteUserId)
+    ) return;
+    recoveryNoticeSentRef.current.add(peer);
+    void sendRecoveryNoticeOverChat({
+      text: message,
+      encryptionKey,
+      encrypt: encryptMeetingText,
+      canSend: () => {
+        const currentMeeting = meetingRef.current;
+        return currentMeeting?.id === roomId &&
+          peerConnections.current.get(remoteUserId) === peer &&
+          Boolean(currentMeeting.participants.some((participant) => participant.userId === remoteUserId));
+      },
+      send: (encryptedText) => postSignalRef.current("ALL", "CHAT", { text: encryptedText }, roomId, true),
+    });
+  };
+  const negotiationResetControllerRef = useRef<ReturnType<typeof createNegotiationResetController> | null>(null);
+  if (!negotiationResetControllerRef.current) {
+    negotiationResetControllerRef.current = createNegotiationResetController({
+      getRoomId: () => meetingRef.current?.id,
+      getPeer: (remoteUserId) => peerConnections.current.get(remoteUserId),
+      getLocalOfferContext: (peer) => localOfferContextsRef.current.get(peer),
+      getRemoteOfferContext: (peer) => remoteOfferContextsRef.current.get(peer),
+      canRecover: (remoteUserId, peer) =>
+        callProviderRef.current === "p2p" &&
+        peerConnections.current.get(remoteUserId) === peer &&
+        Boolean(meetingRef.current?.participants.some((participant) => participant.userId === remoteUserId)),
+      sendSignal: (remoteUserId, payload) => postSignalRef.current(
+        remoteUserId,
+        "NEGOTIATION_RESET",
+        payload,
+        payload.roomId,
+        true,
+      ),
+      onPeerReset: (remoteUserId, peer, payload) => {
+        if (peerConnections.current.get(remoteUserId) !== peer) return;
+        closePeerConnection(remoteUserId, payload.recoveryId);
+        setRemoteStreams((current) => {
+          if (!(remoteUserId in current)) return current;
+          const next = { ...current };
+          delete next[remoteUserId];
+          return next;
+        });
+        setConnectionStates((current) => ({ ...current, [remoteUserId]: "reconnecting" }));
+      },
+      onPeerReady: (remoteUserId, roomId) => {
+        const activeMeeting = meetingRef.current;
+        if (
+          activeMeeting?.id === roomId &&
+          activeMeeting.participants.some((participant) => participant.userId === remoteUserId)
+        ) reconcileRemotePeers(activeMeeting.participants);
+      },
+      onFailure: (remoteUserId, peer) => {
+        if (peerConnections.current.get(remoteUserId) === peer) {
+          // The handshake is exhausted, so discard deferred negotiation work while
+          // retaining the paused peer until a late acknowledgement or explicit rejoin.
+          discardDeferredPeerNegotiation(remoteUserId, peer);
+        }
+        setConnectionStates((current) => ({ ...current, [remoteUserId]: "failed" }));
+          const message = getNegotiationRecoveryFailureMessage(peerNegotiationSupportRef.current.get(peer) ?? "unknown");
+        setError(message);
+        notifyPeerOfRecoveryFailure(remoteUserId, peer, meetingRef.current?.id ?? "", message);
+      },
     });
   }
   const unloadDispatchedRef = useRef(false);
@@ -339,12 +501,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     incomingCleanupTimers.current.delete(id);
   };
 
-  const clearPeerRecovery = (remoteUserId: string) => {
-    peerRecoveryRef.current?.clearPeer(remoteUserId);
-  };
-
-  const closePeerConnection = (remoteUserId: string) => {
-    clearPeerRecovery(remoteUserId);
+  const closePeerConnection = (remoteUserId: string, preserveRecoveryId?: string) => {
+    incomingAnswerAbortControllersRef.current.get(remoteUserId)?.abort();
+    incomingAnswerAbortControllersRef.current.delete(remoteUserId);
     missingPeerSinceRef.current.delete(remoteUserId);
     remoteTrackAbortControllers.current.get(remoteUserId)?.abort();
     remoteTrackAbortControllers.current.delete(remoteUserId);
@@ -357,7 +516,22 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       if (channel.readyState !== "closed") channel.close();
     }
     const peer = peerConnections.current.get(remoteUserId);
+    if (peer) peerOfferCoordinatorRef.current?.clearPeer(peer);
+    clearPeerNegotiationWork(remoteUserId, peer, {
+      pendingCandidates: pendingCandidates.current,
+      initialOfferRetries: initialOfferRetryControllerRef.current ?? undefined,
+      peerRecovery: peerRecoveryRef.current ?? undefined,
+      negotiationReset: negotiationResetControllerRef.current ?? undefined,
+    }, preserveRecoveryId);
+    initialOfferRetryCountsRef.current.delete(remoteUserId);
+    failedInitialOffersRef.current.delete(remoteUserId);
     if (peer) {
+      remoteOfferInProgressRef.current.delete(peer);
+      answeredOfferSdpRef.current.delete(peer);
+      localOfferContextsRef.current.delete(peer);
+      remoteOfferContextsRef.current.delete(peer);
+        peerNegotiationSupportRef.current.delete(peer);
+        recoveryNoticeSentRef.current.delete(peer);
       peer.onicecandidate = null;
       peer.ontrack = null;
       peer.onconnectionstatechange = null;
@@ -409,11 +583,14 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     };
   }, [remoteStreams, meeting?.id, callProvider]);
 
-  const postSignal = async (toUserId: string, kind: string, payload: unknown) => {
+  const postSignal = async (toUserId: string, kind: string, payload: unknown, expectedRoomId?: string, forceHttp = false) => {
     const activeMeeting = meetingRef.current;
-    if (!activeMeeting) return;
+    if (!activeMeeting || (expectedRoomId && activeMeeting.id !== expectedRoomId)) {
+      if (expectedRoomId) throw new Error("The meeting changed before signaling recovery completed.");
+      return;
+    }
     const ws = socketRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (!forceHttp && ws && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(JSON.stringify({ type: "SIGNAL", toUserId, kind, payload }));
         return;
@@ -451,6 +628,13 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
 
   const syncPeerConnectionState = (remoteUserId: string, peer: RTCPeerConnection) => {
     peerRecoveryRef.current?.syncPeerState(remoteUserId, peer);
+    if (
+      peer.connectionState === "connected" ||
+      peer.iceConnectionState === "connected" ||
+      peer.iceConnectionState === "completed"
+    ) {
+      initialOfferRetryControllerRef.current?.clearPeer(remoteUserId);
+    }
   };
 
   const updateScreenSharingState = async (roomId: string, sharing: boolean) => {
@@ -562,7 +746,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       if (peerConnections.current.get(remoteUserId) !== peer) return;
       if (peer.signalingState === "stable") {
         void flushPendingIceCandidates(peer, pendingCandidates.current, remoteUserId);
-        peerRecoveryRef.current?.handleSignalingStable(remoteUserId, peer);
+        if (!remoteOfferInProgressRef.current.has(peer)) {
+          peerOfferCoordinatorRef.current?.flush(peer);
+          peerRecoveryRef.current?.handleSignalingStable(remoteUserId, peer);
+        }
       }
     };
     peerConnections.current.set(remoteUserId, peer);
@@ -941,17 +1128,42 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     if (signal.kind === "PARTICIPANT_JOINED") {
       const joinedId = signal.fromUserId;
       closePeerConnection(joinedId);
+      missingPeerSinceRef.current.delete(joinedId);
+      initialOfferRetryCountsRef.current.delete(joinedId);
+      failedInitialOffersRef.current.delete(joinedId);
       setRemoteStreams((current) => { const next = { ...current }; delete next[joinedId]; return next; });
       setConnectionStates((current) => { const next = { ...current }; delete next[joinedId]; return next; });
       setSpeakingByUser((current) => { const next = { ...current }; delete next[joinedId]; return next; });
       if (callProviderRef.current === "p2p") {
         const peer = getPeer(joinedId, true);
-        const recovered = await createAndSendOffer(peer, (description) => postSignal(joinedId, "OFFER", description));
-        if (!recovered) setError("A participant rejoined, but media negotiation failed. Ask them to leave and rejoin the meeting.");
+        const recovered = await sendPeerOffer(peer, joinedId);
+        if (!recovered) {
+          setError("A participant rejoined, but media negotiation failed. Retrying the initial connection.");
+          initialOfferRetryControllerRef.current?.schedule(joinedId, peer, userId);
+        }
       }
+    } else if (signal.kind === "NEGOTIATION_RESET" && callProviderRef.current === "p2p") {
+      negotiationResetControllerRef.current?.handleMessage(signal.fromUserId, signal.payload);
     } else if (signal.kind === "OFFER" && callProviderRef.current === "p2p") {
+      let offerPeer: RTCPeerConnection | undefined;
+      let answerController: AbortController | undefined;
+      let offerContext: PeerNegotiationContext | null = null;
       try {
+        if (!activeMeeting) return;
         const existingPeer = peerConnections.current.get(signal.fromUserId);
+        const parsedOffer = parsePeerNegotiationDescription(signal.payload, activeMeeting.id, "offer");
+        if (!parsedOffer) return;
+        const offerDescription = parsedOffer.description;
+        offerContext = parsedOffer.context;
+        if (existingPeer) {
+          peerNegotiationSupportRef.current.set(existingPeer, supportsNegotiationReset(signal.payload) ? "supported" : "unsupported");
+        }
+        if (
+          typeof offerDescription?.sdp === "string" &&
+          existingPeer &&
+          answeredOfferSdpRef.current.get(existingPeer) === offerDescription.sdp &&
+          (!offerContext || remoteOfferContextsRef.current.get(existingPeer)?.negotiationId === offerContext.negotiationId)
+        ) return;
         const isPolite = userId < signal.fromUserId;
         const decision = existingPeer ? shouldAcceptIncomingOffer(existingPeer, isPolite) : "accept";
         if (decision === "ignore") return;
@@ -959,11 +1171,18 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           closePeerConnection(signal.fromUserId);
         }
         const peer = getPeer(signal.fromUserId);
+        offerPeer = peer;
+        peerNegotiationSupportRef.current.set(peer, supportsNegotiationReset(signal.payload) ? "supported" : "unsupported");
+        remoteOfferInProgressRef.current.add(peer);
+        if (offerContext) remoteOfferContextsRef.current.set(peer, offerContext);
+        else remoteOfferContextsRef.current.delete(peer);
+        answeredOfferSdpRef.current.set(peer, offerDescription.sdp!);
         if (decision === "rollback") {
           await peer.setLocalDescription({ type: "rollback" });
+          localOfferContextsRef.current.delete(peer);
           peerRecoveryRef.current?.clearPendingRestart(signal.fromUserId);
         }
-        await peer.setRemoteDescription(signal.payload as RTCSessionDescriptionInit);
+        await peer.setRemoteDescription(offerDescription);
         if (typeof peer.getTransceivers === "function") {
           const activeVideoTrack = displayStreamRef.current?.getVideoTracks().find((track) => track.readyState !== "ended")
             ?? localStreamRef.current?.getVideoTracks().find((track) => track.readyState !== "ended")
@@ -990,17 +1209,158 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         }
         await flushPendingIceCandidates(peer, pendingCandidates.current, signal.fromUserId);
         const answer = await peer.createAnswer(); await peer.setLocalDescription(answer);
-        await postSignal(signal.fromUserId, "ANSWER", peer.localDescription);
+        const answerDescription = peer.localDescription;
+        if (
+          peerConnections.current.get(signal.fromUserId) !== peer ||
+          (peer.connectionState as RTCPeerConnectionState) === "closed"
+        ) {
+          remoteOfferInProgressRef.current.delete(peer);
+          return;
+        }
+        if (
+          !answerDescription ||
+          answerDescription.type !== "answer" ||
+          peer.signalingState !== "stable"
+        ) {
+          throw new Error("The peer did not reach a stable local answer state.");
+        }
+        answerController = new AbortController();
+        incomingAnswerAbortControllersRef.current.set(signal.fromUserId, answerController);
+        const answerPayload = {
+          type: answerDescription.type,
+          sdp: answerDescription.sdp,
+          negotiationResetVersion: 1,
+          ...(offerContext ?? {}),
+        };
+        const answerDelivery = await sendIncomingAnswerWithRecovery({
+          sendAnswer: () => postSignal(signal.fromUserId, "ANSWER", answerPayload, offerContext?.roomId, true),
+          canSend: () =>
+            peerConnections.current.get(signal.fromUserId) === peer &&
+            peer.connectionState !== "closed" &&
+            peer.signalingState === "stable" &&
+            peer.localDescription?.type === "answer" &&
+            peer.localDescription.sdp === answerDescription.sdp,
+          signal: answerController.signal,
+          retryDelaysMs: INCOMING_ANSWER_RETRY_DELAYS_MS,
+          context: offerContext,
+          resetSupport: peerNegotiationSupportRef.current.get(peer) ?? "unknown",
+          requestReset: (context) => negotiationResetControllerRef.current?.requestReset(
+            signal.fromUserId,
+            peer,
+            context.roomId,
+            context.negotiationId,
+          ) ?? null,
+          discardDeferredWork: () => discardDeferredPeerNegotiation(signal.fromUserId, peer),
+        });
+        const answerResult = answerDelivery.answer;
+        if (answerResult === "cancelled") {
+          if (peerConnections.current.get(signal.fromUserId) !== peer || (peer.connectionState as RTCPeerConnectionState) === "closed") {
+            remoteOfferInProgressRef.current.delete(peer);
+            return;
+          }
+          throw new Error("The peer changed while its answer was being sent.");
+        }
+        if (answerResult === "failed") {
+          if (incomingAnswerAbortControllersRef.current.get(signal.fromUserId) === answerController) {
+            incomingAnswerAbortControllersRef.current.delete(signal.fromUserId);
+          }
+          if (peerConnections.current.get(signal.fromUserId) === peer) {
+            setRemoteStreams((current) => {
+              if (!(signal.fromUserId in current)) return current;
+              const next = { ...current };
+              delete next[signal.fromUserId];
+              return next;
+            });
+            setConnectionStates((current) => ({ ...current, [signal.fromUserId]: "reconnecting" }));
+            if (answerDelivery.recovery === "requested") {
+              setNotice("Answer delivery failed; coordinating a reset with the other participant before retrying P2P.");
+            } else {
+              setConnectionStates((current) => ({ ...current, [signal.fromUserId]: "failed" }));
+              const support = answerDelivery.recovery === "unsupported"
+                ? "unsupported"
+                : peerNegotiationSupportRef.current.get(peer) ?? "unknown";
+              const message = getNegotiationRecoveryFailureMessage(support);
+              setError(message);
+              notifyPeerOfRecoveryFailure(signal.fromUserId, peer, activeMeeting.id, message);
+            }
+          }
+          return;
+        }
         await flushPendingIceCandidates(peer, pendingCandidates.current, signal.fromUserId);
+        if (incomingAnswerAbortControllersRef.current.get(signal.fromUserId) === answerController) {
+          incomingAnswerAbortControllersRef.current.delete(signal.fromUserId);
+        }
+        negotiationResetControllerRef.current?.cancelPeer(signal.fromUserId);
+        initialOfferRetryControllerRef.current?.clearPeer(signal.fromUserId);
+        remoteOfferInProgressRef.current.delete(peer);
+        if (peerConnections.current.get(signal.fromUserId) === peer && peer.signalingState === "stable") {
+          peerOfferCoordinatorRef.current?.flush(peer);
+          peerRecoveryRef.current?.handleSignalingStable(signal.fromUserId, peer);
+        }
       } catch {
-        setNotice("Media renegotiation is retrying after a transient signaling conflict.");
+        if (incomingAnswerAbortControllersRef.current.get(signal.fromUserId) === answerController) {
+          incomingAnswerAbortControllersRef.current.delete(signal.fromUserId);
+        }
+        if (offerPeer && peerConnections.current.get(signal.fromUserId) === offerPeer) {
+          if (offerContext) {
+            const recoveryId = negotiationResetControllerRef.current?.requestReset(
+              signal.fromUserId,
+              offerPeer,
+              offerContext.roomId,
+              offerContext.negotiationId,
+            );
+            if (!recoveryId) {
+              discardDeferredPeerNegotiation(signal.fromUserId, offerPeer);
+              setConnectionStates((current) => ({ ...current, [signal.fromUserId]: "failed" }));
+              const message = getNegotiationRecoveryFailureMessage(peerNegotiationSupportRef.current.get(offerPeer) ?? "unknown");
+              setError(message);
+              notifyPeerOfRecoveryFailure(signal.fromUserId, offerPeer, offerContext.roomId, message);
+            }
+          } else {
+            discardDeferredPeerNegotiation(signal.fromUserId, offerPeer);
+            setConnectionStates((current) => ({ ...current, [signal.fromUserId]: "failed" }));
+            const message = getNegotiationRecoveryFailureMessage("unsupported");
+            setError(message);
+            notifyPeerOfRecoveryFailure(signal.fromUserId, offerPeer, activeMeeting?.id ?? "", message);
+          }
+          setRemoteStreams((current) => {
+            if (!(signal.fromUserId in current)) return current;
+            const next = { ...current };
+            delete next[signal.fromUserId];
+            return next;
+          });
+          setConnectionStates((current) => ({ ...current, [signal.fromUserId]: "reconnecting" }));
+        } else if (offerPeer) {
+          remoteOfferInProgressRef.current.delete(offerPeer);
+        }
+        if (offerContext && negotiationResetControllerRef.current?.getPendingRecoveryId(signal.fromUserId)) {
+          setNotice("Media negotiation failed; coordinating a peer reset before retrying P2P.");
+        }
       }
     } else if (signal.kind === "ANSWER" && callProviderRef.current === "p2p") {
       try {
         const peer = peerConnections.current.get(signal.fromUserId);
+        const activeRoomId = meetingRef.current?.id;
+        if (!peer || !activeRoomId) return;
+        const parsedAnswer = parsePeerNegotiationDescription(signal.payload, activeRoomId, "answer");
+        if (!parsedAnswer) return;
+        peerNegotiationSupportRef.current.set(peer, supportsNegotiationReset(signal.payload) ? "supported" : "unsupported");
+        const localOfferContext = localOfferContextsRef.current.get(peer);
+        if (parsedAnswer.context && (
+          !localOfferContext ||
+          parsedAnswer.context.roomId !== localOfferContext.roomId ||
+          parsedAnswer.context.negotiationId !== localOfferContext.negotiationId
+        )) return;
         if (peer && peer.signalingState === "have-local-offer") {
-          await peer.setRemoteDescription(signal.payload as RTCSessionDescriptionInit);
+          await peer.setRemoteDescription(parsedAnswer.description);
           await flushPendingIceCandidates(peer, pendingCandidates.current, signal.fromUserId);
+          if (peerConnections.current.get(signal.fromUserId) === peer && (peer.signalingState as RTCSignalingState) === "stable") {
+            negotiationResetControllerRef.current?.cancelPeer(signal.fromUserId);
+            localOfferContextsRef.current.delete(peer);
+            initialOfferRetryControllerRef.current?.clearPeer(signal.fromUserId);
+            peerOfferCoordinatorRef.current?.flush(peer);
+            peerRecoveryRef.current?.handleSignalingStable(signal.fromUserId, peer);
+          }
         }
       } catch {
         // Ignore stale answer from superseded offer generation
@@ -1112,28 +1472,38 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     const nowMs = Date.now();
     const activeRemoteIds = new Set(participants.map((p) => p.userId).filter((id) => id !== userId));
 
-    for (const remoteId of [...missingPeerSinceRef.current.keys()]) {
+    for (const remoteId of new Set([
+      ...missingPeerSinceRef.current.keys(),
+      ...initialOfferRetryCountsRef.current.keys(),
+      ...failedInitialOffersRef.current,
+    ])) {
       if (!activeRemoteIds.has(remoteId)) {
+        initialOfferRetryControllerRef.current?.clearPeer(remoteId);
         missingPeerSinceRef.current.delete(remoteId);
       }
     }
 
     for (const remoteId of activeRemoteIds) {
-      const peer = peerConnections.current.get(remoteId);
-      if (peer && peer.connectionState !== "closed") {
+      let peer = peerConnections.current.get(remoteId);
+      if (peer?.connectionState === "closed") {
+        closePeerConnection(remoteId);
+        peer = undefined;
+      }
+      if (peer && (peer.connectionState === "connected" || peer.remoteDescription)) {
+        initialOfferRetryControllerRef.current?.clearPeer(remoteId);
         missingPeerSinceRef.current.delete(remoteId);
         continue;
       }
-      if (peer?.connectionState === "closed") {
-        closePeerConnection(remoteId);
+      if (failedInitialOffersRef.current.has(remoteId)) continue;
+      if (!peer) {
+        peer = getPeer(remoteId, true);
       }
-      const missingSinceMs = missingPeerSinceRef.current.get(remoteId) ?? nowMs;
-      missingPeerSinceRef.current.set(remoteId, missingSinceMs);
-      if (shouldReconcileMissingPeer({ localUserId: userId, remoteUserId: remoteId, missingSinceMs, nowMs })) {
-        missingPeerSinceRef.current.set(remoteId, nowMs);
-        const recoveredPeer = getPeer(remoteId, true);
-        void createAndSendOffer(recoveredPeer, (description) => postSignal(remoteId, "OFFER", description));
+      if (!isInitialNegotiationUnstarted(peer)) {
+        missingPeerSinceRef.current.delete(remoteId);
+        continue;
       }
+      if (!missingPeerSinceRef.current.has(remoteId)) missingPeerSinceRef.current.set(remoteId, nowMs);
+      initialOfferRetryControllerRef.current?.schedule(remoteId, peer, userId);
     }
   };
 
@@ -1148,7 +1518,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       if (callProviderRef.current === "p2p") {
         // Close stale peer connections before remote participants' fresh offers arrive
         // so glares cannot stall recovery, while preserving active local camera/mic tracks.
-        [...peerConnections.current.keys()].forEach(closePeerConnection);
+        [...peerConnections.current.keys()].forEach((remoteUserId) => closePeerConnection(remoteUserId));
       }
       resetSignalCursor(response.data.signalCursor ?? 0);
       meetingRef.current = response.data;
@@ -1225,7 +1595,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       if (effectiveState === "closed") {
         closePeerConnection(remoteUserId);
         const freshPeer = getPeer(remoteUserId, true);
-        void createAndSendOffer(freshPeer, (description) => postSignal(remoteUserId, "OFFER", description));
+          void sendPeerOffer(freshPeer, remoteUserId);
       } else if (
         (reason === "online" || reason === "network-change" || effectiveState === "failed") &&
         (effectiveState === "disconnected" || effectiveState === "failed")
@@ -1587,11 +1957,13 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     displayStreamRef.current?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
     displayStreamRef.current = null;
     stopMediaStream(localStreamRef.current);
-    [...peerConnections.current.keys()].forEach(closePeerConnection);
+    [...peerConnections.current.keys()].forEach((remoteUserId) => closePeerConnection(remoteUserId));
     peerConnections.current.clear();
     dataChannels.current.clear();
     incomingFiles.current.clear();
+    initialOfferRetryControllerRef.current?.clearAll();
     peerRecoveryRef.current?.clearAll();
+    negotiationResetControllerRef.current?.clearAll();
     missingPeerSinceRef.current.clear();
     remoteTrackAbortControllers.current.forEach((controller) => controller.abort());
     remoteTrackAbortControllers.current.clear();
@@ -1615,16 +1987,18 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     unloadDispatchedRef.current = notify;
     pendingMediaRecoveryRef.current = { camera: false, mic: false };
     missingPeerSinceRef.current.clear();
+    initialOfferRetryControllerRef.current?.clearAll();
     remoteTrackAbortControllers.current.forEach((controller) => controller.abort());
     remoteTrackAbortControllers.current.clear();
     peerRecoveryRef.current?.clearAll();
+    negotiationResetControllerRef.current?.clearAll();
     closeWebSocket(socketRef.current);
     setWsConnected(false);
     if (linkCopiedTimer.current !== null) { window.clearTimeout(linkCopiedTimer.current); linkCopiedTimer.current = null; }
     const displayStream = displayStreamRef.current;
     displayStreamRef.current = null;
     setSharing(false);
-    [...peerConnections.current.keys()].forEach(closePeerConnection); peerConnections.current.clear();
+    [...peerConnections.current.keys()].forEach((remoteUserId) => closePeerConnection(remoteUserId)); peerConnections.current.clear();
     displayStream?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
     dataChannels.current.clear(); incomingFiles.current.clear();
     incomingCleanupTimers.current.forEach((timer) => window.clearTimeout(timer)); incomingCleanupTimers.current.clear();
