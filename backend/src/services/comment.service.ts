@@ -4,7 +4,12 @@ import { detectLanguage, isScriptMismatch } from "./language-detector.service.js
 import { CommentCaptchaStorageError, verifyCommentCaptchaChallenge } from "./comment-captcha.service.js";
 import { isWellFormedBcp47Tag } from "./comment-language.js";
 import { areDuplicateOrNearDuplicateComments, inspectCommentContent } from "./commentSafety.js";
-import { getActiveProviderIdentity, isSupportedTranslationLanguage, translateCommentText } from "./translation.service.js";
+import {
+  getActiveProviderIdentity,
+  isSupportedTranslationLanguage,
+  translateCommentText,
+  type TranslationResult,
+} from "./translation.service.js";
 import {
   processNotificationOutbox,
   recordNotificationOutboxEvents,
@@ -15,6 +20,33 @@ export class CommentAccessError extends Error {
     super(message);
     this.name = "CommentAccessError";
   }
+}
+
+const pendingCommentTranslations = new Map<string, Promise<TranslationResult>>();
+
+async function findCommentThreadRoot(
+  tx: any,
+  commentId: string,
+): Promise<{ id: string; userId: string } | null> {
+  let currentId: string | null = commentId;
+  const visited = new Set<string>();
+
+  while (currentId) {
+    if (visited.has(currentId)) {
+      throw new CommentAccessError("This comment thread is invalid.", 409);
+    }
+    visited.add(currentId);
+
+    const current: { id: string; userId: string; parentId: string | null } | null = await tx.comment.findUnique({
+      where: { id: currentId },
+      select: { id: true, userId: true, parentId: true },
+    });
+    if (!current) return null;
+    if (!current.parentId) return { id: current.id, userId: current.userId };
+    currentId = current.parentId;
+  }
+
+  return null;
 }
 
 export async function isCommentModerator(userId: string): Promise<boolean> {
@@ -54,6 +86,7 @@ const commentSelection = {
   userId: true,
   lessonId: true,
   parentId: true,
+  revisionVersion: true,
   editedAt: true,
   deletedAt: true,
   createdAt: true,
@@ -79,25 +112,40 @@ function validateCommentContent(content: string): string {
   return normalized;
 }
 
-const MENTION_USERNAME_REGEX = /(?<![\p{L}\p{N}_])@([\p{L}\p{N}_]{2,32})/gu;
+const MENTION_USERNAME_REGEX = /(?<![\p{L}\p{N}_@-])@([\p{L}\p{N}_]{2,32})(?![\p{L}\p{N}_@-]|\.\p{L})/gu;
 
 export function extractMentionUsernames(content: string): string[] {
-  return [...new Set([...content.matchAll(MENTION_USERNAME_REGEX)].map((match) => match[1]))];
+  const seenLower = new Set<string>();
+  const usernames: string[] = [];
+  for (const match of content.matchAll(MENTION_USERNAME_REGEX)) {
+    const username = match[1];
+    const normalized = username.toLowerCase();
+    if (seenLower.has(normalized)) continue;
+    seenLower.add(normalized);
+    usernames.push(username);
+  }
+  return usernames;
 }
 
 async function findMentionedUsers(content: string, lessonId?: string) {
   const names = extractMentionUsernames(content);
-  return names.length
-    ? prisma.user.findMany({
-        where: {
-          username: { in: names, mode: "insensitive" },
-          ...(lessonId
-            ? { OR: [{ enrollments: { some: { course: { lessons: { some: { id: lessonId } } } } } }, { role: "ADMIN" }] }
-            : {}),
-        },
-        select: { id: true },
-      })
-    : [];
+  if (!names.length) return [];
+  const matched = await prisma.user.findMany({
+    where: {
+      username: { in: names, mode: "insensitive" },
+      ...(lessonId
+        ? { OR: [{ enrollments: { some: { course: { lessons: { some: { id: lessonId } } } } } }, { role: "ADMIN" }] }
+        : {}),
+    },
+    select: { id: true },
+  });
+  const uniqueById = new Map<string, { id: string }>();
+  for (const user of matched) {
+    if (user?.id && !uniqueById.has(user.id)) {
+      uniqueById.set(user.id, { id: user.id });
+    }
+  }
+  return [...uniqueById.values()];
 }
 
 export async function suggestMentionUsers(
@@ -115,41 +163,64 @@ export async function suggestMentionUsers(
     throw new CommentAccessError("Lesson not found.", 404);
   }
 
-  const cleanQuery = query.trim().replace(/^@/u, "");
+  const cleanQuery = query.normalize("NFKC").trim().replace(/^@/u, "").trim();
 
   const accessOr: Array<Record<string, unknown>> = [
     { enrollments: { some: { courseId: lesson.courseId } } },
     { role: "ADMIN" },
   ];
 
-  const whereConditions: Array<Record<string, unknown>> = [
+  const baseConditions: Array<Record<string, unknown>> = [
     { id: { not: userId } },
     { OR: accessOr },
   ];
 
-  if (cleanQuery) {
-    whereConditions.push({
-      OR: [
-        { username: { contains: cleanQuery, mode: "insensitive" } },
-        { name: { contains: cleanQuery, mode: "insensitive" } },
-      ],
+  const selection = {
+    id: true,
+    name: true,
+    username: true,
+    avatarUrl: true,
+    role: true,
+  } as const;
+  const searchTiers: Array<Record<string, unknown> | undefined> = cleanQuery
+    ? [
+        {
+          OR: [
+            { username: { equals: cleanQuery, mode: "insensitive" } },
+            { name: { equals: cleanQuery, mode: "insensitive" } },
+          ],
+        },
+        {
+          OR: [
+            { username: { startsWith: cleanQuery, mode: "insensitive" } },
+            { name: { startsWith: cleanQuery, mode: "insensitive" } },
+          ],
+        },
+        {
+          OR: [
+            { username: { contains: cleanQuery, mode: "insensitive" } },
+            { name: { contains: cleanQuery, mode: "insensitive" } },
+          ],
+        },
+      ]
+    : [undefined];
+  const usersById = new Map<string, { id: string; name: string; username: string; avatarUrl: string | null; role: string }>();
+
+  for (const searchTier of searchTiers) {
+    if (usersById.size >= limit) break;
+    const users = await prisma.user.findMany({
+      where: { AND: searchTier ? [...baseConditions, searchTier] : baseConditions },
+      select: selection,
+      take: limit,
+      orderBy: { username: "asc" },
     });
+    for (const user of users) {
+      if (user?.id && !usersById.has(user.id)) usersById.set(user.id, user);
+      if (usersById.size >= limit) break;
+    }
   }
 
-  const users = await prisma.user.findMany({
-    where: { AND: whereConditions },
-    select: {
-      id: true,
-      name: true,
-      username: true,
-      avatarUrl: true,
-      role: true,
-    },
-    take: limit,
-    orderBy: { username: "asc" },
-  });
-
-  return users.map((u) => ({
+  return [...usersById.values()].map((u) => ({
     id: u.id,
     name: u.name,
     username: u.username,
@@ -482,8 +553,8 @@ export async function createLessonComment(
       select: { id: true, parentId: true },
     });
     if (!parent) throw new CommentAccessError("Reply target not found for this lesson.", 404);
-    // Enforce 2-level discussion thread limit: replies to replies flatten to root
-    resolvedParentId = parent.parentId ?? parent.id;
+    // Enforce 2-level discussion thread limit by storing replies-to-replies under the root.
+    resolvedParentId = parent.id;
   }
 
   const mentionedUsers = await findMentionedUsers(normalized, lessonId);
@@ -513,6 +584,14 @@ export async function createLessonComment(
       ? (inspection.reviewReason || "Flagged for moderator review: detected personal insults or harassment")
       : (initialStatus === CommentStatus.APPROVED ? "Auto-approved: passed content safety filters" : "Submitted for moderation");
 
+    const parentComment = resolvedParentId
+      ? await findCommentThreadRoot(tx, resolvedParentId)
+      : null;
+    if (resolvedParentId && !parentComment) {
+      throw new CommentAccessError("Reply target not found for this lesson.", 404);
+    }
+    if (parentComment) resolvedParentId = parentComment.id;
+
     const comment = await tx.comment.create({
       data: {
         userId,
@@ -537,18 +616,12 @@ export async function createLessonComment(
       initialStatus === CommentStatus.APPROVED &&
       typeof (tx as { notificationOutbox?: { upsert?: unknown } }).notificationOutbox?.upsert === "function"
     ) {
-      const parentComment =
-        resolvedParentId && typeof (tx as { comment?: { findUnique?: unknown } }).comment?.findUnique === "function"
-          ? await tx.comment.findUnique({
-              where: { id: resolvedParentId },
-              select: { id: true, userId: true },
-            })
-          : null;
       await recordNotificationOutboxEvents(tx, {
         id: comment.id,
         userId: comment.userId,
         lessonId: comment.lessonId,
         parentId: comment.parentId,
+        status: initialStatus,
         mentions: mentionedUsers.map(({ id }) => ({ userId: id })),
         parent: parentComment,
       });
@@ -629,18 +702,15 @@ export async function editLessonComment(userId: string, commentId: string, conte
       editStatus === CommentStatus.APPROVED &&
       typeof (tx as { notificationOutbox?: { upsert?: unknown } }).notificationOutbox?.upsert === "function"
     ) {
-      const parentComment =
-        comment.parentId && typeof (tx as { comment?: { findUnique?: unknown } }).comment?.findUnique === "function"
-          ? await tx.comment.findUnique({
-              where: { id: comment.parentId },
-              select: { id: true, userId: true },
-            })
-          : null;
+      const parentComment = comment.parentId
+        ? await findCommentThreadRoot(tx, comment.parentId)
+        : null;
       await recordNotificationOutboxEvents(tx, {
         id: commentId,
         userId: comment.userId,
         lessonId: comment.lessonId,
         parentId: comment.parentId,
+        status: editStatus,
         mentions: mentionedUsers.map(({ id }) => ({ userId: id })),
         parent: parentComment,
       });
@@ -1041,7 +1111,10 @@ export async function moderateComment(
 
     // Durable Transactional Outbox: Record notification events within the same atomic transaction
     if (status === "APPROVED") {
-      await recordNotificationOutboxEvents(tx, existing);
+      const parentComment = existing.parentId
+        ? await findCommentThreadRoot(tx, existing.parentId)
+        : null;
+      await recordNotificationOutboxEvents(tx, { ...existing, parent: parentComment, status: nextStatus });
     }
 
     return tx.comment.findUniqueOrThrow({ where: { id: commentId }, select: commentSelection });
@@ -1101,56 +1174,97 @@ export async function getCommentTranslation(
       },
     },
   });
+  const cachedIsUsable = Boolean(cached && cached.expiresAt > new Date());
+  const detectedLanguageCache = !cachedIsUsable && comment.language === "und" &&
+      typeof prisma.commentTranslation.findFirst === "function"
+    ? await prisma.commentTranslation.findFirst({
+        where: {
+          commentId: comment.id,
+          revisionVersion: comment.revisionVersion,
+          sourceLanguage: { not: "und" },
+          targetLanguage,
+          provider: providerIdentity,
+        },
+      })
+    : null;
+  const usableCache = cachedIsUsable ? cached : detectedLanguageCache;
 
-  if (cached && cached.expiresAt > new Date()) {
+  if (usableCache && usableCache.expiresAt > new Date()) {
     return {
-      translatedText: cached.translatedText,
-      sourceLanguage: cached.sourceLanguage,
-      targetLanguage: cached.targetLanguage,
+      translatedText: usableCache.translatedText,
+      sourceLanguage: comment.language,
+      targetLanguage: usableCache.targetLanguage,
+      ...(comment.language === "und" && usableCache.sourceLanguage !== "und"
+        ? { detectedLanguage: usableCache.sourceLanguage }
+        : {}),
       fromCache: true,
     };
   }
 
-  const result = await translateCommentText(comment.content, targetLanguage, comment.language);
+  const requestKey = JSON.stringify([
+    comment.id,
+    comment.revisionVersion,
+    comment.language,
+    targetLanguage,
+    providerIdentity,
+  ]);
+  let translationRequest = pendingCommentTranslations.get(requestKey);
+  if (!translationRequest) {
+    const pending = Promise.resolve().then(async () => {
+      const result = await translateCommentText(comment.content, targetLanguage, comment.language);
+      const detectedLanguage = result.detectedLanguage?.trim();
+      const cacheSourceLanguage = comment.language === "und" && detectedLanguage && detectedLanguage.length <= 35
+        ? detectedLanguage
+        : comment.language;
 
-  // Persist successful translation in database cache with configurable TTL (default 30 days)
-  const ttlDays = Math.max(1, Number(process.env.TRANSLATION_CACHE_TTL_DAYS) || 30);
-  const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60_000);
-
-  try {
-    await prisma.commentTranslation.upsert({
-      where: {
-        commentId_revisionVersion_sourceLanguage_targetLanguage_provider: {
-          commentId: comment.id,
-          revisionVersion: comment.revisionVersion,
-          sourceLanguage: comment.language,
-          targetLanguage: result.targetLanguage,
-          provider: providerIdentity,
-        },
-      },
-      create: {
-        commentId: comment.id,
-        revisionVersion: comment.revisionVersion,
-        sourceLanguage: comment.language,
-        targetLanguage: result.targetLanguage,
-        translatedText: result.translatedText,
-        provider: providerIdentity,
-        expiresAt,
-      },
-      update: {
-        translatedText: result.translatedText,
-        sourceLanguage: comment.language,
-        provider: providerIdentity,
-        expiresAt,
-      },
+      // Persist successful translations only. A provider error leaves no cache entry.
+      const ttlDays = Math.max(1, Number(process.env.TRANSLATION_CACHE_TTL_DAYS) || 30);
+      const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60_000);
+      try {
+        await prisma.commentTranslation.upsert({
+          where: {
+            commentId_revisionVersion_sourceLanguage_targetLanguage_provider: {
+              commentId: comment.id,
+              revisionVersion: comment.revisionVersion,
+              sourceLanguage: cacheSourceLanguage,
+              targetLanguage: result.targetLanguage,
+              provider: providerIdentity,
+            },
+          },
+          create: {
+            commentId: comment.id,
+            revisionVersion: comment.revisionVersion,
+            sourceLanguage: cacheSourceLanguage,
+            targetLanguage: result.targetLanguage,
+            translatedText: result.translatedText,
+            provider: providerIdentity,
+            expiresAt,
+          },
+          update: {
+            translatedText: result.translatedText,
+            sourceLanguage: cacheSourceLanguage,
+            provider: providerIdentity,
+            expiresAt,
+          },
+        });
+      } catch (error) {
+        console.error("Failed to persist translation cache:", error);
+      }
+      return result;
+    }).finally(() => {
+      if (pendingCommentTranslations.get(requestKey) === pending) {
+        pendingCommentTranslations.delete(requestKey);
+      }
     });
-  } catch (error) {
-    console.error("Failed to persist translation cache:", error);
+    pendingCommentTranslations.set(requestKey, pending);
+    translationRequest = pending;
   }
 
+  const result = await translationRequest;
   return {
     translatedText: result.translatedText,
     sourceLanguage: comment.language,
     targetLanguage: result.targetLanguage,
+    ...(result.detectedLanguage ? { detectedLanguage: result.detectedLanguage } : {}),
   };
 }

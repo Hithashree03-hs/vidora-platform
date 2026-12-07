@@ -21,16 +21,18 @@ export async function recordNotificationOutboxEvents(
   tx: any,
   comment: CommentWithRelations,
 ): Promise<void> {
-  if (comment.deletedAt) {
+  if (comment.deletedAt || (comment.status && comment.status !== "APPROVED")) {
     return;
   }
 
-  // 1. Record Mention Outbox Events (excluding self-mentions)
+  // 1. Record Mention Outbox Events (excluding self-mentions and duplicates)
   if (comment.mentions && comment.mentions.length > 0) {
+    const seenMentionUserIds = new Set<string>();
     for (const mention of comment.mentions) {
-      if (mention.userId === comment.userId) {
-        continue; // Exclude self-mentions
+      if (!mention?.userId || mention.userId === comment.userId || seenMentionUserIds.has(mention.userId)) {
+        continue; // Exclude self-mentions and duplicate user mentions
       }
+      seenMentionUserIds.add(mention.userId);
 
       const idempotencyKey = `mention:${mention.userId}:${comment.id}`;
       await tx.notificationOutbox.upsert({
@@ -180,9 +182,9 @@ export async function processNotificationOutbox(
   const pendingJobs = await prisma.notificationOutbox.findMany({
     where: {
       OR: [
-        // Standard pending or retriable failed jobs ready for execution
+        // Standard pending jobs ready for execution (do not retry terminal FAILED jobs)
         {
-          status: { in: [NotificationJobStatus.PENDING, NotificationJobStatus.FAILED] },
+          status: NotificationJobStatus.PENDING,
           nextRunAt: { lte: now },
         },
         // Stale processing jobs whose lease expired without heartbeat/renewal (worker crashed or terminated)
@@ -387,7 +389,7 @@ export interface NotificationFeedItem {
   commentId: string | null;
   comment: string;
   commentCreatedAt: Date;
-  lesson: { id: string; title: string } | null;
+  lesson: { id: string; title: string; course?: { id: string; title: string } | null } | null;
   author: { id: string; name: string; username: string; avatarUrl: string | null };
   parentCommentId?: string | null;
 }
@@ -416,7 +418,7 @@ export async function listUserNotifications(
   const [rawItems, totalUnread] = await Promise.all([
     prisma.notification.findMany({
       where: whereClause,
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: limit + 1,
       ...(options.cursor
         ? {
@@ -437,12 +439,20 @@ export async function listUserNotifications(
             content: true,
             createdAt: true,
             parentId: true,
+            status: true,
+            deletedAt: true,
           },
         },
         lesson: {
           select: {
             id: true,
             title: true,
+            course: {
+              select: {
+                id: true,
+                title: true,
+              },
+            },
           },
         },
         actor: {
@@ -463,21 +473,52 @@ export async function listUserNotifications(
   const hasMore = rawItems.length > limit;
   const pageItems = hasMore ? rawItems.slice(0, limit) : rawItems;
 
-  const items: NotificationFeedItem[] = pageItems.map((n) => ({
-    id: n.id,
-    type: n.type,
-    isRead: n.isRead,
-    readAt: n.readAt,
-    createdAt: n.createdAt,
-    commentId: n.commentId,
-    comment: n.comment?.content ?? "[comment deleted]",
-    commentCreatedAt: n.comment?.createdAt ?? n.createdAt,
-    lesson: n.lesson ? { id: n.lesson.id, title: n.lesson.title } : null,
-    author: n.actor
-      ? { id: n.actor.id, name: n.actor.name, username: n.actor.username, avatarUrl: n.actor.avatarUrl }
-      : { id: "unknown", name: "Former User", username: "deleted", avatarUrl: null },
-    parentCommentId: n.comment?.parentId ?? null,
-  }));
+  const items: NotificationFeedItem[] = pageItems.map((n) => {
+    const commentState = n.comment as {
+      id?: string;
+      content?: string;
+      createdAt?: Date;
+      parentId?: string | null;
+      status?: string;
+      deletedAt?: Date | null;
+    } | null;
+    let displayContent = "[comment deleted]";
+    if (commentState) {
+      if (commentState.deletedAt) {
+        displayContent = commentState.content === "[hidden by moderation]"
+          ? "[hidden by moderation]"
+          : "[comment deleted]";
+      } else if (commentState.status === "REJECTED") {
+        displayContent = "[removed by moderation]";
+      } else if (commentState.status === "PENDING") {
+        displayContent = "[updated comment awaiting review]";
+      } else {
+        displayContent = commentState.content ?? "[comment deleted]";
+      }
+    }
+
+    return {
+      id: n.id,
+      type: n.type,
+      isRead: n.isRead,
+      readAt: n.readAt,
+      createdAt: n.createdAt,
+      commentId: n.commentId,
+      comment: displayContent,
+      commentCreatedAt: n.comment?.createdAt ?? n.createdAt,
+      lesson: n.lesson
+        ? {
+            id: n.lesson.id,
+            title: n.lesson.title,
+            ...(n.lesson.course ? { course: { id: n.lesson.course.id, title: n.lesson.course.title } } : {}),
+          }
+        : null,
+      author: n.actor
+        ? { id: n.actor.id, name: n.actor.name, username: n.actor.username, avatarUrl: n.actor.avatarUrl }
+        : { id: "unknown", name: "Former User", username: "deleted", avatarUrl: null },
+      parentCommentId: n.comment?.parentId ?? null,
+    };
+  });
 
   const nextCursor = hasMore && items.length > 0 ? items[items.length - 1].id : null;
 
@@ -540,7 +581,7 @@ export async function listMentionNotifications(userId: string) {
           deletedAt: null,
         },
       },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: 25,
       select: {
         id: true,
@@ -550,7 +591,13 @@ export async function listMentionNotifications(userId: string) {
             id: true,
             content: true,
             createdAt: true,
-            lesson: { select: { id: true, title: true } },
+            lesson: {
+              select: {
+                id: true,
+                title: true,
+                course: { select: { id: true, title: true } },
+              },
+            },
             user: { select: { id: true, name: true, username: true } },
           },
         },
@@ -578,25 +625,35 @@ export async function listReplyNotifications(userId: string) {
     const replies = await prisma.comment.findMany({
       where: {
         parent: {
-          userId,
+          OR: [
+            { userId },
+            { parent: { userId } },
+          ],
         },
         userId: { not: userId },
         lessonId: { not: null },
         status: "APPROVED",
         deletedAt: null,
       },
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: 25,
       select: {
         id: true,
         content: true,
         createdAt: true,
-        lesson: { select: { id: true, title: true } },
+        lesson: {
+          select: {
+            id: true,
+            title: true,
+            course: { select: { id: true, title: true } },
+          },
+        },
         user: { select: { id: true, name: true, username: true } },
         parent: {
           select: {
             id: true,
             content: true,
+            parent: { select: { id: true } },
           },
         },
       },
@@ -611,7 +668,7 @@ export async function listReplyNotifications(userId: string) {
       commentCreatedAt: reply.createdAt,
       lesson: reply.lesson,
       author: reply.user,
-      parentCommentId: reply.parent?.id,
+      parentCommentId: reply.parent?.parent?.id ?? reply.parent?.id,
     }));
   }
 
@@ -638,14 +695,10 @@ export async function listAllUserNotifications(userId: string) {
 
   const map = new Map<string, any>();
   for (const r of replies) {
-    if (r.commentId) {
-      map.set(r.commentId, r);
-    }
+    map.set(`REPLY:${r.commentId ?? r.id}`, r);
   }
   for (const m of mentions) {
-    if (m.commentId) {
-      map.set(m.commentId, m);
-    }
+    map.set(`MENTION:${m.commentId ?? m.id}`, m);
   }
 
   const all = Array.from(map.values());

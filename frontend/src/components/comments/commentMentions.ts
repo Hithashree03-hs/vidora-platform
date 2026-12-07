@@ -8,8 +8,11 @@ export type CommentMentionEntry =
   | { user?: CommentMentionUser | null }
   | { id?: string; username?: string; name?: string };
 
-const MENTION_TYPING_REGEX = /(?<![\p{L}\p{N}_])@([\p{L}\p{N}_]{0,32})$/u;
-const MENTION_TOKEN_REGEX = /(?<![\p{L}\p{N}_])@([\p{L}\p{N}_]{2,32})/gu;
+// Suggestions search display names as well as usernames, so keep spaces and
+// punctuation in the in-progress query. The selected suggestion still inserts
+// its registered username, which is the token format resolved by the backend.
+const MENTION_TYPING_REGEX = /(?<![\p{L}\p{N}_])@([^@\r\n]{0,80})$/u;
+const MENTION_TOKEN_REGEX = /(?<![\p{L}\p{N}_@-])@([\p{L}\p{N}_]{2,32})(?![\p{L}\p{N}_@-]|\.\p{L})/gu;
 
 export function extractMentionQueryAtCursor(text: string, cursorPos: number): string | null {
   const safeCursor = Math.max(0, Math.min(cursorPos, text.length));

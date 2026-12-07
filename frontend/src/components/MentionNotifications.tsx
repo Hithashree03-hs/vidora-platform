@@ -1,7 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "../services/api";
 
-type NotificationItem = {
+export const NOTIFICATION_REFRESH_EVENT = "vidora:notifications-refresh";
+
+export function dispatchNotificationRefresh(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(NOTIFICATION_REFRESH_EVENT));
+  }
+}
+
+export function isCurrentNotificationRequest(requestVersion: number, latestVersion: number): boolean {
+  return requestVersion === latestVersion;
+}
+
+export type NotificationItem = {
   id: string;
   type?: "MENTION" | "REPLY";
   isRead?: boolean;
@@ -10,8 +22,22 @@ type NotificationItem = {
   commentId: string | null;
   comment: string;
   commentCreatedAt?: string;
-  lesson: { id: string; title: string } | null;
+  lesson: {
+    id: string;
+    title: string;
+    course?: { id: string; title: string } | null;
+  } | null;
   author: { id: string; name: string; username: string; avatarUrl?: string | null };
+  parentCommentId?: string | null;
+  /** Marks relation-backed compatibility rows; never returned by the persisted feed. */
+  isLegacy?: boolean;
+};
+
+export type NotificationNavigationTarget = {
+  notificationId: string;
+  courseId?: string | null;
+  lessonId: string;
+  commentId: string | null;
   parentCommentId?: string | null;
 };
 
@@ -22,7 +48,74 @@ type NotificationsResponse = {
   totalUnread?: number;
 };
 
-export default function MentionNotifications({ token }: { token?: string }) {
+export function normalizeLegacyNotifications(
+  filter: "ALL" | "MENTION" | "REPLY",
+  repliesData: NotificationItem[] = [],
+  mentionsData: NotificationItem[] = [],
+): NotificationItem[] {
+  const taggedReplies = repliesData.map((item) => ({
+    ...item,
+    type: "REPLY" as const,
+    isLegacy: true,
+    // Legacy relation rows have no read state; show them as historical/read so
+    // they cannot inflate the persisted unread count.
+    isRead: item.isRead ?? true,
+    readAt: item.readAt ?? item.createdAt,
+  }));
+  const taggedMentions = mentionsData.map((item) => ({
+    ...item,
+    type: "MENTION" as const,
+    isLegacy: true,
+    isRead: item.isRead ?? true,
+    readAt: item.readAt ?? item.createdAt,
+  }));
+  if (filter === "REPLY") return taggedReplies;
+  if (filter === "MENTION") return taggedMentions;
+
+  const deduped = new Map<string, NotificationItem>();
+  for (const item of [...taggedReplies, ...taggedMentions]) {
+    deduped.set(`${item.type}:${item.commentId ?? item.id}`, item);
+  }
+  return [...deduped.values()].sort(
+    (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
+  );
+}
+
+export function mergeNotificationItems(
+  persistedItems: NotificationItem[],
+  legacyItems: NotificationItem[],
+): NotificationItem[] {
+  const byEvent = new Map<string, NotificationItem>();
+  const eventKey = (item: NotificationItem) => `${item.type ?? ""}:${item.commentId ?? item.id}`;
+
+  for (const item of legacyItems) byEvent.set(eventKey(item), { ...item, isLegacy: true });
+  // Persisted rows carry the authoritative read state and idempotent ID.
+  for (const item of persistedItems) byEvent.set(eventKey(item), { ...item, isLegacy: false });
+
+  return [...byEvent.values()].sort(
+    (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
+  );
+}
+
+export function formatNotificationContextText(item: Pick<NotificationItem, "type" | "parentCommentId">): string {
+  if (item.type === "REPLY") {
+    return item.parentCommentId ? "replied in a comment thread:" : "replied to your comment:";
+  }
+  return item.parentCommentId ? "mentioned you in a reply:" : "mentioned you in a comment:";
+}
+
+export function formatNotificationLocationLabel(lesson: NotificationItem["lesson"]): string {
+  if (!lesson) return "";
+  return lesson.course?.title ? `${lesson.course.title} · ${lesson.title}` : lesson.title;
+}
+
+export default function MentionNotifications({
+  token,
+  onNavigate,
+}: {
+  token?: string;
+  onNavigate?: (target: NotificationNavigationTarget) => Promise<void> | void;
+}) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -32,14 +125,19 @@ export default function MentionNotifications({ token }: { token?: string }) {
   const [hasMore, setHasMore] = useState(false);
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [filter, setFilter] = useState<"ALL" | "MENTION" | "REPLY">("ALL");
+  const requestVersionRef = useRef(0);
+  const unreadCountRequestVersionRef = useRef(0);
 
   // Fetch initial unread count
   const refreshUnreadCount = useCallback(async () => {
     if (!token) return;
+    const requestVersion = ++unreadCountRequestVersionRef.current;
     try {
       const response = (await apiFetch("/notifications/unread-count", token)) as { count?: number; data?: { unreadCount: number } };
       const count = typeof response.count === "number" ? response.count : response.data?.unreadCount ?? 0;
-      setUnreadCount(count);
+      if (isCurrentNotificationRequest(requestVersion, unreadCountRequestVersionRef.current)) {
+        setUnreadCount(count);
+      }
     } catch {
       // Non-critical, ignore
     }
@@ -48,6 +146,7 @@ export default function MentionNotifications({ token }: { token?: string }) {
   const loadNotifications = useCallback(
     async (reset = true, cursorToUse?: string, silent = false) => {
       if (!token) return;
+      const requestVersion = ++requestVersionRef.current;
       if (reset) {
         if (!silent) setLoading(true);
       } else {
@@ -62,34 +161,56 @@ export default function MentionNotifications({ token }: { token?: string }) {
         });
 
         let response: NotificationsResponse;
+        let primaryError: unknown;
         try {
           response = (await apiFetch(`/notifications?${queryParams.toString()}`, token)) as NotificationsResponse;
-        } catch {
-          // Backward-compatible fallback to legacy endpoints
-          const legacyPath = filter === "REPLY" ? "/notifications/replies" : "/notifications/mentions";
-          const legacyData = (await apiFetch(legacyPath, token)) as { data: NotificationItem[] };
+        } catch (cause) {
+          if (cursorToUse) throw cause;
+          primaryError = cause;
+          response = { data: [], hasMore: false, nextCursor: null };
+        }
+
+        // The comment relation feeds cover approved events created before the
+        // persisted notification outbox existed. Merge them even when the new
+        // endpoint succeeds with an empty or partial feed.
+        if (!cursorToUse) {
+          const [repliesRes, mentionsRes] = await Promise.allSettled([
+            filter === "MENTION"
+              ? Promise.resolve({ data: [] as NotificationItem[] })
+              : apiFetch("/notifications/replies", token) as Promise<{ data?: NotificationItem[] }>,
+            filter === "REPLY"
+              ? Promise.resolve({ data: [] as NotificationItem[] })
+              : apiFetch("/notifications/mentions", token) as Promise<{ data?: NotificationItem[] }>,
+          ]);
+          const replies = repliesRes.status === "fulfilled" ? repliesRes.value.data ?? [] : [];
+          const mentions = mentionsRes.status === "fulfilled" ? mentionsRes.value.data ?? [] : [];
+          const legacyItems = normalizeLegacyNotifications(filter, replies, mentions);
+          if (primaryError && legacyItems.length === 0) throw primaryError;
           response = {
-            data: legacyData.data ?? [],
-            hasMore: false,
-            nextCursor: null,
+            ...response,
+            data: mergeNotificationItems(response.data ?? [], legacyItems),
           };
         }
+
+        if (requestVersion !== requestVersionRef.current) return;
 
         const newItems = response.data ?? [];
         if (reset) {
           setItems(newItems);
         } else {
-          setItems((prev) => [...prev, ...newItems]);
+          setItems((prev) => mergeNotificationItems(
+            [...prev.filter((entry) => !entry.isLegacy), ...newItems.filter((entry) => !entry.isLegacy)],
+            [...prev.filter((entry) => entry.isLegacy), ...newItems.filter((entry) => entry.isLegacy)],
+          ));
         }
         setNextCursor(response.nextCursor ?? null);
         setHasMore(Boolean(response.hasMore));
-        if (typeof response.totalUnread === "number") {
-          setUnreadCount(response.totalUnread);
-        }
       } catch (cause) {
-        if (!silent) setError(cause instanceof Error ? cause.message : "Unable to load notifications.");
+        if (requestVersion === requestVersionRef.current && !silent) {
+          setError(cause instanceof Error ? cause.message : "Unable to load notifications.");
+        }
       } finally {
-        if (!silent) {
+        if (requestVersion === requestVersionRef.current) {
           setLoading(false);
           setLoadingMore(false);
         }
@@ -100,6 +221,8 @@ export default function MentionNotifications({ token }: { token?: string }) {
 
   useEffect(() => {
     if (!token) {
+      requestVersionRef.current += 1;
+      unreadCountRequestVersionRef.current += 1;
       setItems([]);
       setUnreadCount(0);
       setNextCursor(null);
@@ -107,12 +230,28 @@ export default function MentionNotifications({ token }: { token?: string }) {
       return;
     }
 
-    void refreshUnreadCount();
-    const timer = window.setInterval(() => {
+    const syncNotifications = () => {
       void refreshUnreadCount();
       if (open) void loadNotifications(true, undefined, true);
-    }, 30_000);
-    return () => window.clearInterval(timer);
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        syncNotifications();
+      }
+    };
+
+    void refreshUnreadCount();
+    const timer = window.setInterval(syncNotifications, 30_000);
+    window.addEventListener("focus", syncNotifications);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener(NOTIFICATION_REFRESH_EVENT, syncNotifications);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", syncNotifications);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener(NOTIFICATION_REFRESH_EVENT, syncNotifications);
+    };
   }, [loadNotifications, open, refreshUnreadCount, token]);
 
   const toggle = () => {
@@ -122,6 +261,9 @@ export default function MentionNotifications({ token }: { token?: string }) {
 
   useEffect(() => {
     if (open && token) {
+      setItems([]);
+      setNextCursor(null);
+      setHasMore(false);
       void loadNotifications(true);
     }
   }, [filter, loadNotifications, open, token]);
@@ -146,12 +288,16 @@ export default function MentionNotifications({ token }: { token?: string }) {
 
   const markOneAsRead = async (id: string) => {
     if (!token) return;
+    const wasUnread = items.some((item) => item.id === id && item.isRead === false);
     try {
       await apiFetch(`/notifications/${encodeURIComponent(id)}/read`, token, { method: "PATCH" });
       setItems((prev) =>
         prev.map((item) => (item.id === id ? { ...item, isRead: true, readAt: new Date().toISOString() } : item)),
       );
-      setUnreadCount((c) => Math.max(0, c - 1));
+      if (wasUnread) {
+        setUnreadCount((c) => Math.max(0, c - 1));
+      }
+      void refreshUnreadCount();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to mark notification as read.");
     }
@@ -165,8 +311,26 @@ export default function MentionNotifications({ token }: { token?: string }) {
         prev.map((item) => ({ ...item, isRead: true, readAt: new Date().toISOString() })),
       );
       setUnreadCount(0);
+      void refreshUnreadCount();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to mark all notifications as read.");
+    }
+  };
+
+  const handleOpenNotificationTarget = async (item: NotificationItem) => {
+    if (!item.lesson) return;
+    setOpen(false);
+    if (item.isRead === false) {
+      void markOneAsRead(item.id);
+    }
+    if (onNavigate) {
+      await onNavigate({
+        notificationId: item.id,
+        courseId: item.lesson.course?.id ?? null,
+        lessonId: item.lesson.id,
+        commentId: item.commentId,
+        parentCommentId: item.parentCommentId ?? null,
+      });
     }
   };
 
@@ -220,16 +384,19 @@ export default function MentionNotifications({ token }: { token?: string }) {
           }}
         >
           {/* Header */}
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, gap: 8 }}>
             <h3 style={{ margin: 0, fontSize: 16 }}>Notifications</h3>
-            {unreadCount > 0 && (
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <button
                 type="button"
-                onClick={() => void markAllAsRead()}
+                aria-label="Refresh notifications"
+                onClick={() => {
+                  void Promise.all([loadNotifications(true), refreshUnreadCount()]);
+                }}
                 style={{
                   background: "transparent",
                   border: "none",
-                  color: "var(--accent, #6366f1)",
+                  color: "var(--muted)",
                   fontSize: 12,
                   cursor: "pointer",
                   padding: "4px 8px",
@@ -237,17 +404,37 @@ export default function MentionNotifications({ token }: { token?: string }) {
                   fontWeight: 500,
                 }}
               >
-                Mark all read
+                ↻ Refresh
               </button>
-            )}
+              {unreadCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void markAllAsRead()}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    color: "var(--accent, #6366f1)",
+                    fontSize: 12,
+                    cursor: "pointer",
+                    padding: "4px 8px",
+                    borderRadius: 6,
+                    fontWeight: 500,
+                  }}
+                >
+                  Mark all read
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Filter Bar */}
-          <div style={{ display: "flex", gap: 6, marginBottom: 12, borderBottom: "1px solid var(--border)", paddingBottom: 8 }}>
+          <div role="tablist" aria-label="Notification filters" style={{ display: "flex", gap: 6, marginBottom: 12, borderBottom: "1px solid var(--border)", paddingBottom: 8 }}>
             {(["ALL", "REPLY", "MENTION"] as const).map((t) => (
               <button
                 key={t}
                 type="button"
+                role="tab"
+                aria-selected={filter === t}
                 style={{
                   padding: "4px 10px",
                   fontSize: 12,
@@ -269,14 +456,14 @@ export default function MentionNotifications({ token }: { token?: string }) {
           {loading && <p role="status" style={{ textAlign: "center", color: "var(--muted)", margin: "16px 0" }}>Loading notifications…</p>}
           {error && <p role="alert" style={{ color: "#ef4444", fontSize: 13 }}>{error}</p>}
           {!token && <p style={{ fontSize: 13 }}>Log in to view your notifications.</p>}
-          {token && !loading && items.length === 0 && (
+          {token && !loading && !error && items.length === 0 && (
             <div className="notifications-empty" role="status">
               <span className="notifications-empty-icon" aria-hidden="true">✦</span>
               <strong>{filter === "REPLY" ? "No reply notifications yet" : filter === "MENTION" ? "No mentions yet" : "You’re all caught up"}</strong>
               <p>{filter === "REPLY"
                 ? "Replies from other learners appear here after approval. Your own replies don’t create notifications."
                 : filter === "MENTION"
-                  ? "When another learner mentions you in a comment, it will appear here."
+                  ? "When another learner mentions you in an approved comment, it will appear here."
                   : "When another learner replies to your comment or mentions you, you’ll see it here."}</p>
             </div>
           )}
@@ -285,6 +472,7 @@ export default function MentionNotifications({ token }: { token?: string }) {
           <div style={{ display: "grid", gap: 8 }}>
             {items.map((item) => {
               const isUnread = item.isRead === false;
+              const locationLabel = formatNotificationLocationLabel(item.lesson);
               return (
                 <article
                   key={item.id}
@@ -342,21 +530,29 @@ export default function MentionNotifications({ token }: { token?: string }) {
 
                   <div style={{ marginTop: 4, fontSize: 13 }}>
                     <strong>{item.author.name}</strong> <small style={{ color: "var(--muted)" }}>@{item.author.username}</small>{" "}
-                    {item.type === "REPLY" ? "replied to your comment:" : "mentioned you:"}
+                    {formatNotificationContextText(item)}
                   </div>
 
                   <p style={{ margin: "4px 0", fontSize: 13, color: "var(--text)" }}>
                     {item.comment.length > 180 ? `${item.comment.slice(0, 180)}…` : item.comment}
                   </p>
 
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 6, fontSize: 11, color: "var(--muted)" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 6, fontSize: 11, color: "var(--muted)", gap: 8 }}>
                     {item.lesson ? (
                       <a
-                        href={`#lesson-${item.lesson.id}`}
+                        href={item.lesson.course?.id
+                          ? `/?course=${encodeURIComponent(item.lesson.course.id)}&lesson=${encodeURIComponent(item.lesson.id)}#comment-${encodeURIComponent(item.commentId ?? "")}`
+                          : `#lesson-${item.lesson.id}`}
+                        className="notification-nav-link"
                         style={{ color: "var(--accent, #6366f1)", textDecoration: "none", fontWeight: 500 }}
-                        onClick={() => setOpen(false)}
+                        onClick={(event) => {
+                          if (onNavigate && item.lesson?.course?.id) {
+                            event.preventDefault();
+                          }
+                          void handleOpenNotificationTarget(item);
+                        }}
                       >
-                        {item.lesson.title} →
+                        {locationLabel} →
                       </a>
                     ) : (
                       <span />

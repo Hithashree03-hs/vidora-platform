@@ -13,7 +13,8 @@ import AuthScreen from "./AuthScreen";
 import LessonComments from "./components/LessonComments";
 import DownloadHistory from "./components/DownloadHistory";
 import SubscriptionHistory from "./components/SubscriptionHistory";
-import MentionNotifications from "./components/MentionNotifications";
+import MentionNotifications, { type NotificationNavigationTarget } from "./components/MentionNotifications";
+import { buildNotificationTargetHref } from "./components/comments/notificationNavigation";
 import VideoPlayer from "./components/video/VideoPlayer";
 import YouTubePlayer from "./components/video/YouTubePlayer";
 import { isVerifiedMatchingYouTubeVideo } from "./components/video/youtube";
@@ -554,6 +555,56 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
       syncBrowserCourseRoute({ courseId: selectedCourse.id, lessonId: lesson?.id }, window.history, window.location);
       saveCourseRouteToStorage(window.sessionStorage, { courseId: selectedCourse.id, lessonId: lesson?.id });
     }
+  }
+
+  async function openNotificationTarget(target: NotificationNavigationTarget) {
+    if (!auth?.token || !target.courseId) return;
+
+    let course = selectedCourse?.id === target.courseId ? selectedCourse : null;
+    let enrolled = course ? isEnrolled : true;
+    if (!course) {
+      try {
+        const response = await apiFetch(`/courses/${encodeURIComponent(target.courseId)}/learning`, auth.token) as {
+          data?: { course?: Course };
+        };
+        course = response.data?.course ?? null;
+      } catch {
+        try {
+          const response = await fetch(`${API_BASE_URL}/courses`);
+          if (!response.ok) throw new Error("Course could not be loaded.");
+          const payload = await response.json() as { data?: Course[] };
+          course = payload.data?.find(({ id }) => id === target.courseId) ?? null;
+          enrolled = false;
+        } catch {
+          setCourseError("Unable to open this notification’s course. Refresh and try again.");
+          return;
+        }
+      }
+    }
+
+    if (!course) {
+      setCourseError("This notification’s course is no longer available.");
+      return;
+    }
+    const lesson = findLessonById(course.lessons, target.lessonId);
+    if (!lesson) {
+      setCourseError("This notification’s lesson is no longer available.");
+      return;
+    }
+
+    setSelectedCourse(course);
+    setIsEnrolled(enrolled);
+    setCurrentLesson(lesson);
+    setActive("Course Details");
+    setCourseError("");
+    saveCourseRouteToStorage(window.sessionStorage, { courseId: course.id, lessonId: lesson.id });
+
+    window.history.pushState({}, "", buildNotificationTargetHref({
+      courseId: course.id,
+      lessonId: lesson.id,
+      commentId: target.commentId,
+    }, window.location.href));
+    window.dispatchEvent(new Event("hashchange"));
   }
 
   function clearMeetingInviteUrlState() {
@@ -1365,7 +1416,7 @@ const setPreferredTheme = async (preference: ThemePreference): Promise<boolean> 
 
 
 
-            <MentionNotifications token={auth?.token} />
+            <MentionNotifications token={auth?.token} onNavigate={openNotificationTarget} />
 
             <div
 

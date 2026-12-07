@@ -24,5 +24,8 @@ export function getPreferredCommentLanguage(
   if (exact) return exact.code;
 
   const baseLanguage = normalized.split("-")[0];
-  return languages.find(({ code }) => code.toLowerCase() === baseLanguage)?.code ?? "en";
+  return languages.find(({ code }) => code.toLowerCase() === baseLanguage)?.code ??
+    languages.find(({ code }) => code.toLowerCase() === "en")?.code ??
+    languages[0]?.code ??
+    "en";
 }

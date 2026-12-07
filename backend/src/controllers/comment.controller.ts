@@ -98,8 +98,8 @@ export async function getCommentCaptchaChallenge(req: AuthenticatedRequest, res:
   }
 }
 
-export function getCommentTranslationLanguages(_req: AuthenticatedRequest, res: Response) {
-  res.json({ success: true, data: listSupportedTranslationLanguages() });
+export async function getCommentTranslationLanguages(req: AuthenticatedRequest, res: Response) {
+  res.json({ success: true, data: await listSupportedTranslationLanguages(String(req.query.refresh ?? "") === "true") });
 }
 
 const listQuerySchema = z.object({
@@ -353,7 +353,7 @@ export async function getCommentRevisionHistory(req: AuthenticatedRequest, res: 
 }
 
 const mentionQuerySchema = z.object({
-  q: z.string().trim().max(50).optional().default(""),
+  q: z.string().trim().max(80).optional().default(""),
   limit: z.coerce.number().int().min(1).max(20).optional().default(10),
 });
 
