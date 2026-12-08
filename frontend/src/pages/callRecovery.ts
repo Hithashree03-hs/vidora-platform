@@ -200,7 +200,11 @@ export async function createAndSendOffer(
   }
 }
 
-export type PeerOfferRequest = { remoteUserId: string; iceRestart: boolean };
+export type PeerOfferRequest = {
+  remoteUserId: string;
+  iceRestart: boolean;
+  waiters: Array<(sent: boolean) => void>;
+};
 
 /** Serializes per-peer offers and coalesces renegotiation requested mid-offer. */
 export function createPeerOfferCoordinator(
@@ -210,33 +214,139 @@ export function createPeerOfferCoordinator(
   const inFlight = new WeakSet<RTCPeerConnection>();
   const pending = new Map<RTCPeerConnection, PeerOfferRequest>();
 
+  const settleWaiters = (waiters: readonly ((sent: boolean) => void)[], sent: boolean) => {
+    for (const resolve of waiters) {
+      resolve(sent);
+    }
+  };
+
+  const execute = (
+    peer: RTCPeerConnection,
+    remoteUserId: string,
+    iceRestart: boolean,
+    waiters: Array<(sent: boolean) => void> = [],
+  ): Promise<boolean> => {
+    inFlight.add(peer);
+    let offerSucceeded = false;
+    return Promise.resolve()
+      .then(() => runOffer(peer, remoteUserId, iceRestart))
+      .then(
+        (sent) => {
+          offerSucceeded = Boolean(sent);
+          return offerSucceeded;
+        },
+        () => {
+          offerSucceeded = false;
+          return false;
+        },
+      )
+      .finally(() => {
+        inFlight.delete(peer);
+        settleWaiters(waiters, offerSucceeded);
+        flush(peer);
+      });
+  };
+
   const flush = (peer: RTCPeerConnection) => {
-    if (peer.connectionState === "closed" || peer.signalingState === "closed" || peer.signalingState !== "stable" || inFlight.has(peer) || !canFlush(peer)) return;
     const request = pending.get(peer);
     if (!request) return;
+    if (peer.connectionState === "closed" || peer.signalingState === "closed") {
+      pending.delete(peer);
+      settleWaiters(request.waiters, false);
+      return;
+    }
+    if (peer.signalingState !== "stable" || inFlight.has(peer) || !canFlush(peer)) return;
     pending.delete(peer);
-    void send(peer, request.remoteUserId, request.iceRestart);
+    void execute(peer, request.remoteUserId, request.iceRestart, request.waiters);
+  };
+
+  const enqueue = (
+    peer: RTCPeerConnection,
+    remoteUserId: string,
+    iceRestart: boolean,
+    waiter?: (sent: boolean) => void,
+  ) => {
+    const previous = pending.get(peer);
+    const waiters = previous?.waiters ?? [];
+    if (waiter) waiters.push(waiter);
+    pending.set(peer, {
+      remoteUserId,
+      iceRestart: iceRestart || Boolean(previous?.iceRestart),
+      waiters,
+    });
   };
 
   const send = (peer: RTCPeerConnection, remoteUserId: string, iceRestart = false): Promise<boolean> => {
     if (peer.connectionState === "closed" || peer.signalingState === "closed") return Promise.resolve(false);
     if (inFlight.has(peer) || peer.signalingState !== "stable" || !canFlush(peer)) {
-      const previous = pending.get(peer);
-      pending.set(peer, { remoteUserId, iceRestart: iceRestart || Boolean(previous?.iceRestart) });
+      enqueue(peer, remoteUserId, iceRestart);
       return Promise.resolve(true);
     }
-    inFlight.add(peer);
-    return runOffer(peer, remoteUserId, iceRestart).finally(() => {
-      inFlight.delete(peer);
-      flush(peer);
+    return execute(peer, remoteUserId, iceRestart);
+  };
+
+  const sendAndWait = (
+    peer: RTCPeerConnection,
+    remoteUserId: string,
+    iceRestart = false,
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    if (signal?.aborted || peer.connectionState === "closed" || peer.signalingState === "closed") {
+      return Promise.resolve(false);
+    }
+    if (!inFlight.has(peer) && peer.signalingState === "stable" && canFlush(peer)) {
+      if (!signal) {
+        return execute(peer, remoteUserId, iceRestart);
+      }
+      return new Promise<boolean>((resolve) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          resolve(false);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        void execute(peer, remoteUserId, iceRestart).then((sent) => {
+          signal.removeEventListener("abort", onAbort);
+          if (settled) return;
+          settled = true;
+          resolve(signal.aborted ? false : sent);
+        });
+      });
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const waiter = (sent: boolean) => {
+        signal?.removeEventListener("abort", onAbort);
+        if (settled) return;
+        settled = true;
+        resolve(sent);
+      };
+      const onAbort = () => {
+        const queued = pending.get(peer);
+        if (queued) {
+          const index = queued.waiters.indexOf(waiter);
+          if (index >= 0) queued.waiters.splice(index, 1);
+        }
+        waiter(false);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      enqueue(peer, remoteUserId, iceRestart, waiter);
     });
   };
 
   return {
     send,
+    sendAndWait,
     isInFlight: (peer: RTCPeerConnection) => inFlight.has(peer),
     flush,
-    clearPeer: (peer: RTCPeerConnection) => pending.delete(peer),
+    clearPeer: (peer: RTCPeerConnection) => {
+      const request = pending.get(peer);
+      pending.delete(peer);
+      if (request) {
+        settleWaiters(request.waiters, false);
+      }
+    },
   };
 }
 
@@ -849,6 +959,168 @@ export function createSerialTaskQueue() {
   };
 }
 
+export type P2PAudioPublishQueue = {
+  enqueue: <T>(task: () => Promise<T>) => Promise<T>;
+  isIdle: () => boolean;
+  waitForIdle: () => Promise<void>;
+};
+
+/** Strictly serializes P2P audio publish and rollback mutations without dropping in-flight ownership. */
+export function createP2PAudioPublishQueue(): P2PAudioPublishQueue {
+  let chain: Promise<void> = Promise.resolve();
+  let activeOrQueued = 0;
+  const decrement = () => {
+    activeOrQueued = Math.max(0, activeOrQueued - 1);
+  };
+  return {
+    enqueue<T>(task: () => Promise<T>): Promise<T> {
+      activeOrQueued += 1;
+      const run = chain.then(() => task());
+      chain = run.then(decrement, decrement);
+      return run;
+    },
+    isIdle(): boolean {
+      return activeOrQueued === 0;
+    },
+    async waitForIdle(): Promise<void> {
+      if (activeOrQueued === 0) return;
+      while (activeOrQueued > 0) {
+        await chain;
+      }
+    },
+  };
+}
+
+export type CallStatePatchPayload = {
+  muted: boolean;
+  cameraOff?: boolean;
+};
+
+export type CoalescingCallStateRequest<TResult = unknown> = {
+  roomId: string;
+  patch: CallStatePatchPayload;
+  opGen: number;
+  isReconcile?: boolean;
+  reconcileAttempts?: number;
+  onSuccess?: (result: TResult, meta: { stateGen: number; isLatest: boolean }) => void;
+  onError?: (cause: unknown, meta: { stateGen: number; isLatest: boolean }) => void;
+};
+
+export type CoalescingCallStateQueue<TResult = unknown> = {
+  enqueue: (request: CoalescingCallStateRequest<TResult>) => Promise<void>;
+  reset: () => void;
+  advanceGen: () => number;
+  getLatestGen: () => number;
+  hasPendingOrInFlightUnmute: () => boolean;
+  isBusy: () => boolean;
+};
+
+/**
+ * Single-flight, coalescing queue for local participant state PATCH requests.
+ * Guarantees at most one PATCH on the wire at a time and always applies the
+ * latest intended mute state after any earlier in-flight request settles.
+ */
+export function createCoalescingCallStateQueue<TResult = unknown>(
+  sendPatch: (roomId: string, patch: CallStatePatchPayload) => Promise<TResult>,
+  canSend: (roomId: string) => boolean = () => true,
+): CoalescingCallStateQueue<TResult> {
+  type InternalEntry = CoalescingCallStateRequest<TResult> & {
+    stateGen: number;
+    waiters: Array<() => void>;
+  };
+
+  let latestGen = 0;
+  let drainPromise: Promise<void> | null = null;
+  let activeEntry: InternalEntry | null = null;
+  let pendingEntry: InternalEntry | null = null;
+
+  const settleWaiters = (waiters: readonly (() => void)[]) => {
+    for (const resolve of waiters) {
+      resolve();
+    }
+  };
+
+  const startDrain = () => {
+    if (drainPromise) return;
+    drainPromise = (async () => {
+      try {
+        while (pendingEntry) {
+          const current = pendingEntry;
+          pendingEntry = null;
+          if (!canSend(current.roomId)) {
+            settleWaiters(current.waiters);
+            continue;
+          }
+          activeEntry = current;
+          try {
+            const result = await sendPatch(current.roomId, current.patch);
+            const isLatest = current.stateGen === latestGen && !pendingEntry;
+            current.onSuccess?.(result, { stateGen: current.stateGen, isLatest });
+          } catch (cause) {
+            const isLatest = current.stateGen === latestGen && !pendingEntry;
+            current.onError?.(cause, { stateGen: current.stateGen, isLatest });
+          } finally {
+            activeEntry = null;
+            settleWaiters(current.waiters);
+          }
+        }
+      } finally {
+        drainPromise = null;
+        if (pendingEntry) {
+          startDrain();
+        }
+      }
+    })();
+  };
+
+  return {
+    enqueue(request: CoalescingCallStateRequest<TResult>): Promise<void> {
+      latestGen += 1;
+      const stateGen = latestGen;
+      const waiters = pendingEntry && pendingEntry.roomId === request.roomId
+        ? pendingEntry.waiters
+        : [];
+      if (pendingEntry && pendingEntry.roomId !== request.roomId) {
+        settleWaiters(pendingEntry.waiters);
+      }
+      const mergedPatch: CallStatePatchPayload =
+        pendingEntry &&
+        pendingEntry.roomId === request.roomId &&
+        pendingEntry.patch.cameraOff !== undefined &&
+        request.patch.cameraOff === undefined
+          ? { muted: request.patch.muted, cameraOff: pendingEntry.patch.cameraOff }
+          : { ...request.patch };
+
+      return new Promise<void>((resolve) => {
+        waiters.push(resolve);
+        pendingEntry = {
+          ...request,
+          patch: mergedPatch,
+          stateGen,
+          waiters,
+        };
+        startDrain();
+      });
+    },
+    reset(): void {
+      latestGen += 1;
+      if (pendingEntry) {
+        const dropped = pendingEntry;
+        pendingEntry = null;
+        settleWaiters(dropped.waiters);
+      }
+    },
+    advanceGen(): number {
+      latestGen += 1;
+      return latestGen;
+    },
+    getLatestGen: () => latestGen,
+    hasPendingOrInFlightUnmute: () =>
+      activeEntry?.patch.muted === false || pendingEntry?.patch.muted === false,
+    isBusy: () => Boolean(activeEntry || pendingEntry),
+  };
+}
+
 /** Avoids treating mobile bfcache / app-switch suspensions as permanent call departures. */
 export function shouldDispatchUnloadLeave(event?: Pick<PageTransitionEvent, "persisted"> | Event): boolean {
   if (event && "persisted" in event && Boolean((event as PageTransitionEvent).persisted)) {
@@ -861,39 +1133,1267 @@ export function isTrackEnded(track: MediaStreamTrack | null | undefined): boolea
   return !track || track.readyState === "ended";
 }
 
+export const DEFAULT_P2P_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+};
+
+export class AudioOperationCancelledError extends Error {
+  constructor() {
+    super("Microphone operation was cancelled.");
+    this.name = "AbortError";
+  }
+}
+
+export type PeerTransceiverInspection = {
+  sender?: RTCRtpSender;
+  transceiver?: RTCRtpTransceiver;
+  isUnnegotiated: boolean;
+  needsDirectionUpgrade: boolean;
+};
+
+function isStoppedTransceiver(transceiver: RTCRtpTransceiver): boolean {
+  const legacyStopped = (transceiver as RTCRtpTransceiver & { stopped?: boolean }).stopped;
+  return Boolean(
+    legacyStopped ||
+    transceiver.direction === "stopped" ||
+    transceiver.currentDirection === "stopped",
+  );
+}
+
+function isSenderTransportClosed(sender: RTCRtpSender | null | undefined): boolean {
+  return sender?.transport?.state === "closed";
+}
+
+function isTransceiverOfKind(transceiver: RTCRtpTransceiver, kind: "audio" | "video"): boolean {
+  const explicitKind = (transceiver as RTCRtpTransceiver & { kind?: string }).kind;
+  return Boolean(
+    transceiver.sender &&
+    (
+      transceiver.sender.track?.kind === kind ||
+      transceiver.receiver?.track?.kind === kind ||
+      explicitKind === kind
+    ),
+  );
+}
+
+function getStoppedTransceiverSenders(peer: RTCPeerConnection): Set<RTCRtpSender> {
+  if (typeof peer.getTransceivers !== "function") return new Set();
+  const stopped = new Set<RTCRtpSender>();
+  for (const transceiver of peer.getTransceivers()) {
+    if (isStoppedTransceiver(transceiver) && transceiver.sender) {
+      stopped.add(transceiver.sender);
+    }
+  }
+  return stopped;
+}
+
+export function inspectPeerTransceiverByKind(
+  peer: RTCPeerConnection,
+  kind: "audio" | "video",
+): PeerTransceiverInspection {
+  const stoppedSenders = getStoppedTransceiverSenders(peer);
+  if (typeof peer.getTransceivers === "function") {
+    const transceivers = peer.getTransceivers().filter(
+      (item) => !isStoppedTransceiver(item) && isTransceiverOfKind(item, kind),
+    );
+    const negotiatedSending =
+      transceivers.find(
+        (item) =>
+          item.mid !== null &&
+          !isSenderTransportClosed(item.sender) &&
+          (item.direction === "sendrecv" || item.direction === "sendonly") &&
+          item.sender?.track?.kind === kind,
+      ) ??
+      transceivers.find(
+        (item) =>
+          item.mid !== null &&
+          (item.direction === "sendrecv" || item.direction === "sendonly") &&
+          item.sender?.track?.kind === kind,
+      );
+    if (negotiatedSending) {
+      return {
+        sender: negotiatedSending.sender,
+        transceiver: negotiatedSending,
+        isUnnegotiated: false,
+        needsDirectionUpgrade:
+          negotiatedSending.currentDirection === "recvonly" || negotiatedSending.currentDirection === "inactive",
+      };
+    }
+
+    // Prefer a sender already carrying an active track (including unnegotiated addTrack)
+    // over empty retired recvonly/inactive transceivers to prevent duplicate audio senders.
+    const senders = peer.getSenders?.() ?? [];
+    const activeTrackSender =
+      senders.find(
+        (item) =>
+          !stoppedSenders.has(item) &&
+          !isSenderTransportClosed(item) &&
+          item.track?.kind === kind &&
+          item.track.readyState === "live",
+      ) ??
+      senders.find(
+        (item) => !stoppedSenders.has(item) && !isSenderTransportClosed(item) && item.track?.kind === kind,
+      ) ??
+      senders.find(
+        (item) => !stoppedSenders.has(item) && item.track?.kind === kind,
+      );
+    if (activeTrackSender) {
+      const matchingTransceiver = transceivers.find((item) => item.sender === activeTrackSender);
+      const isUnnegotiated =
+        matchingTransceiver?.mid === null &&
+        Boolean(peer.remoteDescription || peer.currentLocalDescription || peer.localDescription);
+      return {
+        sender: activeTrackSender,
+        transceiver: matchingTransceiver,
+        isUnnegotiated,
+        needsDirectionUpgrade: Boolean(
+          matchingTransceiver &&
+          (
+            matchingTransceiver.direction === "recvonly" ||
+            matchingTransceiver.direction === "inactive" ||
+            matchingTransceiver.currentDirection === "recvonly" ||
+            matchingTransceiver.currentDirection === "inactive"
+          ),
+        ),
+      };
+    }
+
+    const negotiated =
+      transceivers.find((item) => item.mid !== null && !isSenderTransportClosed(item.sender)) ??
+      transceivers.find((item) => item.mid !== null);
+    if (negotiated) {
+      const dir = negotiated.direction;
+      const curDir = negotiated.currentDirection;
+      return {
+        sender: negotiated.sender,
+        transceiver: negotiated,
+        isUnnegotiated: false,
+        needsDirectionUpgrade:
+          dir === "recvonly" ||
+          dir === "inactive" ||
+          curDir === "recvonly" ||
+          curDir === "inactive",
+      };
+    }
+
+    const fallbackTransceiver =
+      transceivers.find((item) => !isSenderTransportClosed(item.sender)) ??
+      transceivers[0];
+    if (fallbackTransceiver) {
+      const dir = fallbackTransceiver.direction;
+      const curDir = fallbackTransceiver.currentDirection;
+      const isUnnegotiated =
+        fallbackTransceiver.mid === null &&
+        Boolean(peer.remoteDescription || peer.currentLocalDescription || peer.localDescription);
+      return {
+        sender: fallbackTransceiver.sender,
+        transceiver: fallbackTransceiver,
+        isUnnegotiated,
+        needsDirectionUpgrade:
+          dir === "recvonly" ||
+          dir === "inactive" ||
+          curDir === "recvonly" ||
+          curDir === "inactive",
+      };
+    }
+  }
+
+  const sender =
+    peer.getSenders?.().find(
+      (item) => !stoppedSenders.has(item) && !isSenderTransportClosed(item) && item.track?.kind === kind,
+    ) ??
+    peer.getSenders?.().find(
+      (item) => !stoppedSenders.has(item) && item.track?.kind === kind,
+    );
+  return {
+    sender,
+    transceiver: undefined,
+    isUnnegotiated: false,
+    needsDirectionUpgrade: false,
+  };
+}
+
 export function findRtpSenderByKind(
   peer: RTCPeerConnection,
   kind: "audio" | "video",
 ): RTCRtpSender | undefined {
-  const sender = peer.getSenders?.().find((item) => item.track?.kind === kind);
-  if (sender) return sender;
-  if (typeof peer.getTransceivers === "function") {
-    const transceiver = peer.getTransceivers().find(
-      (item) => item.sender && (item.sender.track?.kind === kind || item.receiver?.track?.kind === kind),
-    );
-    if (transceiver?.sender) return transceiver.sender;
+  return inspectPeerTransceiverByKind(peer, kind).sender;
+}
+
+export type OutgoingTrackPeerOutcomeStatus = "replaced" | "recovered" | "added" | "failed";
+
+export type OutgoingTrackPeerOutcome = {
+  peer: RTCPeerConnection;
+  sender: RTCRtpSender | null;
+  transceiver?: RTCRtpTransceiver;
+  previousSender?: RTCRtpSender | null;
+  previousTransceiver?: RTCRtpTransceiver;
+  status: OutgoingTrackPeerOutcomeStatus;
+  renegotiationRequired: boolean;
+  renegotiated: boolean;
+  alreadyAttached?: boolean;
+  attachedDuringAttempt?: "replaced" | "recovered" | "added";
+  attachedTrack?: MediaStreamTrack | null;
+  previousDirection?: RTCRtpTransceiverDirection;
+  hadDuplicateSender?: boolean;
+  error?: string;
+};
+
+export type ReplaceOutgoingTrackOptions = {
+  stream?: MediaStream | null;
+  signal?: AbortSignal;
+  recoverMissingOrFailedSenders?: boolean;
+  renegotiatePeer?: (peer: RTCPeerConnection, signal?: AbortSignal) => Promise<boolean>;
+};
+
+export type ReplaceOutgoingTrackResult = {
+  ok: boolean;
+  kind: "audio" | "video";
+  totalActivePeers: number;
+  replacedCount: number;
+  recoveredCount: number;
+  addedCount: number;
+  failedCount: number;
+  replacedSenders: RTCRtpSender[];
+  peersNeedingRenegotiation: RTCPeerConnection[];
+  failedPeers: RTCPeerConnection[];
+  outcomes: OutgoingTrackPeerOutcome[];
+  error?: string;
+};
+
+function verifySenderHasExpectedTrack(
+  sender: RTCRtpSender | null | undefined,
+  expectedTrack: MediaStreamTrack | null,
+  kind: "audio" | "video",
+): sender is RTCRtpSender {
+  if (!sender) return false;
+  if (expectedTrack === null) {
+    return sender.track === null;
   }
-  return undefined;
+  return (
+    !isSenderTransportClosed(sender) &&
+    sender.track === expectedTrack &&
+    sender.track.kind === kind &&
+    sender.track.readyState === "live"
+  );
+}
+
+export function countActiveSendingSendersByKind(peer: RTCPeerConnection, kind: "audio" | "video"): number {
+  const stoppedSenders = getStoppedTransceiverSenders(peer);
+  return (peer.getSenders?.() ?? []).filter(
+    (item) => !stoppedSenders.has(item) && item.track?.kind === kind,
+  ).length;
+}
+
+function findTransceiverForSender(peer: RTCPeerConnection, sender: RTCRtpSender): RTCRtpTransceiver | undefined {
+  if (typeof peer.getTransceivers !== "function") return undefined;
+  return peer.getTransceivers().find((item) => item.sender === sender);
+}
+
+function ensureSendDirectionOnTransceiver(
+  transceiver: RTCRtpTransceiver | undefined,
+): { needsRenegotiation: boolean; previousDirection?: RTCRtpTransceiverDirection } {
+  if (!transceiver || isStoppedTransceiver(transceiver)) return { needsRenegotiation: false };
+  let previousDirection: RTCRtpTransceiverDirection | undefined;
+  let upgraded = false;
+  if (transceiver.direction === "recvonly" || transceiver.direction === "inactive") {
+    previousDirection = transceiver.direction;
+    try {
+      transceiver.direction = "sendrecv";
+      upgraded = true;
+    } catch {
+      previousDirection = undefined;
+    }
+  }
+  const needsRenegotiation =
+    upgraded ||
+    transceiver.direction === "recvonly" ||
+    transceiver.direction === "inactive" ||
+    transceiver.currentDirection === "recvonly" ||
+    transceiver.currentDirection === "inactive";
+  return { needsRenegotiation, previousDirection };
+}
+
+function retireSenderViaRemoveTrack(
+  peer: RTCPeerConnection,
+  sender: RTCRtpSender,
+  transceiver: RTCRtpTransceiver | undefined,
+): boolean {
+  if (isSenderTransportClosed(sender) || typeof peer.removeTrack !== "function") {
+    return false;
+  }
+  try {
+    peer.removeTrack(sender);
+    const stillListed = peer.getSenders?.().includes(sender) ?? false;
+    const trackCleared = sender.track === null;
+    const transceiverDetached =
+      !transceiver ||
+      isStoppedTransceiver(transceiver) ||
+      transceiver.direction === "recvonly" ||
+      transceiver.direction === "inactive";
+    return !stillListed || (trackCleared && transceiverDetached);
+  } catch {
+    return false;
+  }
+}
+
+function stopSenderTransceiver(transceiver: RTCRtpTransceiver | undefined): boolean {
+  if (!transceiver) return false;
+  if (isStoppedTransceiver(transceiver)) return true;
+  if (typeof transceiver.stop !== "function") return false;
+  try {
+    transceiver.stop();
+  } catch {
+    return isStoppedTransceiver(transceiver);
+  }
+  return isStoppedTransceiver(transceiver);
+}
+
+function attachTrackViaAddOrTransceiver(
+  peer: RTCPeerConnection,
+  kind: "audio" | "video",
+  nextTrack: MediaStreamTrack,
+  stream?: MediaStream | null,
+): RTCRtpSender | undefined {
+  const attachStream = stream ?? (typeof MediaStream !== "undefined" ? new MediaStream([nextTrack]) : undefined);
+  let addedSender: RTCRtpSender | undefined;
+  if (typeof peer.addTrack === "function") {
+    addedSender = attachStream ? peer.addTrack(nextTrack, attachStream) : peer.addTrack(nextTrack);
+  } else if (typeof peer.addTransceiver === "function") {
+    const transceiver = peer.addTransceiver(kind, {
+      direction: "sendrecv",
+      ...(attachStream ? { streams: [attachStream] } : {}),
+    });
+    addedSender = transceiver?.sender;
+  }
+  return addedSender ?? findRtpSenderByKind(peer, kind);
+}
+
+function createTrackAttachStream(track: MediaStreamTrack, baseStream?: MediaStream | null): MediaStream | undefined {
+  if (baseStream) {
+    if (typeof baseStream.getTracks === "function" && baseStream.getTracks().includes(track)) {
+      return baseStream;
+    }
+    if (typeof MediaStream !== "undefined") {
+      const preserved = typeof baseStream.getTracks === "function"
+        ? baseStream.getTracks().filter((item) => item.kind !== track.kind && item.readyState !== "ended")
+        : [];
+      return new MediaStream([track, ...preserved]);
+    }
+    return baseStream;
+  }
+  return typeof MediaStream !== "undefined" ? new MediaStream([track]) : undefined;
 }
 
 export async function replaceOutgoingTrackByKind(
   peers: Iterable<RTCPeerConnection>,
   kind: "audio" | "video",
   nextTrack: MediaStreamTrack | null,
-): Promise<number> {
-  let replaced = 0;
+  options: ReplaceOutgoingTrackOptions = {},
+): Promise<ReplaceOutgoingTrackResult> {
+  const result: ReplaceOutgoingTrackResult = {
+    ok: false,
+    kind,
+    totalActivePeers: 0,
+    replacedCount: 0,
+    recoveredCount: 0,
+    addedCount: 0,
+    failedCount: 0,
+    replacedSenders: [],
+    peersNeedingRenegotiation: [],
+    failedPeers: [],
+    outcomes: [],
+  };
+
+  if (options.signal?.aborted) {
+    result.error = "Track replacement was cancelled.";
+    return result;
+  }
+
+  if (nextTrack !== null && (nextTrack.kind !== kind || nextTrack.readyState !== "live")) {
+    result.error = `Replacement ${kind} track is not live.`;
+    return result;
+  }
+
+  const activePeers: RTCPeerConnection[] = [];
   for (const peer of peers) {
     if (peer.signalingState === "closed" || peer.connectionState === "closed") continue;
-    const sender = findRtpSenderByKind(peer, kind);
-    if (!sender) continue;
+    activePeers.push(peer);
+  }
+  result.totalActivePeers = activePeers.length;
+
+  const recoverMissingOrFailed = options.recoverMissingOrFailedSenders ?? true;
+  const attachStream = nextTrack ? createTrackAttachStream(nextTrack, options.stream) : undefined;
+
+  const recordPeerAttachmentAttempt = async (
+    peer: RTCPeerConnection,
+    mode: "recovered" | "added",
+    fallbackSender: RTCRtpSender | null,
+    fallbackErrorMessage: string,
+  ): Promise<boolean> => {
+    let newlyAttachedSender: RTCRtpSender | undefined;
+    let newlyAttachedTransceiver: RTCRtpTransceiver | undefined;
+    let duplicateDetected = false;
     try {
-      await sender.replaceTrack(nextTrack);
-      replaced += 1;
-    } catch {
-      // Skip unhealthy peer; ICE recovery handles failed connections separately.
+      newlyAttachedSender = attachTrackViaAddOrTransceiver(peer, kind, nextTrack!, attachStream);
+      newlyAttachedTransceiver = newlyAttachedSender ? findTransceiverForSender(peer, newlyAttachedSender) : undefined;
+      if (countActiveSendingSendersByKind(peer, kind) > 1) {
+        duplicateDetected = true;
+        throw new Error(`Duplicate outgoing ${kind} senders detected after ${mode === "added" ? "addTrack" : "recovery"}.`);
+      }
+      if (!verifySenderHasExpectedTrack(newlyAttachedSender, nextTrack!, kind)) {
+        throw new Error(
+          mode === "added"
+            ? `Added ${kind} sender verification failed.`
+            : `Recovered ${kind} sender verification failed.`,
+        );
+      }
+      const directionUpgrade = ensureSendDirectionOnTransceiver(newlyAttachedTransceiver);
+      if (options.signal?.aborted) {
+        result.failedPeers.push(peer);
+        result.failedCount += 1;
+        result.outcomes.push({
+          peer,
+          sender: newlyAttachedSender,
+          transceiver: newlyAttachedTransceiver,
+          previousSender: fallbackSender,
+          previousTransceiver: fallbackSender ? findTransceiverForSender(peer, fallbackSender) : undefined,
+          status: "failed",
+          renegotiationRequired: true,
+          renegotiated: false,
+          attachedDuringAttempt: mode,
+          attachedTrack: nextTrack,
+          previousDirection: directionUpgrade.previousDirection,
+          error: "Track replacement was cancelled.",
+        });
+        return false;
+      }
+      if (options.renegotiatePeer) {
+        const renegotiated = await (
+          options.signal
+            ? options.renegotiatePeer(peer, options.signal)
+            : options.renegotiatePeer(peer)
+        ).catch(() => false);
+        if (options.signal?.aborted) {
+          result.failedPeers.push(peer);
+          result.failedCount += 1;
+          result.outcomes.push({
+            peer,
+            sender: newlyAttachedSender,
+            transceiver: newlyAttachedTransceiver,
+            previousSender: fallbackSender,
+            previousTransceiver: fallbackSender ? findTransceiverForSender(peer, fallbackSender) : undefined,
+            status: "failed",
+            renegotiationRequired: true,
+            renegotiated: false,
+            attachedDuringAttempt: mode,
+            attachedTrack: nextTrack,
+            previousDirection: directionUpgrade.previousDirection,
+            error: "Track replacement was cancelled.",
+          });
+          return false;
+        }
+        if (!renegotiated || !verifySenderHasExpectedTrack(newlyAttachedSender, nextTrack!, kind)) {
+          result.failedPeers.push(peer);
+          result.failedCount += 1;
+          result.outcomes.push({
+            peer,
+            sender: newlyAttachedSender,
+            transceiver: newlyAttachedTransceiver,
+            previousSender: fallbackSender,
+            previousTransceiver: fallbackSender ? findTransceiverForSender(peer, fallbackSender) : undefined,
+            status: "failed",
+            renegotiationRequired: true,
+            renegotiated: false,
+            attachedDuringAttempt: mode,
+            attachedTrack: nextTrack,
+            previousDirection: directionUpgrade.previousDirection,
+            error: `Could not renegotiate ${mode === "added" ? "added" : "recovered"} ${kind} track with participant.`,
+          });
+          return false;
+        }
+        result.replacedSenders.push(newlyAttachedSender);
+        if (mode === "added") result.addedCount += 1;
+        else result.recoveredCount += 1;
+        result.outcomes.push({
+          peer,
+          sender: newlyAttachedSender,
+          transceiver: newlyAttachedTransceiver,
+          previousSender: fallbackSender,
+          previousTransceiver: fallbackSender ? findTransceiverForSender(peer, fallbackSender) : undefined,
+          status: mode,
+          renegotiationRequired: true,
+          renegotiated: true,
+          attachedDuringAttempt: mode,
+          attachedTrack: nextTrack,
+          previousDirection: directionUpgrade.previousDirection,
+        });
+        return true;
+      }
+      result.peersNeedingRenegotiation.push(peer);
+      result.replacedSenders.push(newlyAttachedSender);
+      if (mode === "added") result.addedCount += 1;
+      else result.recoveredCount += 1;
+      result.outcomes.push({
+        peer,
+        sender: newlyAttachedSender,
+        transceiver: newlyAttachedTransceiver,
+        previousSender: fallbackSender,
+        previousTransceiver: fallbackSender ? findTransceiverForSender(peer, fallbackSender) : undefined,
+        status: mode,
+        renegotiationRequired: true,
+        renegotiated: false,
+        attachedDuringAttempt: mode,
+        attachedTrack: nextTrack,
+        previousDirection: directionUpgrade.previousDirection,
+      });
+      return true;
+    } catch (attachCause) {
+      const attachedTrackOnFailure = Boolean(newlyAttachedSender && newlyAttachedSender.track === nextTrack);
+      result.failedPeers.push(peer);
+      result.failedCount += 1;
+      result.outcomes.push({
+        peer,
+        sender: attachedTrackOnFailure ? newlyAttachedSender! : fallbackSender,
+        transceiver: newlyAttachedTransceiver,
+        previousSender: fallbackSender,
+        previousTransceiver: fallbackSender ? findTransceiverForSender(peer, fallbackSender) : undefined,
+        status: "failed",
+        renegotiationRequired: false,
+        renegotiated: false,
+        attachedDuringAttempt: attachedTrackOnFailure ? mode : undefined,
+        attachedTrack: attachedTrackOnFailure ? nextTrack : undefined,
+        hadDuplicateSender: duplicateDetected || undefined,
+        error: attachCause instanceof Error ? attachCause.message : fallbackErrorMessage,
+      });
+      return false;
+    }
+  };
+
+  for (const peer of activePeers) {
+    if (options.signal?.aborted) {
+      result.failedPeers.push(peer);
+      result.failedCount += 1;
+      result.outcomes.push({
+        peer,
+        sender: null,
+        status: "failed",
+        renegotiationRequired: false,
+        renegotiated: false,
+        error: "Track replacement was cancelled.",
+      });
+      continue;
+    }
+    if (peer.signalingState === "closed" || peer.connectionState === "closed") {
+      result.failedPeers.push(peer);
+      result.failedCount += 1;
+      result.outcomes.push({
+        peer,
+        sender: null,
+        status: "failed",
+        renegotiationRequired: false,
+        renegotiated: false,
+        error: "Peer connection closed before track replacement completed.",
+      });
+      continue;
+    }
+
+    const inspection = inspectPeerTransceiverByKind(peer, kind);
+    let renegotiationRequired = inspection.isUnnegotiated || inspection.needsDirectionUpgrade;
+    let previousDirection: RTCRtpTransceiverDirection | undefined;
+
+    if (inspection.sender) {
+      const sender = inspection.sender;
+      const transportClosed = isSenderTransportClosed(sender);
+      const alreadyAttached = nextTrack !== null && verifySenderHasExpectedTrack(sender, nextTrack, kind);
+      const duplicateActiveOtherSender = Boolean(
+        nextTrack !== null &&
+        sender.track?.kind !== kind &&
+        countActiveSendingSendersByKind(peer, kind) > 0,
+      );
+
+      if (duplicateActiveOtherSender) {
+        result.failedPeers.push(peer);
+        result.failedCount += 1;
+        result.outcomes.push({
+          peer,
+          sender: null,
+          status: "failed",
+          renegotiationRequired: false,
+          renegotiated: false,
+          error: `Existing ${kind} sender already owns the outgoing track.`,
+        });
+        continue;
+      }
+
+      if (nextTrack !== null && inspection.transceiver) {
+        const directionResult = ensureSendDirectionOnTransceiver(inspection.transceiver);
+        if (directionResult.needsRenegotiation) {
+          renegotiationRequired = true;
+        }
+        previousDirection = directionResult.previousDirection;
+      }
+
+      let replaceErrorMessage: string | undefined;
+      let replaced = false;
+
+      if (alreadyAttached) {
+        replaced = true;
+      } else if (transportClosed) {
+        replaceErrorMessage = `Outgoing ${kind} sender transport is closed.`;
+      } else {
+        try {
+          await sender.replaceTrack(nextTrack);
+          if (options.signal?.aborted) {
+            const attachedOnAbort = Boolean(nextTrack !== null && sender.track === nextTrack);
+            result.failedPeers.push(peer);
+            result.failedCount += 1;
+            result.outcomes.push({
+              peer,
+              sender,
+              transceiver: inspection.transceiver,
+              previousSender: sender,
+              previousTransceiver: inspection.transceiver,
+              status: "failed",
+              renegotiationRequired,
+              renegotiated: false,
+              attachedDuringAttempt: attachedOnAbort ? "replaced" : undefined,
+              attachedTrack: attachedOnAbort ? nextTrack : undefined,
+              previousDirection,
+              error: "Track replacement was cancelled.",
+            });
+            continue;
+          }
+          if (verifySenderHasExpectedTrack(sender, nextTrack, kind)) {
+            replaced = true;
+          } else {
+            replaceErrorMessage = `Outgoing ${kind} sender verification failed after replaceTrack.`;
+          }
+        } catch (cause) {
+          if (options.signal?.aborted) {
+            const attachedOnAbort = Boolean(nextTrack !== null && sender.track === nextTrack);
+            result.failedPeers.push(peer);
+            result.failedCount += 1;
+            result.outcomes.push({
+              peer,
+              sender,
+              transceiver: inspection.transceiver,
+              previousSender: sender,
+              previousTransceiver: inspection.transceiver,
+              status: "failed",
+              renegotiationRequired,
+              renegotiated: false,
+              attachedDuringAttempt: attachedOnAbort ? "replaced" : undefined,
+              attachedTrack: attachedOnAbort ? nextTrack : undefined,
+              previousDirection,
+              error: "Track replacement was cancelled.",
+            });
+            continue;
+          }
+          replaceErrorMessage = cause instanceof Error ? cause.message : `Could not replace outgoing ${kind} track.`;
+        }
+      }
+
+      if (replaced) {
+        if (renegotiationRequired && options.renegotiatePeer) {
+          const renegotiated = await (
+            options.signal
+              ? options.renegotiatePeer(peer, options.signal)
+              : options.renegotiatePeer(peer)
+          ).catch(() => false);
+          if (options.signal?.aborted) {
+            result.failedPeers.push(peer);
+            result.failedCount += 1;
+            result.outcomes.push({
+              peer,
+              sender,
+              transceiver: inspection.transceiver,
+              previousSender: sender,
+              previousTransceiver: inspection.transceiver,
+              status: "failed",
+              renegotiationRequired: true,
+              renegotiated: false,
+              alreadyAttached,
+              attachedDuringAttempt: alreadyAttached ? undefined : "replaced",
+              attachedTrack: alreadyAttached ? undefined : nextTrack,
+              previousDirection,
+              error: "Track replacement was cancelled.",
+            });
+            continue;
+          }
+          if (!renegotiated || !verifySenderHasExpectedTrack(sender, nextTrack, kind)) {
+            result.failedPeers.push(peer);
+            result.failedCount += 1;
+            result.outcomes.push({
+              peer,
+              sender,
+              transceiver: inspection.transceiver,
+              previousSender: sender,
+              previousTransceiver: inspection.transceiver,
+              status: "failed",
+              renegotiationRequired: true,
+              renegotiated: false,
+              alreadyAttached,
+              attachedDuringAttempt: alreadyAttached ? undefined : "replaced",
+              attachedTrack: alreadyAttached ? undefined : nextTrack,
+              previousDirection,
+              error: `Could not renegotiate outgoing ${kind} track with participant.`,
+            });
+            continue;
+          }
+          result.replacedSenders.push(sender);
+          result.replacedCount += 1;
+          result.outcomes.push({
+            peer,
+            sender,
+            transceiver: inspection.transceiver,
+            previousSender: sender,
+            previousTransceiver: inspection.transceiver,
+            status: "replaced",
+            renegotiationRequired: true,
+            renegotiated: true,
+            alreadyAttached,
+            attachedDuringAttempt: alreadyAttached ? undefined : "replaced",
+            attachedTrack: alreadyAttached ? undefined : nextTrack,
+            previousDirection,
+          });
+          continue;
+        }
+        if (renegotiationRequired) {
+          result.peersNeedingRenegotiation.push(peer);
+        }
+        result.replacedSenders.push(sender);
+        result.replacedCount += 1;
+        result.outcomes.push({
+          peer,
+          sender,
+          transceiver: inspection.transceiver,
+          previousSender: sender,
+          previousTransceiver: inspection.transceiver,
+          status: "replaced",
+          renegotiationRequired,
+          renegotiated: false,
+          alreadyAttached,
+          attachedDuringAttempt: alreadyAttached ? undefined : "replaced",
+          attachedTrack: alreadyAttached ? undefined : nextTrack,
+          previousDirection,
+        });
+        continue;
+      }
+
+      if (nextTrack === null || !recoverMissingOrFailed) {
+        result.failedPeers.push(peer);
+        result.failedCount += 1;
+        result.outcomes.push({
+          peer,
+          sender,
+          transceiver: inspection.transceiver,
+          status: "failed",
+          renegotiationRequired: false,
+          renegotiated: false,
+          attachedDuringAttempt: nextTrack !== null && sender.track === nextTrack ? "replaced" : undefined,
+          attachedTrack: nextTrack !== null && sender.track === nextTrack ? nextTrack : undefined,
+          previousDirection,
+          error: replaceErrorMessage ?? `Could not replace outgoing ${kind} track.`,
+        });
+        continue;
+      }
+
+      const retiredViaRemove = retireSenderViaRemoveTrack(peer, sender, inspection.transceiver);
+      if (retiredViaRemove && countActiveSendingSendersByKind(peer, kind) === 0) {
+        const recovered = await recordPeerAttachmentAttempt(
+          peer,
+          "recovered",
+          sender,
+          replaceErrorMessage ?? `Could not recover outgoing ${kind} sender.`,
+        );
+        if (recovered || options.signal?.aborted) {
+          continue;
+        }
+        // Reversible removeTrack did not yield a valid sender; check stop() fallback availability
+        // BEFORE clearing sender track ownership so rollback can restore previousTrack if stop() cannot proceed.
+        const removeFailureOutcome = result.outcomes[result.outcomes.length - 1];
+        const canStopFallback = Boolean(
+          inspection.transceiver &&
+          !isStoppedTransceiver(inspection.transceiver) &&
+          typeof inspection.transceiver.stop === "function",
+        );
+        if (!canStopFallback || !stopSenderTransceiver(inspection.transceiver)) {
+          continue;
+        }
+        if (
+          removeFailureOutcome?.attachedDuringAttempt === "recovered" &&
+          removeFailureOutcome.sender &&
+          removeFailureOutcome.sender.track === nextTrack
+        ) {
+          try {
+            await removeFailureOutcome.sender.replaceTrack(null);
+          } catch {
+            // Best-effort clear before verifying remaining active senders
+          }
+        }
+        if (removeFailureOutcome?.transceiver && removeFailureOutcome.transceiver !== inspection.transceiver) {
+          stopSenderTransceiver(removeFailureOutcome.transceiver);
+        }
+        if (countActiveSendingSendersByKind(peer, kind) > 0) {
+          continue;
+        }
+        // Pop provisional removeTrack failure outcome so stop()-based retry records the final outcome for this peer.
+        result.outcomes.pop();
+        result.failedPeers.pop();
+        result.failedCount = Math.max(0, result.failedCount - 1);
+        await recordPeerAttachmentAttempt(
+          peer,
+          "recovered",
+          sender,
+          replaceErrorMessage ?? `Could not recover outgoing ${kind} sender.`,
+        );
+        continue;
+      }
+
+      const stopped = stopSenderTransceiver(inspection.transceiver);
+      if (!stopped || countActiveSendingSendersByKind(peer, kind) > 0) {
+        result.failedPeers.push(peer);
+        result.failedCount += 1;
+        result.outcomes.push({
+          peer,
+          sender,
+          transceiver: inspection.transceiver,
+          status: "failed",
+          renegotiationRequired: false,
+          renegotiated: false,
+          previousDirection,
+          error: replaceErrorMessage ?? `Could not safely retire failed ${kind} sender without duplicating tracks.`,
+        });
+        continue;
+      }
+
+      await recordPeerAttachmentAttempt(
+        peer,
+        "recovered",
+        sender,
+        replaceErrorMessage ?? `Could not recover outgoing ${kind} sender.`,
+      );
+      continue;
+    }
+
+    if (nextTrack === null) {
+      continue;
+    }
+
+    if (!recoverMissingOrFailed) {
+      result.failedPeers.push(peer);
+      result.failedCount += 1;
+      result.outcomes.push({
+        peer,
+        sender: null,
+        status: "failed",
+        renegotiationRequired: false,
+        renegotiated: false,
+        error: `No active ${kind} sender found on peer connection.`,
+      });
+      continue;
+    }
+
+    if (countActiveSendingSendersByKind(peer, kind) > 0) {
+      result.failedPeers.push(peer);
+      result.failedCount += 1;
+      result.outcomes.push({
+        peer,
+        sender: null,
+        status: "failed",
+        renegotiationRequired: false,
+        renegotiated: false,
+        error: `Existing ${kind} sender could not be safely replaced without creating duplicates.`,
+      });
+      continue;
+    }
+
+    await recordPeerAttachmentAttempt(peer, "added", null, `Could not add outgoing ${kind} track.`);
+  }
+
+  result.ok = result.failedCount === 0 && !options.signal?.aborted;
+  if (!result.ok) {
+    result.error =
+      result.outcomes.find((outcome) => outcome.status === "failed" && outcome.error)?.error ??
+      `Could not attach outgoing ${kind} track to all active peer connections.`;
+  }
+  return result;
+}
+
+export type AcquireP2PAudioTrackOptions = {
+  preferredDeviceId?: string;
+  allowDefaultFallback?: boolean;
+  signal?: AbortSignal;
+};
+
+export type AcquireP2PAudioTrackResult = {
+  track: MediaStreamTrack;
+  stream: MediaStream;
+  usedDefaultFallback: boolean;
+  deviceId: string | undefined;
+};
+
+function stopStreamTracks(stream: MediaStream | null | undefined, keepTrack?: MediaStreamTrack | null): void {
+  if (!stream) return;
+  for (const track of stream.getTracks()) {
+    if (track !== keepTrack && track.readyState !== "ended") {
+      track.stop();
     }
   }
-  return replaced;
+}
+
+function isAudioDeviceUnavailableError(cause: unknown): boolean {
+  const name = cause && typeof cause === "object" && "name" in cause ? String(cause.name) : "";
+  return (
+    name === "OverconstrainedError" ||
+    name === "ConstraintNotSatisfiedError" ||
+    name === "NotFoundError" ||
+    name === "DevicesNotFoundError" ||
+    name === "NotReadableError" ||
+    name === "TrackStartError"
+  );
+}
+
+function isConstraintRejectedError(cause: unknown): boolean {
+  const name = cause && typeof cause === "object" && "name" in cause ? String(cause.name) : "";
+  return name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError";
+}
+
+async function captureAudioTrackForConstraints(
+  audioConstraints: MediaTrackConstraints | boolean,
+  signal?: AbortSignal,
+): Promise<{ track: MediaStreamTrack; stream: MediaStream; deviceId: string | undefined }> {
+  if (signal?.aborted) throw new AudioOperationCancelledError();
+  if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error("Microphone access is not supported by this browser.");
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+  if (signal?.aborted) {
+    stopStreamTracks(stream);
+    throw new AudioOperationCancelledError();
+  }
+  const track = stream.getAudioTracks()[0] ?? null;
+  if (!track || track.kind !== "audio" || track.readyState !== "live") {
+    stopStreamTracks(stream);
+    const unavailable = new Error("Microphone did not provide a live audio track.");
+    unavailable.name = "NotFoundError";
+    throw unavailable;
+  }
+  stopStreamTracks(stream, track);
+  let deviceId: string | undefined;
+  try {
+    deviceId = track.getSettings?.()?.deviceId || undefined;
+  } catch {
+    deviceId = undefined;
+  }
+  return { track, stream, deviceId };
+}
+
+export async function acquireP2PAudioTrack(
+  options: AcquireP2PAudioTrackOptions = {},
+): Promise<AcquireP2PAudioTrackResult> {
+  if (options.signal?.aborted) throw new AudioOperationCancelledError();
+  const preferredDeviceId = options.preferredDeviceId?.trim();
+  const allowDefaultFallback = options.allowDefaultFallback !== false;
+
+  const captureDefaultAudio = async (): Promise<{ track: MediaStreamTrack; stream: MediaStream; deviceId: string | undefined }> => {
+    try {
+      return await captureAudioTrackForConstraints(DEFAULT_P2P_AUDIO_CONSTRAINTS, options.signal);
+    } catch (defaultErr) {
+      if (options.signal?.aborted) throw new AudioOperationCancelledError();
+      if (isConstraintRejectedError(defaultErr)) {
+        return await captureAudioTrackForConstraints(true, options.signal);
+      }
+      throw defaultErr;
+    }
+  };
+
+  if (preferredDeviceId) {
+    try {
+      const preferred = await captureAudioTrackForConstraints(
+        { deviceId: { exact: preferredDeviceId } },
+        options.signal,
+      );
+      return { ...preferred, usedDefaultFallback: false };
+    } catch (preferredErr) {
+      if (options.signal?.aborted) throw new AudioOperationCancelledError();
+      if (allowDefaultFallback && isAudioDeviceUnavailableError(preferredErr)) {
+        const fallback = await captureDefaultAudio();
+        return { ...fallback, usedDefaultFallback: true };
+      }
+      throw preferredErr;
+    }
+  }
+
+  const defaultCapture = await captureDefaultAudio();
+  return { ...defaultCapture, usedDefaultFallback: false };
+}
+
+export type PublishP2PAudioTrackOptions = {
+  peers: Iterable<readonly [string, RTCPeerConnection]>;
+  nextTrack: MediaStreamTrack;
+  stream?: MediaStream | null;
+  previousTrack?: MediaStreamTrack | null;
+  signal?: AbortSignal;
+  isCurrent?: () => boolean;
+  publishQueue?: P2PAudioPublishQueue;
+  renegotiatePeer: (peer: RTCPeerConnection, remoteUserId: string, signal?: AbortSignal) => Promise<boolean>;
+};
+
+export type PublishP2PAudioTrackResult = {
+  ok: boolean;
+  cancelled?: boolean;
+  rollbackOk?: boolean;
+  replacement: ReplaceOutgoingTrackResult;
+  error?: string;
+};
+
+export async function rollbackPublishedAudioPeers(
+  outcomes: readonly OutgoingTrackPeerOutcome[],
+  previousTrack: MediaStreamTrack | null | undefined,
+  expectedOwnedTrack?: MediaStreamTrack | null,
+  options: { renegotiatePeer?: (peer: RTCPeerConnection) => Promise<boolean> } = {},
+): Promise<{ ok: boolean; failedPeers: RTCPeerConnection[] }> {
+  const failedPeers: RTCPeerConnection[] = [];
+  const markFailed = (peer: RTCPeerConnection) => {
+    if (!failedPeers.includes(peer)) failedPeers.push(peer);
+  };
+
+  for (const outcome of outcomes) {
+    if (!outcome.attachedDuringAttempt || outcome.alreadyAttached || !outcome.sender) continue;
+    if (outcome.peer.signalingState === "closed" || outcome.peer.connectionState === "closed") continue;
+
+    // Ownership guard: do not clobber a sender that was already taken over by a newer track.
+    const ownedTrack = expectedOwnedTrack ?? outcome.attachedTrack;
+    if (ownedTrack && outcome.sender.track !== ownedTrack) {
+      continue;
+    }
+
+    const rollbackTarget = previousTrack && previousTrack.readyState === "live" ? previousTrack : null;
+    const target = outcome.hadDuplicateSender ? null : rollbackTarget;
+
+    const originalSender = outcome.previousSender ?? outcome.sender;
+    const originalTransceiver = outcome.previousTransceiver ?? findTransceiverForSender(outcome.peer, originalSender);
+    const originalTransceiverUnavailable = Boolean(
+      originalTransceiver && (
+        isStoppedTransceiver(originalTransceiver) ||
+        isSenderTransportClosed(originalSender)
+      ),
+    );
+
+    let sender = outcome.sender;
+    let transceiver = outcome.transceiver ?? findTransceiverForSender(outcome.peer, sender);
+    if (target !== null && (originalTransceiverUnavailable || !transceiver || isStoppedTransceiver(transceiver) || isSenderTransportClosed(sender))) {
+      const activeAudioSenders = (outcome.peer.getSenders?.() ?? []).filter((candidate) => {
+        const candidateTransceiver = findTransceiverForSender(outcome.peer, candidate);
+        return (
+          candidate.track?.kind === "audio" &&
+          candidateTransceiver &&
+          !isStoppedTransceiver(candidateTransceiver) &&
+          !isSenderTransportClosed(candidate)
+        );
+      });
+      if (activeAudioSenders.length > 1) {
+        markFailed(outcome.peer);
+        continue;
+      }
+      if (activeAudioSenders.length === 1) {
+        const candidate = activeAudioSenders[0];
+        if (candidate.track !== ownedTrack && candidate.track !== target) {
+          markFailed(outcome.peer);
+          continue;
+        }
+        sender = candidate;
+        transceiver = findTransceiverForSender(outcome.peer, sender);
+      } else {
+        sender = attachTrackViaAddOrTransceiver(outcome.peer, "audio", target) ?? outcome.sender;
+        transceiver = findTransceiverForSender(outcome.peer, sender);
+        if (!sender || sender.track !== target || !transceiver || isStoppedTransceiver(transceiver) || isSenderTransportClosed(sender)) {
+          markFailed(outcome.peer);
+          continue;
+        }
+      }
+    }
+
+    let restored = sender.track === target;
+    try {
+      if (!restored) {
+        await sender.replaceTrack(target);
+        restored = target === null
+          ? sender.track === null
+          : verifySenderHasExpectedTrack(sender, target, "audio");
+      }
+    } catch {
+      restored = false;
+    }
+
+    if (!restored) {
+      if (target !== null) markFailed(outcome.peer);
+      try {
+        await sender.replaceTrack(null);
+      } catch {
+        if (typeof outcome.peer.removeTrack === "function") {
+          try {
+            outcome.peer.removeTrack(sender);
+          } catch {
+            // Ignore cleanup failure on closing peer
+          }
+        }
+      }
+      if (target === null && sender.track !== null) {
+        markFailed(outcome.peer);
+      }
+      continue;
+    }
+
+    if (target === null && outcome.previousDirection && transceiver && !isStoppedTransceiver(transceiver)) {
+      try {
+        transceiver.direction = outcome.previousDirection;
+      } catch {
+        // Ignore engines where direction restoration is disallowed
+      }
+    }
+
+    if (target === null) continue;
+
+    const direction = ensureSendDirectionOnTransceiver(transceiver);
+    const needsRenegotiation = Boolean(
+      originalTransceiverUnavailable ||
+      direction.needsRenegotiation ||
+      !transceiver ||
+      transceiver.mid === null ||
+      transceiver.currentDirection === null ||
+      transceiver.currentDirection === "recvonly" ||
+      transceiver.currentDirection === "inactive",
+    );
+    if (needsRenegotiation) {
+      if (!options.renegotiatePeer) {
+        markFailed(outcome.peer);
+        continue;
+      }
+      const renegotiated = await options.renegotiatePeer(outcome.peer).catch(() => false);
+      if (!renegotiated || outcome.peer.signalingState !== "stable") {
+        markFailed(outcome.peer);
+        continue;
+      }
+    }
+
+    const restoredTransceiver = findTransceiverForSender(outcome.peer, sender);
+    const restoredDirection = restoredTransceiver?.currentDirection;
+    const currentDirectionCanSend = restoredDirection === "sendrecv" || restoredDirection === "sendonly";
+    const activeSenders = (outcome.peer.getSenders?.() ?? []).filter((candidate) => {
+      const candidateTransceiver = findTransceiverForSender(outcome.peer, candidate);
+      return candidate.track?.kind === "audio" && candidateTransceiver && !isStoppedTransceiver(candidateTransceiver) && !isSenderTransportClosed(candidate);
+    });
+    const publicationVerified =
+      sender.track === target &&
+      target.readyState === "live" &&
+      !isSenderTransportClosed(sender) &&
+      Boolean(restoredTransceiver) &&
+      restoredTransceiver !== undefined &&
+      !isStoppedTransceiver(restoredTransceiver) &&
+      restoredTransceiver?.mid !== null &&
+      (restoredTransceiver?.direction === "sendrecv" || restoredTransceiver?.direction === "sendonly") &&
+      (needsRenegotiation ? currentDirectionCanSend : restoredDirection === null || restoredDirection === undefined || currentDirectionCanSend) &&
+      activeSenders.length === 1 &&
+      activeSenders[0] === sender &&
+      (!needsRenegotiation || outcome.peer.signalingState === "stable");
+    if (!publicationVerified) {
+      markFailed(outcome.peer);
+    }
+  }
+
+  return { ok: failedPeers.length === 0, failedPeers };
+}
+
+export async function publishP2PAudioTrack(
+  options: PublishP2PAudioTrackOptions,
+): Promise<PublishP2PAudioTrackResult> {
+  const execute = async (): Promise<PublishP2PAudioTrackResult> => {
+    const peerIdByPeer = new Map<RTCPeerConnection, string>();
+    const peerList: RTCPeerConnection[] = [];
+    for (const [remoteUserId, peer] of options.peers) {
+      if (!peerIdByPeer.has(peer)) {
+        peerIdByPeer.set(peer, remoteUserId);
+        peerList.push(peer);
+      }
+    }
+
+    const isStillCurrent = () => !options.signal?.aborted && (options.isCurrent ? options.isCurrent() : true);
+    const rollback = (outcomes: readonly OutgoingTrackPeerOutcome[]) =>
+      rollbackPublishedAudioPeers(outcomes, options.previousTrack, options.nextTrack, {
+        renegotiatePeer: (peer) => {
+          const remoteUserId = peerIdByPeer.get(peer);
+          return remoteUserId ? options.renegotiatePeer(peer, remoteUserId) : Promise.resolve(false);
+        },
+      });
+    if (!isStillCurrent()) {
+      return {
+        ok: false,
+        cancelled: true,
+        rollbackOk: true,
+        replacement: {
+          ok: false,
+          kind: "audio",
+          totalActivePeers: peerList.length,
+          replacedCount: 0,
+          recoveredCount: 0,
+          addedCount: 0,
+          failedCount: 0,
+          replacedSenders: [],
+          peersNeedingRenegotiation: [],
+          failedPeers: [],
+          outcomes: [],
+          error: "Microphone publishing was cancelled.",
+        },
+        error: "Microphone publishing was cancelled.",
+      };
+    }
+
+    const replacement = await replaceOutgoingTrackByKind(peerList, "audio", options.nextTrack, {
+      stream: options.stream,
+      signal: options.signal,
+      recoverMissingOrFailedSenders: true,
+      renegotiatePeer: (peer, signal) => {
+        if (!isStillCurrent()) return Promise.resolve(false);
+        const remoteUserId = peerIdByPeer.get(peer);
+        if (!remoteUserId) return Promise.resolve(false);
+        return options.renegotiatePeer(peer, remoteUserId, signal);
+      },
+    });
+
+    if (!isStillCurrent()) {
+      const rollbackResult = await rollback(replacement.outcomes);
+      return {
+        ok: false,
+        cancelled: true,
+        rollbackOk: rollbackResult.ok,
+        replacement: { ...replacement, ok: false, error: "Microphone publishing was cancelled." },
+        error: "Microphone publishing was cancelled.",
+      };
+    }
+
+    if (!replacement.ok || options.nextTrack.readyState !== "live") {
+      const rollbackResult = await rollback(replacement.outcomes);
+      const errorMessage =
+        options.nextTrack.readyState !== "live"
+          ? "Microphone track ended before it could be published."
+          : replacement.error ?? "Could not attach outgoing microphone track to call participants.";
+      return {
+        ok: false,
+        rollbackOk: rollbackResult.ok,
+        replacement: { ...replacement, ok: false, error: errorMessage },
+        error: errorMessage,
+      };
+    }
+
+    return { ok: true, rollbackOk: true, replacement };
+  };
+
+  return options.publishQueue ? options.publishQueue.enqueue(execute) : execute();
 }
 
 export function shouldReconcileMissingPeer(params: {

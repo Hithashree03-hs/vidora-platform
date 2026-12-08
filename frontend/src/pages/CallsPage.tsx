@@ -4,11 +4,16 @@ import { API_BASE_URL, apiFetch, resolveApiWebSocketUrl } from "../services/api"
 import { getExpiredIncomingFileIds, isCompleteIncomingFile, retainRecentSharedFiles, validateSharedFileMetadata } from "./callFileTransfer";
 import { getLocalTrackEnabled, getMediaAccessError, mergeRemoteMediaTracks, removeRemoteMediaTrack, setLocalTrackEnabled, stopMediaStream, waitForVideoTrackFrame } from "./callMedia";
 import {
+  acquireP2PAudioTrack,
+  AudioOperationCancelledError,
   claimP2PCameraRecoveryAttempt,
   clearPeerNegotiationWork,
+  countActiveSendingSendersByKind,
   createAndSendOffer,
+  createCoalescingCallStateQueue,
   createInitialOfferRetryController,
   createNegotiationResetController,
+  createP2PAudioPublishQueue,
   createPeerNegotiationId,
   createPeerRecoveryController,
   createSerialTaskQueue,
@@ -18,12 +23,14 @@ import {
   getEffectivePeerState,
   getNegotiationRecoveryFailureMessage,
   INCOMING_ANSWER_RETRY_DELAYS_MS,
+  inspectPeerTransceiverByKind,
   sendIncomingAnswerWithRecovery,
   isInitialNegotiationUnstarted,
   isTrackEnded,
   createPeerOfferCoordinator,
   MAX_INITIAL_OFFER_RETRIES,
-  replaceOutgoingTrackByKind,
+  publishP2PAudioTrack,
+  rollbackPublishedAudioPeers,
   shouldAcceptIncomingOffer,
   shouldDispatchUnloadLeave,
   resetP2PCameraRecoveryAttempt,
@@ -36,6 +43,9 @@ import {
   sendRecoveryNoticeOverChat,
   supportsNegotiationReset,
   canUseP2PFallback,
+  type CoalescingCallStateQueue,
+  type OutgoingTrackPeerOutcome,
+  type P2PAudioPublishQueue,
   type PeerNegotiationContext,
   type NegotiationResetSupport,
 } from "./callRecovery";
@@ -80,6 +90,7 @@ import {
   sanitizeCameraDiagnosticError,
   selectCameraCandidatesForFacing,
   selectNextCameraForFacing,
+  stopTrackIfLive,
   waitForCameraTrackReady,
   VideoTrackReplacementError,
   type CameraOperation,
@@ -107,6 +118,7 @@ import { ParticipantVideoGrid, type GridParticipant, type FloatingReaction, type
 import { PreJoinPreview, type PreJoinSettings } from "./PreJoinPreview";
 
 type Participant = { userId: string; name: string; joinedAt: string; handRaised: boolean; muted: boolean; cameraOff: boolean };
+type CallInitializationSettings = PreJoinSettings & { skipMutedMicrophoneCapture?: boolean };
 type Meeting = { id: string; title: string; hostId: string; startedAt: number; maxParticipants?: number; locked?: boolean; host?: boolean; participants: Participant[]; chat?: ChatMessage[]; signalCursor?: number; coHostUserIds?: string[]; chatRestricted?: boolean; screenSharingRestricted?: boolean; screenSharingUserIds?: string[] };
 type MeetingType = "ONE_TO_ONE" | "GROUP";
 type CallControlAction = "LOCK" | "UNLOCK" | "REMOVE" | "END" | "ASSIGN_COHOST" | "REVOKE_COHOST" | "RESTRICT_CHAT" | "ALLOW_CHAT" | "RESTRICT_SCREEN_SHARING" | "ALLOW_SCREEN_SHARING" | "MUTE_PARTICIPANT";
@@ -283,6 +295,19 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       return sent;
     });
   };
+  const sendPeerOfferAndWait = (
+    peer: RTCPeerConnection,
+    remoteUserId: string,
+    iceRestart = false,
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    return peerOfferCoordinatorRef.current!.sendAndWait(peer, remoteUserId, iceRestart, signal).then((sent) => {
+      if (peer.signalingState === "stable" && !remoteOfferInProgressRef.current.has(peer)) {
+        peerRecoveryRef.current?.handleSignalingStable(remoteUserId, peer);
+      }
+      return sent;
+    });
+  };
   const loadIceConfigurationRef = useRef<(roomId: string) => Promise<boolean>>(async () => false);
   const peerRecoveryRef = useRef<ReturnType<typeof createPeerRecoveryController> | null>(null);
   if (!peerRecoveryRef.current) {
@@ -430,6 +455,43 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   const unloadDispatchedRef = useRef(false);
   const pendingMediaRecoveryRef = useRef({ camera: false, mic: false });
   const localMediaRecoveryInFlightRef = useRef({ camera: false, mic: false });
+  const queuedMicRecoveryRef = useRef(false);
+  const manualMicOpInFlightRef = useRef(false);
+  const activeMicRecoveryOpRef = useRef<{ gen: number; controller: AbortController; roomId: string | null } | null>(null);
+  const activeManualMicOpRef = useRef<{ gen: number; controller: AbortController; roomId: string | null } | null>(null);
+  const activeManualMicOpModeRef = useRef<"mute" | "unmute" | "switch" | null>(null);
+  const manualMicOpPhaseRef = useRef<"none" | "acquiring_or_publishing" | "syncing_state">("none");
+  const deviceChangeSyncInFlightRef = useRef(false);
+  const deviceChangeDirtyRef = useRef(false);
+  const micOperationGenRef = useRef(0);
+  const micOperationAbortRef = useRef<AbortController | null>(null);
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+  const p2pAudioPublishQueueRef = useRef<P2PAudioPublishQueue | null>(null);
+  if (!p2pAudioPublishQueueRef.current) {
+    p2pAudioPublishQueueRef.current = createP2PAudioPublishQueue();
+  }
+  const callStateSyncQueueRef = useRef<CoalescingCallStateQueue<Participant> | null>(null);
+  if (!callStateSyncQueueRef.current) {
+    callStateSyncQueueRef.current = createCoalescingCallStateQueue<Participant>(
+      async (targetRoomId, patch) => {
+        const res = await apiFetch(`/calls/${targetRoomId}/state`, tokenRef.current, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        }) as { data: Participant };
+        return res.data;
+      },
+      (targetRoomId) => meetingRef.current?.id === targetRoomId,
+    );
+  }
+  const authoritativeMicMutedRef = useRef<{
+    muted: boolean;
+    opGen: number;
+    stateGen: number;
+    syncState: "synced" | "in_flight" | "needs_reconcile";
+    reconcileAttempts: number;
+  } | null>(null);
   const localMicrophoneEnabledRef = useRef(localMicrophoneEnabled);
   localMicrophoneEnabledRef.current = localMicrophoneEnabled;
   const localCameraEnabledRef = useRef(localCameraEnabled);
@@ -571,7 +633,6 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         return;
       }
       schedulePeerMediaVerification(remoteUserId, peer, 8_000, false);
-      const outboundTotalBytes = report.outboundAudio.bytes + report.outboundVideo.bytes;
       const expectsAudio = Boolean(
         localMicrophoneEnabledRef.current && localStreamRef.current?.getAudioTracks().some((t) => t.readyState === "live"),
       );
@@ -579,17 +640,21 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         (localCameraEnabledRef.current && localStreamRef.current?.getVideoTracks().some((t) => t.readyState === "live")) ||
         (sharingRef.current && displayStreamRef.current?.getVideoTracks().some((t) => t.readyState === "live")),
       );
-      const expectsOutgoing = expectsAudio || expectsVideo;
-      if (allowRecovery && peer.signalingState === "stable" && expectsOutgoing && outboundTotalBytes === 0) {
+      if (allowRecovery && peer.signalingState === "stable" && (expectsAudio || expectsVideo)) {
         const videoInspection = inspectPeerVideoTransceiver(peer);
-        const missingOrBlockedVideo = expectsVideo && (
+        const missingOrBlockedVideo = expectsVideo && report.outboundVideo.bytes === 0 && (
           !videoInspection.sender ||
           !videoInspection.sender.track ||
           videoInspection.needsDirectionUpgrade ||
           videoInspection.isUnnegotiated
         );
-        const audioSender = findRtpSenderByKind(peer, "audio");
-        const missingAudio = expectsAudio && (!audioSender || !audioSender.track);
+        const audioInspection = inspectPeerTransceiverByKind(peer, "audio");
+        const missingAudio = expectsAudio && report.outboundAudio.bytes === 0 && (
+          !audioInspection.sender ||
+          !audioInspection.sender.track ||
+          audioInspection.needsDirectionUpgrade ||
+          audioInspection.isUnnegotiated
+        );
         if (missingOrBlockedVideo || missingAudio) {
           await sendPeerOffer(peer, remoteUserId);
         }
@@ -715,17 +780,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     });
   };
 
-  // Enumerate in-call devices
+  // Enumerate in-call devices (subsequent devicechange refreshes are serialized in the media lifecycle effect)
   useEffect(() => {
     if (!meeting) return;
-    const refreshDevices = () => {
-      void enumerateCallDevices().then(setAvailableDevices);
-    };
-    refreshDevices();
-    const mediaDevices = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
-    if (!mediaDevices?.addEventListener) return;
-    mediaDevices.addEventListener("devicechange", refreshDevices);
-    return () => mediaDevices.removeEventListener("devicechange", refreshDevices);
+    void enumerateCallDevices().then(setAvailableDevices);
   }, [meeting?.id]);
 
   useEffect(() => {
@@ -993,11 +1051,16 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     return peer;
   };
 
-  const startLocalMedia = async (settings?: PreJoinSettings) => {
+  const startLocalMedia = async (settings?: CallInitializationSettings) => {
     if (typeof RTCPeerConnection === "undefined") {
       throw new Error("Video calling is not supported by this browser.");
     }
-    if (!navigator.mediaDevices?.getUserMedia) {
+    const canSkipCapture = Boolean(
+      settings?.skipMutedMicrophoneCapture &&
+      settings.microphoneEnabled === false &&
+      settings.cameraEnabled === false,
+    );
+    if (!navigator.mediaDevices?.getUserMedia && !canSkipCapture) {
       throw new Error("Camera and microphone access requires HTTPS or localhost and a compatible browser.");
     }
     const defaultAudioConstraint: MediaTrackConstraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
@@ -1046,7 +1109,24 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }
     };
 
-    if (settings?.cameraEnabled === false) {
+    if (settings?.skipMutedMicrophoneCapture && settings.microphoneEnabled === false) {
+      if (settings.cameraEnabled === false) {
+        stream = new MediaStream();
+        cameraUnavailable = true;
+      } else {
+        try {
+          stream = await acquireWithBusyRetry({ audio: false, video: videoConstraint });
+        } catch {
+          try {
+            stream = await acquireWithBusyRetry({ audio: false, video: true });
+          } catch (cause) {
+            stream = new MediaStream();
+            cameraUnavailable = true;
+            setNotice(`${getMediaAccessError(cause)} Continuing without active media. You can turn devices on when permissions allow.`);
+          }
+        }
+      }
+    } else if (settings?.cameraEnabled === false) {
       try {
         stream = await acquireWithBusyRetry({ audio: audioConstraint, video: false });
       } catch {
@@ -1112,8 +1192,11 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     setLocalStream(stream);
     syncSelectedCameraState(initialVideoTrack, cameraFacing, settings?.videoDeviceId);
     const initialAudioDeviceId = stream.getAudioTracks()[0]?.getSettings?.().deviceId ?? settings?.audioDeviceId;
-    if (initialAudioDeviceId) setActiveMicId(initialAudioDeviceId);
-    setLocalMicrophoneEnabled(getLocalTrackEnabled(stream, "audio") === true);
+    if (initialAudioDeviceId) {
+      setActiveMicId(initialAudioDeviceId);
+      activeMicIdRef.current = initialAudioDeviceId;
+    }
+    updateLocalMicrophoneEnabledState(getLocalTrackEnabled(stream, "audio") === true);
     pendingP2pCameraSwitchRef.current = cameraUnavailable || !initialVideoTrack;
     pendingP2pDisallowDeviceIdRef.current = undefined;
     pendingP2pSourceFacingRef.current = null;
@@ -1122,31 +1205,62 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   };
 
   const syncLocalDeviceState = async (roomId: string, microphoneEnabled: boolean, cameraEnabled: boolean) => {
-    setLocalMicrophoneEnabled(microphoneEnabled);
+    updateLocalMicrophoneEnabledState(microphoneEnabled);
     setLocalCameraEnabled(cameraEnabled);
     const patch = { muted: !microphoneEnabled, cameraOff: !cameraEnabled };
+    const syncGen = micOperationGenRef.current;
+    const expectedStateGen = (callStateSyncQueueRef.current?.getLatestGen() ?? 0) + 1;
+    authoritativeMicMutedRef.current = {
+      muted: patch.muted,
+      opGen: syncGen,
+      stateGen: expectedStateGen,
+      syncState: "in_flight",
+      reconcileAttempts: 0,
+    };
     setMeeting((current) => current ? {
       ...current,
       participants: current.participants.map((item) => item.userId === userId ? { ...item, ...patch } : item),
     } : current);
-    try {
-      const response = await apiFetch(`/calls/${roomId}/state`, token, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      }) as { data: Participant };
-      setMeeting((current) => current ? {
-        ...current,
-        participants: current.participants.map((item) => item.userId === userId ? response.data : item),
-      } : current);
-    } catch {
-      setError("Your device settings are active locally, but participant status could not be synchronized.");
-    }
+    await callStateSyncQueueRef.current!.enqueue({
+      roomId,
+      patch,
+      opGen: syncGen,
+      onSuccess: (participant, meta) => {
+        if (!meta.isLatest || micOperationGenRef.current !== syncGen || meetingRef.current?.id !== roomId) return;
+        const serverMutedMismatch = typeof participant?.muted === "boolean" && participant.muted !== patch.muted;
+        authoritativeMicMutedRef.current = {
+          muted: patch.muted,
+          opGen: syncGen,
+          stateGen: meta.stateGen,
+          syncState: serverMutedMismatch ? "needs_reconcile" : "synced",
+          reconcileAttempts: 0,
+        };
+        const mergedParticipant = mergeAuthoritativeParticipantMuted(participant);
+        setMeeting((current) => current ? {
+          ...current,
+          participants: current.participants.map((item) => item.userId === userId ? mergedParticipant : item),
+        } : current);
+      },
+      onError: (_cause, meta) => {
+        if (!meta.isLatest || micOperationGenRef.current !== syncGen || meetingRef.current?.id !== roomId) return;
+        authoritativeMicMutedRef.current = {
+          muted: patch.muted,
+          opGen: syncGen,
+          stateGen: meta.stateGen,
+          syncState: "needs_reconcile",
+          reconcileAttempts: 0,
+        };
+        setError("Your device settings are active locally, but participant status could not be synchronized.");
+      },
+    });
   };
 
-  const initializeCallConnection = async (roomId: string, settings?: PreJoinSettings, encryptionKey = meetingEncryptionKeyRef.current) => {
+  const initializeCallConnection = async (roomId: string, settings?: CallInitializationSettings, encryptionKey = meetingEncryptionKeyRef.current) => {
     resetP2PCameraRecoveryAttempt(p2pCameraRecoveryAttemptedRef);
     unloadDispatchedRef.current = false;
+    cancelMicOperations();
+    callStateSyncQueueRef.current?.reset();
+    authoritativeMicMutedRef.current = null;
     pendingMediaRecoveryRef.current = { camera: false, mic: false };
     missingPeerSinceRef.current.clear();
     // 1. Fetch meeting access token from backend
@@ -1489,7 +1603,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
                 }
               }
               const targetTrack = mediaKind === "video" ? activeVideoTrack : activeAudioTrack;
-              if (targetTrack && transceiver.sender && !transceiver.sender.track) {
+              if (targetTrack && transceiver.sender && (!transceiver.sender.track || transceiver.sender.track.readyState === "ended")) {
                 await transceiver.sender.replaceTrack(targetTrack).catch(() => undefined);
               }
             }
@@ -1624,6 +1738,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           }
         } else if (offerPeer) {
           remoteOfferInProgressRef.current.delete(offerPeer);
+          if (peerConnections.current.get(signal.fromUserId) === offerPeer && offerPeer.signalingState === "stable") {
+            peerOfferCoordinatorRef.current?.flush(offerPeer);
+          }
         }
         if (offerContext && negotiationResetControllerRef.current?.getPendingRecoveryId(signal.fromUserId)) {
           setNotice("Media negotiation failed; coordinating a peer reset before retrying P2P.");
@@ -1732,23 +1849,35 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }
     } else if (signal.kind === "PARTICIPANT_STATE") {
       const participant = signal.payload as Participant;
-      setMeeting((current) => current ? { ...current, participants: current.participants.map((item) => item.userId === participant.userId ? participant : item) } : current);
+      const reconciledParticipant = activeMeeting
+        ? applyAuthoritativeMicStateToParticipant(activeMeeting.id, participant)
+        : mergeAuthoritativeParticipantMuted(participant);
+      setMeeting((current) => current ? { ...current, participants: current.participants.map((item) => item.userId === reconciledParticipant.userId ? reconciledParticipant : item) } : current);
     } else if (signal.kind === "MUTE_REQUEST") {
+      const hadUnmuteInFlight = Boolean(
+        callStateSyncQueueRef.current?.hasPendingOrInFlightUnmute() ||
+        (authoritativeMicMutedRef.current?.syncState === "in_flight" && !authoritativeMicMutedRef.current.muted) ||
+        authoritativeMicMutedRef.current?.muted === false,
+      );
+      cancelMicOperations();
+      const muteGen = micOperationGenRef.current;
       localStreamRef.current?.getAudioTracks().forEach((track) => { track.enabled = false; });
-      setLocalMicrophoneEnabled(false);
-      setMeeting((current) => current ? {
-        ...current,
-        participants: current.participants.map((item) => item.userId === userId ? { ...item, muted: true } : item),
-      } : current);
+      updateLocalMicrophoneEnabledState(false);
+      patchLocalParticipantMutedInState(true);
       if (livekitSessionRef.current) {
         void livekitSessionRef.current.setMicrophoneEnabled(false);
       }
-      if (activeMeeting && signal.payload?.forced !== true) {
-        void apiFetch(`/calls/${activeMeeting.id}/state`, token, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ muted: true }),
-        }).catch(() => undefined);
+      if (activeMeeting && (signal.payload?.forced !== true || hadUnmuteInFlight)) {
+        void syncLocalMicrophoneMuteState(activeMeeting.id, false, muteGen);
+      } else if (activeMeeting) {
+        const nextStateGen = callStateSyncQueueRef.current?.advanceGen() ?? 0;
+        authoritativeMicMutedRef.current = {
+          muted: true,
+          opGen: muteGen,
+          stateGen: nextStateGen,
+          syncState: "synced",
+          reconcileAttempts: 0,
+        };
       }
       setNotice(signal.payload?.forced ? "The host muted your microphone." : "The host requested that you mute your microphone.");
     } else if (signal.kind === "REMOVED" || signal.kind === "MEETING_ENDED") {
@@ -1814,9 +1943,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         [...peerConnections.current.keys()].forEach((remoteUserId) => closePeerConnection(remoteUserId));
       }
       resetSignalCursor(response.data.signalCursor ?? 0);
-      meetingRef.current = response.data;
-      setMeeting(response.data);
-      setMessages(await revealChatHistory(response.data.chat ?? [], meetingEncryptionKeyRef.current));
+      const mergedRejoinMeeting = applyAuthoritativeMicStateAndReconcile(response.data);
+      meetingRef.current = mergedRejoinMeeting;
+      setMeeting(mergedRejoinMeeting);
+      setMessages(await revealChatHistory(mergedRejoinMeeting.chat ?? [], meetingEncryptionKeyRef.current));
       setWsReconnectAttempt((attempt) => attempt + 1);
       setError("");
       setNotice(turnAvailable
@@ -1846,10 +1976,11 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       const stateRes = await apiFetch(`/calls/${activeMeeting.id}/state`, token) as { data: Meeting };
       if (meetingRef.current?.id !== activeMeeting.id) return;
       if (stateRes?.data) {
-        meetingRef.current = stateRes.data;
-        setMeeting(stateRes.data);
-        setMessages(await revealChatHistory(stateRes.data.chat ?? [], meetingEncryptionKeyRef.current));
-        reconcileRemotePeers(stateRes.data.participants);
+        const mergedMeeting = applyAuthoritativeMicStateAndReconcile(stateRes.data);
+        meetingRef.current = mergedMeeting;
+        setMeeting(mergedMeeting);
+        setMessages(await revealChatHistory(mergedMeeting.chat ?? [], meetingEncryptionKeyRef.current));
+        reconcileRemotePeers(mergedMeeting.participants);
       }
     } catch (cause) {
       if (meetingRef.current?.id !== activeMeeting.id) return;
@@ -1946,9 +2077,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
           if (data.type === "SIGNAL" && data.signal) {
             void handleSignalRef.current(data.signal, "ws");
           } else if (data.type === "STATE" && data.state) {
-            setMeeting(data.state);
-            reconcileRemotePeers(data.state.participants);
-            void revealChatHistory(data.state.chat ?? [], meetingEncryptionKeyRef.current).then(setMessages);
+            const mergedState = applyAuthoritativeMicStateAndReconcile(data.state);
+            setMeeting(mergedState);
+            reconcileRemotePeers(mergedState.participants);
+            void revealChatHistory(mergedState.chat ?? [], meetingEncryptionKeyRef.current).then(setMessages);
           } else if (data.type === "ERROR" && data.message) {
             setError(data.message);
           }
@@ -2006,9 +2138,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         }
         if (active) {
           const state = await apiFetch(`/calls/${meeting.id}/state`, token) as { data: Meeting };
-          setMeeting(state.data);
-          reconcileRemotePeers(state.data.participants);
-          setMessages(await revealChatHistory(state.data.chat ?? [], meetingEncryptionKeyRef.current));
+          const mergedState = applyAuthoritativeMicStateAndReconcile(state.data);
+          setMeeting(mergedState);
+          reconcileRemotePeers(mergedState.participants);
+          setMessages(await revealChatHistory(mergedState.chat ?? [], meetingEncryptionKeyRef.current));
         }
       } catch (cause) {
         if (active && cause instanceof Error && cause.message === "Join this meeting first.") {
@@ -2139,9 +2272,36 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       ) {
         return;
       }
+      const activeRoomId = meetingRef.current.id;
       pendingMediaRecoveryRef.current.mic = true;
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void recoverInterruptedLocalMediaRef.current?.(false);
+      updateLocalMicrophoneEnabledState(false);
+      patchLocalParticipantMutedInState(true);
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        advanceMicGenForInterruption(true);
+        setNotice("Microphone paused while in the background. Restoring when the app returns to the foreground…");
+        void syncLocalMicrophoneMuteState(activeRoomId, false, micOperationGenRef.current);
+        return;
+      }
+      setNotice("Microphone was interrupted. Restoring audio…");
+      const recoverFn = recoverInterruptedLocalMediaRef.current;
+      if (
+        !recoverFn ||
+        !navigator.mediaDevices?.getUserMedia ||
+        localMediaRecoveryInFlightRef.current.mic ||
+        manualMicOpInFlightRef.current
+      ) {
+        const shouldAbortInFlight = !(
+          manualMicOpInFlightRef.current &&
+          manualMicOpPhaseRef.current === "acquiring_or_publishing" &&
+          activeManualMicOpModeRef.current === "switch"
+        );
+        if (shouldAbortInFlight) {
+          advanceMicGenForInterruption(true);
+        }
+        void syncLocalMicrophoneMuteState(activeRoomId, false, micOperationGenRef.current);
+        return;
+      }
+      void recoverFn(false);
     };
 
     videoTrack?.addEventListener?.("ended", handleVideoEnded);
@@ -2155,49 +2315,89 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   // Media lifecycle: device connection / disconnection
   useEffect(() => {
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.addEventListener) return;
+    let effectActive = true;
     const handleDeviceChange = async () => {
+      if (deviceChangeSyncInFlightRef.current) {
+        deviceChangeDirtyRef.current = true;
+        return;
+      }
+      deviceChangeSyncInFlightRef.current = true;
       try {
-        const devices = await enumerateCallDevices();
-        setAvailableDevices(devices);
-        if (cameraSwitchBusyRef.current || !meeting || sharing) return;
-        if (activeMicId && !devices.audioInputs.some((d) => d.deviceId === activeMicId)) {
-          setNotice("Microphone disconnected; switching to default input.");
-          const defaultMic = devices.audioInputs[0]?.deviceId || "";
-          setActiveMicId(defaultMic);
-          activeMicIdRef.current = defaultMic;
-          if (livekitSessionRef.current && defaultMic) {
-            void livekitSessionRef.current.switchMicrophone(defaultMic);
-          } else if (callProviderRef.current === "p2p" && localMicrophoneEnabledRef.current) {
-            pendingMediaRecoveryRef.current.mic = true;
-            void recoverInterruptedLocalMediaRef.current?.(false);
+        do {
+          deviceChangeDirtyRef.current = false;
+          const devices = await enumerateCallDevices();
+          if (!effectActive) return;
+          setAvailableDevices(devices);
+          if (cameraSwitchBusyRef.current || !meeting || sharing) return;
+          const activeMeeting = meetingRef.current ?? meeting;
+          const currentMicId = activeMicIdRef.current;
+          if (currentMicId && !devices.audioInputs.some((d) => d.deviceId === currentMicId)) {
+            setNotice("Microphone disconnected; switching to default input.");
+            const defaultMic = devices.audioInputs[0]?.deviceId || "";
+            setActiveMicId(defaultMic);
+            activeMicIdRef.current = defaultMic;
+            if (livekitSessionRef.current && defaultMic) {
+              void livekitSessionRef.current.switchMicrophone(defaultMic);
+            } else if (callProviderRef.current === "p2p" && (localMicrophoneEnabledRef.current || pendingMediaRecoveryRef.current.mic)) {
+              pendingMediaRecoveryRef.current.mic = true;
+              if (localMediaRecoveryInFlightRef.current.mic) {
+                queuedMicRecoveryRef.current = true;
+              } else {
+                void recoverInterruptedLocalMediaRef.current?.(false);
+              }
+            }
+          } else if (
+            callProviderRef.current === "p2p" &&
+            pendingMediaRecoveryRef.current.mic &&
+            devices.audioInputs.length > 0
+          ) {
+            if (!currentMicId) {
+              const defaultMic = devices.audioInputs[0]?.deviceId || "";
+              if (defaultMic) {
+                setActiveMicId(defaultMic);
+                activeMicIdRef.current = defaultMic;
+              }
+            }
+            setNotice("Audio input detected; restoring microphone…");
+            if (localMediaRecoveryInFlightRef.current.mic) {
+              queuedMicRecoveryRef.current = true;
+            } else {
+              void recoverInterruptedLocalMediaRef.current?.(false);
+            }
           }
-        }
-        if (activeCameraId && devices.videoInputs.length > 0 && !devices.videoInputs.some((d) => d.deviceId === activeCameraId)) {
-          setNotice("Camera disconnected; switching to default video device.");
-          const defaultCam = devices.videoInputs[0]?.deviceId || "";
-          setActiveCameraId(defaultCam);
-          activeCameraIdRef.current = defaultCam;
-          if (livekitSessionRef.current && defaultCam && localCameraEnabled) {
-            const operation = beginCameraOperation(meeting.id);
-            if (!operation) return;
-            void livekitSessionRef.current
-              .switchCamera(defaultCam, inferCameraFacingMode(devices.videoInputs[0]?.label), operation.signal)
-              .then(() => {
-                if (isCameraOperationCurrent(operation)) refreshLiveKitLocalStream(true);
-              })
-              .finally(() => finishCameraOperation(operation));
-          } else if (callProviderRef.current === "p2p" && localCameraEnabled) {
-            pendingMediaRecoveryRef.current.camera = true;
-            void recoverInterruptedLocalMediaRef.current?.(true);
+          const currentCameraId = activeCameraIdRef.current;
+          if (currentCameraId && devices.videoInputs.length > 0 && !devices.videoInputs.some((d) => d.deviceId === currentCameraId)) {
+            setNotice("Camera disconnected; switching to default video device.");
+            const defaultCam = devices.videoInputs[0]?.deviceId || "";
+            setActiveCameraId(defaultCam);
+            activeCameraIdRef.current = defaultCam;
+            if (livekitSessionRef.current && defaultCam && localCameraEnabledRef.current) {
+              const operation = beginCameraOperation(activeMeeting.id);
+              if (!operation) continue;
+              void livekitSessionRef.current
+                .switchCamera(defaultCam, inferCameraFacingMode(devices.videoInputs[0]?.label), operation.signal)
+                .then(() => {
+                  if (isCameraOperationCurrent(operation)) refreshLiveKitLocalStream(true);
+                })
+                .finally(() => finishCameraOperation(operation));
+            } else if (callProviderRef.current === "p2p" && localCameraEnabledRef.current) {
+              pendingMediaRecoveryRef.current.camera = true;
+              void recoverInterruptedLocalMediaRef.current?.(true);
+            }
           }
-        }
+        } while (deviceChangeDirtyRef.current && effectActive);
       } catch {
         // Ignore device enumeration error
+      } finally {
+        deviceChangeSyncInFlightRef.current = false;
       }
     };
 
     navigator.mediaDevices.addEventListener("devicechange", handleDeviceChange);
     return () => {
+      effectActive = false;
+      deviceChangeDirtyRef.current = false;
+      deviceChangeSyncInFlightRef.current = false;
       navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
     };
   }, [activeMicId, activeCameraId, meeting?.id, sharing, localCameraEnabled]);
@@ -2221,6 +2421,12 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       try {
         const response = await apiFetch(`/calls/${encodeURIComponent(saved.id)}/join`, token, { method: "POST" }) as { data: Meeting };
         if (!active) return;
+        const joinedLocalParticipant = response.data.participants.find((participant) => participant.userId === userId);
+        const resumeSettings: CallInitializationSettings = {
+          microphoneEnabled: joinedLocalParticipant?.muted === false,
+          cameraEnabled: joinedLocalParticipant ? !joinedLocalParticipant.cameraOff : false,
+          skipMutedMicrophoneCapture: joinedLocalParticipant?.muted !== false,
+        };
         cameraOperationsRef.current.activateSession(response.data.id);
         cameraVerificationRef.current = null;
         resetSignalCursor(response.data.signalCursor ?? 0);
@@ -2229,7 +2435,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         setMeeting(response.data);
         setMessages(await revealChatHistory(response.data.chat ?? [], encryptionKey));
         saveActiveMeetingSession(response.data);
-        await initializeCallConnection(response.data.id, undefined, encryptionKey);
+        await initializeCallConnection(response.data.id, resumeSettings, encryptionKey);
         if (!active) return;
         setCallConnectionReady(true);
         void loadMeetingChatAndFiles(response.data.id, encryptionKey);
@@ -2282,6 +2488,9 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     cameraSwitchBusyRef.current = false;
     cameraVerificationRef.current = null;
     unloadDispatchedRef.current = notify;
+    cancelMicOperations();
+    callStateSyncQueueRef.current?.reset();
+    authoritativeMicMutedRef.current = null;
     pendingMediaRecoveryRef.current = { camera: false, mic: false };
     missingPeerSinceRef.current.clear();
     initialOfferRetryControllerRef.current?.clearAll();
@@ -2428,6 +2637,526 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     setP2PCameraRecoveryRequired(true);
     setError("A camera sender could not be restored or detached safely. Leave and rejoin the call to repair its video connections.");
   };
+
+  type MicOperationHandle = {
+    gen: number;
+    controller: AbortController;
+    roomId: string | null;
+  };
+
+  function updateLocalMicrophoneEnabledState(enabled: boolean) {
+    localMicrophoneEnabledRef.current = enabled;
+    setLocalMicrophoneEnabled(enabled);
+  }
+
+  function patchLocalParticipantMutedInState(muted: boolean) {
+    setMeeting((current) => current ? {
+      ...current,
+      participants: current.participants.map((item) =>
+        item.userId === userId ? { ...item, muted } : item),
+    } : current);
+  }
+
+  function beginMicOperation(): MicOperationHandle {
+    micOperationAbortRef.current?.abort();
+    micOperationGenRef.current += 1;
+    const controller = new AbortController();
+    micOperationAbortRef.current = controller;
+    return {
+      gen: micOperationGenRef.current,
+      controller,
+      roomId: meetingRef.current?.id ?? null,
+    };
+  }
+
+  function advanceMicGenForInterruption(abortInFlight = true) {
+    if (abortInFlight) {
+      micOperationAbortRef.current?.abort();
+      micOperationAbortRef.current = null;
+      activeMicRecoveryOpRef.current = null;
+      activeManualMicOpRef.current = null;
+      activeManualMicOpModeRef.current = null;
+      manualMicOpPhaseRef.current = "none";
+      localMediaRecoveryInFlightRef.current.mic = false;
+      manualMicOpInFlightRef.current = false;
+      queuedMicRecoveryRef.current = false;
+    }
+    micOperationGenRef.current += 1;
+  }
+
+  function cancelMicOperations() {
+    advanceMicGenForInterruption(true);
+    pendingMediaRecoveryRef.current.mic = false;
+  }
+
+  function isMicOperationCurrent(op: MicOperationHandle): boolean {
+    return (
+      micOperationGenRef.current === op.gen &&
+      !op.controller.signal.aborted &&
+      op.roomId !== null &&
+      meetingRef.current?.id === op.roomId &&
+      callProviderRef.current === "p2p" &&
+      !livekitSessionRef.current
+    );
+  }
+
+  function mergeAuthoritativeParticipantMuted(participant: Participant): Participant {
+    if (callProviderRef.current !== "p2p" || livekitSessionRef.current) {
+      return participant;
+    }
+    const currentAuth = authoritativeMicMutedRef.current;
+    if (!currentAuth || participant.userId !== userId) {
+      return participant;
+    }
+    return participant.muted === currentAuth.muted
+      ? participant
+      : { ...participant, muted: currentAuth.muted };
+  }
+
+  function applyAuthoritativeMicStateToParticipant(roomId: string, participant: Participant): Participant {
+    if (callProviderRef.current !== "p2p" || livekitSessionRef.current || participant.userId !== userId) {
+      return participant;
+    }
+    const currentAuth = authoritativeMicMutedRef.current;
+    if (!currentAuth) {
+      return participant;
+    }
+    const serverMuted = Boolean(participant.muted);
+    if (serverMuted !== currentAuth.muted) {
+      if (
+        currentAuth.syncState !== "in_flight" &&
+        !callStateSyncQueueRef.current?.isBusy() &&
+        currentAuth.opGen === micOperationGenRef.current &&
+        currentAuth.reconcileAttempts < 2
+      ) {
+        void syncLocalMicrophoneMuteState(roomId, !currentAuth.muted, currentAuth.opGen, {
+          isReconcile: true,
+        });
+      }
+      return { ...participant, muted: currentAuth.muted };
+    }
+    if (
+      currentAuth.syncState === "needs_reconcile" &&
+      !callStateSyncQueueRef.current?.isBusy() &&
+      currentAuth.opGen === micOperationGenRef.current
+    ) {
+      currentAuth.syncState = "synced";
+      currentAuth.reconcileAttempts = 0;
+    }
+    return participant;
+  }
+
+  async function syncLocalMicrophoneMuteState(
+    roomId: string,
+    enabled: boolean,
+    opGen: number,
+    options: { successNotice?: string; errorOnSyncFailure?: boolean; isReconcile?: boolean } = {},
+  ) {
+    if (opGen < micOperationGenRef.current) return;
+    const desiredMuted = !enabled;
+    const priorReconcileAttempts = options.isReconcile
+      ? (authoritativeMicMutedRef.current?.reconcileAttempts ?? 0) + 1
+      : 0;
+    const expectedStateGen = (callStateSyncQueueRef.current?.getLatestGen() ?? 0) + 1;
+    patchLocalParticipantMutedInState(desiredMuted);
+    authoritativeMicMutedRef.current = {
+      muted: desiredMuted,
+      opGen,
+      stateGen: expectedStateGen,
+      syncState: "in_flight",
+      reconcileAttempts: priorReconcileAttempts,
+    };
+    await callStateSyncQueueRef.current!.enqueue({
+      roomId,
+      patch: { muted: desiredMuted },
+      opGen,
+      isReconcile: options.isReconcile,
+      reconcileAttempts: priorReconcileAttempts,
+      onSuccess: (participant, meta) => {
+        if (meetingRef.current?.id !== roomId) return;
+        if (!meta.isLatest || micOperationGenRef.current !== opGen) {
+          return;
+        }
+        const serverMutedMismatch = typeof participant?.muted === "boolean" && participant.muted !== desiredMuted;
+        authoritativeMicMutedRef.current = {
+          muted: desiredMuted,
+          opGen,
+          stateGen: meta.stateGen,
+          syncState: serverMutedMismatch ? "needs_reconcile" : "synced",
+          reconcileAttempts: serverMutedMismatch ? priorReconcileAttempts : 0,
+        };
+        const mergedParticipant = mergeAuthoritativeParticipantMuted(participant);
+        setMeeting((current) => current ? {
+          ...current,
+          participants: current.participants.map((item) =>
+            item.userId === userId ? mergedParticipant : item),
+        } : current);
+        if (options.successNotice) {
+          setNotice(options.successNotice);
+        }
+      },
+      onError: (cause, meta) => {
+        if (meetingRef.current?.id !== roomId || !meta.isLatest || micOperationGenRef.current !== opGen) return;
+        authoritativeMicMutedRef.current = {
+          muted: desiredMuted,
+          opGen,
+          stateGen: meta.stateGen,
+          syncState: "needs_reconcile",
+          reconcileAttempts: priorReconcileAttempts,
+        };
+        if (options.errorOnSyncFailure) {
+          setError(`${cause instanceof Error ? cause.message : "Could not sync the device state."} Your microphone was changed locally.`);
+        }
+      },
+    });
+  }
+
+  function applyAuthoritativeMicStateAndReconcile(serverMeeting: Meeting): Meeting {
+    if (callProviderRef.current !== "p2p" || livekitSessionRef.current) {
+      return serverMeeting;
+    }
+    const currentAuth = authoritativeMicMutedRef.current;
+    if (!currentAuth) {
+      return serverMeeting;
+    }
+    const serverLocal = serverMeeting.participants.find((item) => item.userId === userId);
+    if (!serverLocal) {
+      return serverMeeting;
+    }
+    const reconciledLocal = applyAuthoritativeMicStateToParticipant(serverMeeting.id, serverLocal);
+    if (reconciledLocal === serverLocal) {
+      return serverMeeting;
+    }
+    return {
+      ...serverMeeting,
+      participants: serverMeeting.participants.map((item) =>
+        item.userId === userId ? reconciledLocal : item),
+    };
+  }
+
+  async function captureAndPublishP2PMicrophone(options: {
+    op: MicOperationHandle;
+    roomId: string;
+    isRecovery: boolean;
+    allowDefaultFallback: boolean;
+    preferredDeviceId?: string;
+    targetEnabled: boolean;
+    successNotice: string;
+    defaultFallbackNotice: string;
+    preserveDeviceIdOnSuccess?: string;
+  }): Promise<boolean> {
+    if (!p2pAudioPublishQueueRef.current!.isIdle()) {
+      await p2pAudioPublishQueueRef.current!.waitForIdle();
+    }
+    if (!isMicOperationCurrent(options.op)) {
+      return false;
+    }
+    const previousStream = localStreamRef.current;
+    const previousAudioTracks = previousStream?.getAudioTracks() ?? [];
+    const previousLiveAudio = previousAudioTracks.find((track) => track.readyState === "live") ?? null;
+    const wasPreviousLiveEnabled = Boolean(previousLiveAudio?.enabled);
+    const wasUiMicEnabled = localMicrophoneEnabledRef.current;
+    const renegotiateRollbackPeer = (peer: RTCPeerConnection) => {
+      const entry = [...peerConnections.current.entries()].find(([, candidate]) => candidate === peer);
+      return entry ? sendPeerOfferAndWait(peer, entry[0]) : Promise.resolve(false);
+    };
+
+    const handleCaptureOrPublishFailure = (errorMessage: string, rollbackOk = true) => {
+      if (options.isRecovery) {
+        pendingMediaRecoveryRef.current.mic = true;
+        for (const oldTrack of previousAudioTracks) {
+          if (oldTrack.readyState === "live") {
+            oldTrack.enabled = false;
+          }
+        }
+        updateLocalMicrophoneEnabledState(false);
+        void syncLocalMicrophoneMuteState(options.roomId, false, options.op.gen);
+      } else if (previousLiveAudio && previousLiveAudio.readyState === "live") {
+        if (rollbackOk) {
+          previousLiveAudio.enabled = wasPreviousLiveEnabled;
+          updateLocalMicrophoneEnabledState(wasUiMicEnabled);
+        } else {
+          previousLiveAudio.enabled = false;
+          pendingMediaRecoveryRef.current.mic = true;
+          updateLocalMicrophoneEnabledState(false);
+          void syncLocalMicrophoneMuteState(options.roomId, false, options.op.gen);
+        }
+      } else if (options.targetEnabled || previousAudioTracks.length > 0) {
+        for (const oldTrack of previousAudioTracks) {
+          if (oldTrack.readyState === "live") {
+            oldTrack.enabled = false;
+          }
+        }
+        if (previousAudioTracks.length > 0) {
+          pendingMediaRecoveryRef.current.mic = true;
+        }
+        updateLocalMicrophoneEnabledState(false);
+        if (previousAudioTracks.length > 0 || authoritativeMicMutedRef.current?.muted !== true) {
+          void syncLocalMicrophoneMuteState(options.roomId, false, options.op.gen);
+        }
+      }
+      setError(errorMessage);
+    };
+
+    let captured: Awaited<ReturnType<typeof acquireP2PAudioTrack>>;
+    try {
+      captured = await acquireP2PAudioTrack({
+        preferredDeviceId: options.preferredDeviceId,
+        allowDefaultFallback: options.allowDefaultFallback,
+        signal: options.op.controller.signal,
+      });
+    } catch (micErr) {
+      if (!isMicOperationCurrent(options.op) || micErr instanceof AudioOperationCancelledError) {
+        return false;
+      }
+      handleCaptureOrPublishFailure(getMediaAccessError(micErr), true);
+      return false;
+    }
+
+    if (!isMicOperationCurrent(options.op)) {
+      stopTrackIfLive(captured.track);
+      return false;
+    }
+
+    captured.track.enabled = options.targetEnabled;
+    const combinedStream = new MediaStream([
+      captured.track,
+      ...(previousStream?.getVideoTracks().filter((track) => track.readyState !== "ended") ?? []),
+    ]);
+
+    const publishOutcome = await p2pAudioPublishQueueRef.current!.enqueue(async (): Promise<{
+      ok: boolean;
+      committed?: boolean;
+      cancelled?: boolean;
+      rollbackOk?: boolean;
+      error?: string;
+    }> => {
+      if (!isMicOperationCurrent(options.op)) {
+        return { ok: false, cancelled: true, rollbackOk: true };
+      }
+
+      const initialPublish = await publishP2PAudioTrack({
+        peers: peerConnections.current.entries(),
+        nextTrack: captured.track,
+        stream: combinedStream,
+        previousTrack: previousLiveAudio,
+        signal: options.op.controller.signal,
+        isCurrent: () => isMicOperationCurrent(options.op),
+        renegotiatePeer: (peer, remoteUserId, signal) => sendPeerOfferAndWait(peer, remoteUserId, false, signal),
+      });
+
+      const enforceMutedRollbackTrackState = () => {
+        const shouldMuteRestoredTrack =
+          authoritativeMicMutedRef.current?.muted === true || !localMicrophoneEnabledRef.current;
+        if (shouldMuteRestoredTrack) {
+          for (const oldTrack of previousAudioTracks) {
+            if (oldTrack.readyState === "live") {
+              oldTrack.enabled = false;
+            }
+          }
+        }
+      };
+
+      if (!initialPublish.ok) {
+        enforceMutedRollbackTrackState();
+        let rollbackOk = initialPublish.rollbackOk !== false;
+        if (authoritativeMicMutedRef.current?.muted === true || !localMicrophoneEnabledRef.current) {
+          // Re-run with disabled previousLiveAudio if a mute arrived while initialPublish rolled back
+          const recheckRollback = await rollbackPublishedAudioPeers(
+            initialPublish.replacement.outcomes,
+            previousLiveAudio,
+            captured.track,
+            { renegotiatePeer: renegotiateRollbackPeer },
+          );
+          rollbackOk = rollbackOk && recheckRollback.ok;
+        }
+        return {
+          ok: false,
+          cancelled: initialPublish.cancelled,
+          rollbackOk,
+          error: initialPublish.error,
+        };
+      }
+
+      const attachedOutcomes: OutgoingTrackPeerOutcome[] = [...initialPublish.replacement.outcomes];
+      // Make combinedStream current so any peer created from here on inherits captured.track,
+      // then verify bounded convergence across all active peers before stopping previousAudioTracks.
+      localStreamRef.current = combinedStream;
+
+      const MAX_RECONCILE_PASSES = 4;
+      let converged = false;
+      let laggingError: string | undefined;
+      let laggingCancelled = false;
+
+      for (let attempt = 0; attempt <= MAX_RECONCILE_PASSES; attempt += 1) {
+        if (!isMicOperationCurrent(options.op)) {
+          laggingCancelled = true;
+          break;
+        }
+        if (captured.track.readyState !== "live") {
+          laggingError = "Microphone track ended before it could be published.";
+          break;
+        }
+        const laggingPeers: Array<[string, RTCPeerConnection]> = [];
+        let duplicateError: string | undefined;
+        for (const [remoteUserId, peer] of peerConnections.current.entries()) {
+          if (peer.signalingState === "closed" || peer.connectionState === "closed") continue;
+          const activeAudioCount = countActiveSendingSendersByKind(peer, "audio");
+          if (activeAudioCount > 1) {
+            duplicateError = "Duplicate outgoing audio senders detected while synchronizing participants.";
+            break;
+          }
+          const inspection = inspectPeerTransceiverByKind(peer, "audio");
+          if (
+            !inspection.sender ||
+            inspection.sender.transport?.state === "closed" ||
+            inspection.sender.track !== captured.track ||
+            inspection.needsDirectionUpgrade ||
+            inspection.isUnnegotiated
+          ) {
+            laggingPeers.push([remoteUserId, peer]);
+          }
+        }
+        if (duplicateError) {
+          laggingError = duplicateError;
+          break;
+        }
+        if (!laggingPeers.length) {
+          converged = true;
+          break;
+        }
+        if (attempt === MAX_RECONCILE_PASSES) {
+          laggingError = "Could not finish synchronizing microphone audio across all newly joined participants.";
+          break;
+        }
+
+        const laggingPublish = await publishP2PAudioTrack({
+          peers: laggingPeers,
+          nextTrack: captured.track,
+          stream: combinedStream,
+          previousTrack: previousLiveAudio,
+          signal: options.op.controller.signal,
+          isCurrent: () => isMicOperationCurrent(options.op),
+          renegotiatePeer: (peer, remoteUserId, signal) => sendPeerOfferAndWait(peer, remoteUserId, false, signal),
+        });
+        attachedOutcomes.push(...laggingPublish.replacement.outcomes);
+        if (!laggingPublish.ok) {
+          laggingCancelled = Boolean(laggingPublish.cancelled);
+          laggingError = laggingPublish.error;
+          break;
+        }
+      }
+
+      if (!converged || laggingCancelled || laggingError || !isMicOperationCurrent(options.op) || captured.track.readyState !== "live") {
+        // Restore localStreamRef first so no peer created after this point inherits captured.track,
+        // then account for every active peer that might already hold captured.track before stopping it.
+        localStreamRef.current = previousStream;
+        enforceMutedRollbackTrackState();
+
+        const rollbackOutcomes: OutgoingTrackPeerOutcome[] = [...attachedOutcomes];
+        const accountedPeers = new Set(
+          attachedOutcomes
+            .filter((outcome) => Boolean(outcome.attachedDuringAttempt && !outcome.alreadyAttached && outcome.sender))
+            .map((outcome) => outcome.peer),
+        );
+        for (const peer of peerConnections.current.values()) {
+          if (peer.signalingState === "closed" || peer.connectionState === "closed" || accountedPeers.has(peer)) {
+            continue;
+          }
+          const sendEntries = peer.getSenders?.() ?? [];
+          for (const sender of sendEntries) {
+            if (sender.track === captured.track) {
+              const transceiver = typeof peer.getTransceivers === "function"
+                ? peer.getTransceivers().find((item) => item.sender === sender)
+                : undefined;
+              rollbackOutcomes.push({
+                peer,
+                sender,
+                transceiver,
+                status: "failed",
+                renegotiationRequired: false,
+                renegotiated: false,
+                attachedDuringAttempt: "replaced",
+                attachedTrack: captured.track,
+              });
+            }
+          }
+        }
+
+        const rollback = await rollbackPublishedAudioPeers(
+          rollbackOutcomes,
+          previousLiveAudio,
+          captured.track,
+          { renegotiatePeer: renegotiateRollbackPeer },
+        );
+        return {
+          ok: false,
+          cancelled: laggingCancelled || !isMicOperationCurrent(options.op),
+          rollbackOk: rollback.ok,
+          error: laggingError ?? (
+            captured.track.readyState !== "live"
+              ? "Microphone track ended before it could be published."
+              : "Microphone publishing was cancelled."
+          ),
+        };
+      }
+
+      for (const oldTrack of previousAudioTracks) {
+        if (oldTrack !== captured.track && oldTrack.readyState !== "ended") {
+          oldTrack.stop();
+        }
+      }
+      return { ok: true, committed: true, rollbackOk: true };
+    });
+    if (!publishOutcome.ok) {
+      stopTrackIfLive(captured.track);
+      if (publishOutcome.cancelled || !isMicOperationCurrent(options.op)) {
+        return false;
+      }
+      handleCaptureOrPublishFailure(
+        publishOutcome.error ?? "Could not publish microphone audio to call participants.",
+        publishOutcome.rollbackOk !== false,
+      );
+      return false;
+    }
+
+    // Track is already committed on peers and previous tracks were stopped; synchronize React state
+    // and never stop a newly committed track merely because a newer generation arrived right after commit.
+    if (localStreamRef.current === combinedStream) {
+      setLocalStream(combinedStream);
+    }
+
+    const nextDeviceId = captured.deviceId ?? options.preserveDeviceIdOnSuccess;
+    if (localStreamRef.current === combinedStream) {
+      if (nextDeviceId) {
+        setActiveMicId(nextDeviceId);
+        activeMicIdRef.current = nextDeviceId;
+      } else if (captured.usedDefaultFallback) {
+        setActiveMicId("");
+        activeMicIdRef.current = "";
+      }
+    }
+
+    if (!isMicOperationCurrent(options.op)) {
+      if (localStreamRef.current === combinedStream && (authoritativeMicMutedRef.current?.muted === true || !localMicrophoneEnabledRef.current)) {
+        captured.track.enabled = false;
+      }
+      return false;
+    }
+
+    pendingMediaRecoveryRef.current.mic = false;
+    updateLocalMicrophoneEnabledState(options.targetEnabled);
+    setError("");
+    const noticeMessage = captured.usedDefaultFallback ? options.defaultFallbackNotice : options.successNotice;
+    if (activeManualMicOpRef.current === options.op) {
+      manualMicOpPhaseRef.current = "syncing_state";
+    }
+    await syncLocalMicrophoneMuteState(options.roomId, options.targetEnabled, options.op.gen, {
+      successNotice: noticeMessage,
+      errorOnSyncFailure: !options.isRecovery,
+    });
+    return true;
+  }
 
   const verifyOutgoingVideoAfterSwitch = async (nextTrack: MediaStreamTrack) => {
     abortOutgoingVideoVerification();
@@ -2832,6 +3561,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }
       if (localMicrophoneEnabledRef.current && isTrackEnded(localStreamRef.current?.getAudioTracks()[0])) {
         pendingMediaRecoveryRef.current.mic = true;
+        advanceMicGenForInterruption(true);
+        updateLocalMicrophoneEnabledState(false);
+        patchLocalParticipantMutedInState(true);
+        void syncLocalMicrophoneMuteState(activeMeeting.id, false, micOperationGenRef.current);
       }
       return;
     }
@@ -2854,50 +3587,62 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       return;
     }
 
-    if (callProviderRef.current !== "p2p" || !navigator.mediaDevices?.getUserMedia) return;
+    if (callProviderRef.current !== "p2p") return;
 
     const currentAudio = localStreamRef.current?.getAudioTracks()[0] ?? null;
-    if (
-      localMicrophoneEnabledRef.current &&
-      (pendingMediaRecoveryRef.current.mic || isTrackEnded(currentAudio)) &&
-      !localMediaRecoveryInFlightRef.current.mic
-    ) {
+    const needsMicRecovery =
+      pendingMediaRecoveryRef.current.mic ||
+      (localMicrophoneEnabledRef.current && isTrackEnded(currentAudio));
+    if (needsMicRecovery && !navigator.mediaDevices?.getUserMedia) {
+      pendingMediaRecoveryRef.current.mic = true;
+      advanceMicGenForInterruption(true);
+      updateLocalMicrophoneEnabledState(false);
+      if (authoritativeMicMutedRef.current?.muted !== true) {
+        void syncLocalMicrophoneMuteState(activeMeeting.id, false, micOperationGenRef.current);
+      }
+    } else if (needsMicRecovery && !localMediaRecoveryInFlightRef.current.mic && !manualMicOpInFlightRef.current) {
+      const op = beginMicOperation();
+      activeMicRecoveryOpRef.current = op;
       localMediaRecoveryInFlightRef.current.mic = true;
       try {
-        const micStream = await navigator.mediaDevices.getUserMedia({
-          audio: activeMicIdRef.current
-            ? { deviceId: { exact: activeMicIdRef.current } }
-            : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false,
+        await captureAndPublishP2PMicrophone({
+          op,
+          roomId: activeMeeting.id,
+          isRecovery: true,
+          allowDefaultFallback: true,
+          preferredDeviceId: activeMicIdRef.current || undefined,
+          targetEnabled: true,
+          successNotice: "Microphone restored.",
+          defaultFallbackNotice: "Microphone restored using your default input.",
         });
-        const nextMicTrack = micStream.getAudioTracks()[0] ?? null;
-        if (nextMicTrack && meetingRef.current?.id === activeMeeting.id && localMicrophoneEnabledRef.current) {
-          nextMicTrack.enabled = true;
-          await replaceOutgoingTrackByKind(peerConnections.current.values(), "audio", nextMicTrack);
-          const nextStream = new MediaStream([
-            nextMicTrack,
-            ...(localStreamRef.current?.getVideoTracks().filter((track) => track.readyState !== "ended") ?? []),
-          ]);
-          for (const [remoteUserId, peer] of peerConnections.current.entries()) {
-            if (peer.connectionState === "closed" || peer.signalingState === "closed") continue;
-            if (!findRtpSenderByKind(peer, "audio")) {
-              peer.addTrack(nextMicTrack, nextStream);
-              void sendPeerOffer(peer, remoteUserId);
+      } finally {
+        if (activeMicRecoveryOpRef.current === op) {
+          activeMicRecoveryOpRef.current = null;
+          localMediaRecoveryInFlightRef.current.mic = false;
+          if (queuedMicRecoveryRef.current) {
+            queuedMicRecoveryRef.current = false;
+            if (
+              pendingMediaRecoveryRef.current.mic &&
+              !manualMicOpInFlightRef.current &&
+              meetingRef.current?.id === activeMeeting.id &&
+              callProviderRef.current === "p2p" &&
+              !livekitSessionRef.current &&
+              (typeof document === "undefined" || document.visibilityState === "visible")
+            ) {
+              void recoverInterruptedLocalMediaRef.current?.(allowCameraDisableFallback);
             }
           }
-          if (currentAudio && currentAudio !== nextMicTrack && currentAudio.readyState !== "ended") currentAudio.stop();
-          localStreamRef.current = nextStream;
-          setLocalStream(nextStream);
-          if (nextMicTrack.getSettings?.().deviceId) setActiveMicId(nextMicTrack.getSettings().deviceId!);
-          pendingMediaRecoveryRef.current.mic = false;
-        } else {
-          micStream.getTracks().forEach((track) => { if (track.readyState !== "ended") track.stop(); });
         }
-      } catch {
-        // Keep pending flag so foreground/network recovery can retry if needed.
-      } finally {
-        localMediaRecoveryInFlightRef.current.mic = false;
       }
+    } else if (
+      pendingMediaRecoveryRef.current.mic &&
+      !localMicrophoneEnabledRef.current &&
+      !localMediaRecoveryInFlightRef.current.mic &&
+      !manualMicOpInFlightRef.current &&
+      authoritativeMicMutedRef.current?.muted !== true
+    ) {
+      advanceMicGenForInterruption(true);
+      void syncLocalMicrophoneMuteState(activeMeeting.id, false, micOperationGenRef.current);
     }
 
     const currentVideo = localStreamRef.current?.getVideoTracks()[0] ?? null;
@@ -2939,46 +3684,103 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
   };
   recoverInterruptedLocalMediaRef.current = recoverInterruptedLocalMedia;
 
+  const toggleP2PMicrophone = async () => {
+    const activeMeeting = meetingRef.current;
+    if (!activeMeeting) return;
+    const currentlyEnabled = localMicrophoneEnabledRef.current;
+    const op = beginMicOperation();
+    activeManualMicOpRef.current = op;
+    activeManualMicOpModeRef.current = currentlyEnabled ? "mute" : "unmute";
+    manualMicOpPhaseRef.current = "acquiring_or_publishing";
+    manualMicOpInFlightRef.current = true;
+    try {
+      if (currentlyEnabled) {
+        pendingMediaRecoveryRef.current.mic = false;
+        queuedMicRecoveryRef.current = false;
+        setLocalTrackEnabled(localStreamRef.current, "audio", false);
+        updateLocalMicrophoneEnabledState(false);
+        manualMicOpPhaseRef.current = "syncing_state";
+        await syncLocalMicrophoneMuteState(activeMeeting.id, false, op.gen, {
+          successNotice: "Microphone muted.",
+          errorOnSyncFailure: true,
+        });
+        return;
+      }
+
+      // Wait for any previous cancelled rollback before inspecting localStreamRef / taking ownership.
+      if (!p2pAudioPublishQueueRef.current!.isIdle()) {
+        await p2pAudioPublishQueueRef.current!.waitForIdle();
+      }
+      if (!isMicOperationCurrent(op)) return;
+
+      const existingTrack = localStreamRef.current?.getAudioTracks().find((track) => track.readyState === "live") ?? null;
+      if (existingTrack) {
+        const published = await publishP2PAudioTrack({
+          publishQueue: p2pAudioPublishQueueRef.current!,
+          peers: peerConnections.current.entries(),
+          nextTrack: existingTrack,
+          stream: localStreamRef.current,
+          previousTrack: existingTrack,
+          signal: op.controller.signal,
+          isCurrent: () => isMicOperationCurrent(op),
+          renegotiatePeer: (peer, remoteUserId, signal) => sendPeerOfferAndWait(peer, remoteUserId, false, signal),
+        });
+        if (published.cancelled || !isMicOperationCurrent(op)) {
+          existingTrack.enabled = false;
+          return;
+        }
+        if (!published.ok) {
+          existingTrack.enabled = false;
+          updateLocalMicrophoneEnabledState(false);
+          setError(published.error ?? "Could not attach your microphone to the call. Your microphone remains muted.");
+          return;
+        }
+        if (existingTrack.readyState === "live") {
+          existingTrack.enabled = true;
+          pendingMediaRecoveryRef.current.mic = false;
+          queuedMicRecoveryRef.current = false;
+          updateLocalMicrophoneEnabledState(true);
+          manualMicOpPhaseRef.current = "syncing_state";
+          await syncLocalMicrophoneMuteState(activeMeeting.id, true, op.gen, {
+            successNotice: "Microphone on.",
+            errorOnSyncFailure: true,
+          });
+          return;
+        }
+      }
+
+      await captureAndPublishP2PMicrophone({
+        op,
+        roomId: activeMeeting.id,
+        isRecovery: false,
+        allowDefaultFallback: true,
+        preferredDeviceId: activeMicIdRef.current || undefined,
+        targetEnabled: true,
+        successNotice: "Microphone on.",
+        defaultFallbackNotice: "Microphone on using your default input.",
+      });
+    } finally {
+      if (activeManualMicOpRef.current === op) {
+        activeManualMicOpRef.current = null;
+        activeManualMicOpModeRef.current = null;
+        manualMicOpPhaseRef.current = "none";
+        manualMicOpInFlightRef.current = false;
+      }
+    }
+  };
+
   const toggleMedia = async (kind: "audio" | "video") => {
     if (kind === "video" && cameraSwitchBusyRef.current) return;
     setError("");
     const session = livekitSessionRef.current;
+    if (kind === "audio" && !session) {
+      await toggleP2PMicrophone();
+      return;
+    }
     const currentEnabled = session
       ? (kind === "audio" ? session.isMicrophoneEnabled() : session.isCameraEnabled())
       : (getLocalTrackEnabled(localStreamRef.current, kind) ?? (kind === "video" && pendingP2pCameraSwitchRef.current ? false : null));
     if (currentEnabled === null) {
-      if (kind === "audio" && navigator.mediaDevices?.getUserMedia && !session) {
-        try {
-          const nextAudioStream = await navigator.mediaDevices.getUserMedia({
-            audio: activeMicId ? { deviceId: { exact: activeMicId } } : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-            video: false,
-          });
-          const nextTrack = nextAudioStream.getAudioTracks()[0];
-          if (nextTrack) {
-            const combined = new MediaStream([nextTrack, ...(localStreamRef.current?.getVideoTracks() ?? [])]);
-            for (const [remoteUserId, peer] of peerConnections.current.entries()) {
-              if (peer.connectionState === "closed" || peer.signalingState === "closed") continue;
-              const sender = findRtpSenderByKind(peer, "audio");
-              if (sender) {
-                await sender.replaceTrack(nextTrack);
-              } else {
-                peer.addTrack(nextTrack, combined);
-                void sendPeerOffer(peer, remoteUserId);
-              }
-            }
-            localStreamRef.current = combined;
-            setLocalStream(combined);
-            setLocalMicrophoneEnabled(true);
-            if (nextTrack.getSettings?.().deviceId) setActiveMicId(nextTrack.getSettings().deviceId!);
-            if (meetingRef.current) await syncLocalDeviceState(meetingRef.current.id, true, localCameraEnabled);
-            setNotice("Microphone on.");
-            return;
-          }
-        } catch (micErr) {
-          setError(getMediaAccessError(micErr));
-          return;
-        }
-      }
       setError(`No active ${kind === "audio" ? "microphone" : "camera"} track is available. Select a device or leave and rejoin the call.`);
       return;
     }
@@ -3036,7 +3838,7 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       void enumerateCallDevices().then(setAvailableDevices);
     }
 
-    if (kind === "audio") setLocalMicrophoneEnabled(targetEnabled);
+    if (kind === "audio") updateLocalMicrophoneEnabledState(targetEnabled);
     else setLocalCameraEnabled(targetEnabled);
     const patch = kind === "audio" ? { muted: !targetEnabled } : { cameraOff: !targetEnabled };
     setMeeting((current) => current ? {
@@ -3050,7 +3852,10 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
         method: "PATCH", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       }) as { data: Participant };
-      setMeeting((current) => current ? { ...current, participants: current.participants.map((item) => item.userId === userId ? response.data : item) } : current);
+      const mergedParticipant = session
+        ? response.data
+        : applyAuthoritativeMicStateToParticipant(meeting.id, response.data);
+      setMeeting((current) => current ? { ...current, participants: current.participants.map((item) => item.userId === userId ? mergedParticipant : item) } : current);
       setNotice(kind === "audio"
         ? (targetEnabled ? "Microphone on." : "Microphone muted.")
         : (targetEnabled && cameraVerificationRef.current === "unverified"
@@ -3154,34 +3959,40 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
       }
       return;
     }
-    setActiveMicId(deviceId);
-
-    let nextStream: MediaStream | null = null;
-    let currentTrack: MediaStreamTrack | null = null;
-    const replacedSenders: RTCRtpSender[] = [];
+    const activeMeeting = meetingRef.current;
+    if (!activeMeeting) return;
+    const hasLiveAudio = Boolean(localStreamRef.current?.getAudioTracks().some((track) => track.readyState === "live"));
+    if (!localMicrophoneEnabledRef.current && !hasLiveAudio) {
+      setActiveMicId(deviceId);
+      activeMicIdRef.current = deviceId;
+      setError("");
+      setNotice("Microphone selection saved for when you turn audio on.");
+      return;
+    }
+    const op = beginMicOperation();
+    activeManualMicOpRef.current = op;
+    activeManualMicOpModeRef.current = "switch";
+    manualMicOpPhaseRef.current = "acquiring_or_publishing";
+    manualMicOpInFlightRef.current = true;
     try {
-      nextStream = await navigator.mediaDevices.getUserMedia({
-        audio: { deviceId: { exact: deviceId } },
-        video: false,
+      await captureAndPublishP2PMicrophone({
+        op,
+        roomId: activeMeeting.id,
+        isRecovery: false,
+        allowDefaultFallback: false,
+        preferredDeviceId: deviceId,
+        targetEnabled: localMicrophoneEnabledRef.current,
+        successNotice: "Microphone switched.",
+        defaultFallbackNotice: "Microphone switched.",
+        preserveDeviceIdOnSuccess: deviceId,
       });
-      const nextTrack = nextStream.getAudioTracks()[0];
-      if (!nextTrack) throw new Error("Selected microphone did not provide an audio track.");
-      currentTrack = localStreamRef.current?.getAudioTracks()[0] ?? null;
-      nextTrack.enabled = currentTrack?.enabled ?? true;
-      for (const peer of peerConnections.current.values()) {
-        const sender = peer.getSenders().find((item) => item.track?.kind === "audio");
-        if (sender) { await sender.replaceTrack(nextTrack); replacedSenders.push(sender); }
+    } finally {
+      if (activeManualMicOpRef.current === op) {
+        activeManualMicOpRef.current = null;
+        activeManualMicOpModeRef.current = null;
+        manualMicOpPhaseRef.current = "none";
+        manualMicOpInFlightRef.current = false;
       }
-      currentTrack?.stop();
-      const combined = new MediaStream([nextTrack, ...(localStreamRef.current?.getVideoTracks() ?? [])]);
-      localStreamRef.current = combined; setLocalStream(combined);
-      setNotice("Microphone switched.");
-    } catch (cause) {
-      for (const sender of replacedSenders) {
-        if (currentTrack && sender.track?.kind === "audio") await sender.replaceTrack(currentTrack).catch(() => undefined);
-      }
-      nextStream?.getTracks().forEach((track) => track.stop());
-      setError(cause instanceof Error ? cause.message : "Could not switch microphone device.");
     }
   };
 
@@ -3441,7 +4252,14 @@ export default function CallsPage({ token, userId, userName }: { token: string; 
     const current = meeting.participants.find((item) => item.userId === userId)?.handRaised ?? false;
     try {
       const updated = await apiFetch(`/calls/${meeting.id}/state`, token, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handRaised: !current }) }) as { data: Participant };
-      setMeeting((value) => value ? { ...value, participants: value.participants.map((item) => item.userId === userId ? updated.data : item) } : value);
+      if (meetingRef.current?.id !== meeting.id) return;
+      const responseParticipant = applyAuthoritativeMicStateToParticipant(meeting.id, updated.data);
+      setMeeting((value) => value ? {
+        ...value,
+        participants: value.participants.map((item) => item.userId === userId
+          ? { ...item, handRaised: responseParticipant.handRaised, muted: !localMicrophoneEnabledRef.current }
+          : item),
+      } : value);
       setError(""); setNotice(updated.data.handRaised ? "Hand raised." : "Hand lowered.");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not update your raised hand."); }
   };
