@@ -267,7 +267,7 @@ Use isolated QA accounts and records. Never use live payment credentials or prod
 - **Location:** Added an explicit control in the comment composer to share an approximate city/country, update it, or stop sharing. The value uses the existing `User.location` field and appears publicly beside that user's comments. No GPS permission is requested and no schema migration was needed. The authenticated location route and clearing behavior have tests.
 - **Emoji picker:** Added a keyboard-accessible, labelled emoji picker that inserts at the comment caret or replaces a selection without losing surrounding text. The insertion helper has focused tests.
 - **UPI follow-up:** The screenshot is rendered by the inline subscriptions flow in `App.tsx`, which passes the shared UPI Checkout configuration. The separate `SubscriptionsPage.tsx` is not the shown route. The screenshot still shows UPI absent, so Razorpay account/payment configuration availability remains unresolved. No payment was initiated.
-- **Regression check after screenshot:** The focused checkout configuration suite passed (1 file, 20 tests); the root production build passed again on Node 22.23.5. These do not prove the provider will display UPI. No post-change browser/payment verification is claimed.
+`- **Regression check after screenshot:** The focused checkout configuration suite passed (1 file, 20 tests); the root production build passed again on Node 22.23.5. These do not prove the provider will display UPI. No post-change browser/payment verification is claimed.
 - **Latest regression after these changes:** frontend 45 files / 425 tests passed; backend 58 files passed, 1 skipped, 592 tests passed / 3 skipped on isolated QA schema `vidora_qa_release_20261119`. Root production build passed on Node 22.23.5. The deferred LiveKit chunk still triggers the Vite >500 kB warning.
 - **Browser/provider verification:** Browser surfaces were unavailable; no visual comment-picker/location check or Checkout screen verification was performed. No translation quality result, Razorpay payment, or webhook delivery is claimed.
 
@@ -344,3 +344,13 @@ The latest supplied Dashboard screenshot still has Standard payment options sele
 - The frontend was sending the saved `checkout_config_id` both in the backend order creation request and as an extra Checkout.js option. Razorpay's saved-configuration documentation places this ID on order creation. Removed the extra Checkout.js option; the backend continues to attach the configuration to the order. When no saved ID is configured, Vidora retains its runtime UPI display configuration.
 - Focused verification after the change: frontend checkout 1 file / 21 tests passed; backend payment/order/signature/webhook 4 files / 31 tests passed; root production build passed. The frontend build continues to report the existing large LiveKit chunk warning.
 - No browser checkout or payment was performed after this code change. UPI display and payment success remain **NOT VERIFIED** until the user opens a fresh Test Mode Checkout and confirms the UPI option. No payment was initiated by these automated checks.
+
+## Consolidated manual verification checklist — 8 December 2026
+
+This checklist preserves the useful actions from the archived readiness snapshot. Its status follows the evidence recorded in this audit; an unchecked item has not been verified.
+
+- [ ] **Two-device call:** Join the same room from two accounts and verify bidirectional audio and video, screen sharing, and recovery after device or network changes. No two-device browser call is recorded as verified.
+- [ ] **Subtitle listening:** Listen at the beginning, middle, and end of Python Basics with subtitles enabled. The 25 cue timings were compared with audio boundaries, but browser playback and listening remain unverified.
+- [ ] **Controlled OTP delivery:** Request an OTP using a controlled QA inbox and verify delivery and expiry behavior. No controlled recipient or successful delivery is recorded.
+- [ ] **Razorpay Test Mode checkout:** Reopen Checkout and verify the configured methods and failure/close flows. The evidence records Checkout opening and a provider failure; no successful test payment or webhook delivery is recorded.
+- [ ] **Browser walkthrough:** Check comments, downloads, player controls, responsive/mobile layouts, and call controls in supported browsers. A complete interactive browser walkthrough is not recorded.

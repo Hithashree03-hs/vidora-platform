@@ -84,8 +84,8 @@ The following items should be checked manually in a standard browser environment
 - [x] Frontend and backend compile with 0 TypeScript/build errors.
 - [x] All 851 unit and component tests passing.
 - [x] Phase 2 defects in video calling (screen share tile sync and button toggle) fixed.
-- [x] Comprehensive report created at `docs/FINAL_INTERNSHIP_SUBMISSION_REPORT.md`.
-- [x] Readiness assessment created at `docs/FINAL_INTERNSHIP_SUBMISSION_READINESS.md`.
+- [x] Comprehensive report created at `../submission/FINAL_INTERNSHIP_SUBMISSION_REPORT.md`.
+- [x] Readiness assessment created at `FINAL_INTERNSHIP_SUBMISSION_READINESS.md`.
 - [x] Clean source code archive created at `vidora-audit.zip` (316 files, 785 KB, SHA-256 verified).
 - [x] Database records and existing ₹199 Bronze Test Mode payment preserved.
 - [x] Zero API keys, secrets, or `.env` files exposed.

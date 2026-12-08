@@ -31,7 +31,7 @@
 
 ## Phase 2: Live Recording Checklist (Requirement-by-Requirement)
 
-Follow the companion script: `docs/INTERNSHIP_DEMO_VIDEO_SCRIPT.md`.
+Follow the companion script: `INTERNSHIP_DEMO_VIDEO_SCRIPT.md`.
 
 - [ ] **Scene 1 (Intro, 0:00 - 0:25):**
   - Smooth scroll on landing page.

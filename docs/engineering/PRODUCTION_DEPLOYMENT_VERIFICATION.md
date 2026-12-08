@@ -347,3 +347,7 @@ Every core requirement—multilingual commenting, controlled video downloads wit
 
 ---
 *Verification completed on 21 November 2026. Ready for manual account creation and deployment steps.*
+
+### Historical hosting options and storage caveat
+
+The 21 November 2026 deployment assessment compared Vercel with Netlify and Render Static Site for the frontend, Render Web Service with Railway for the backend, and Neon PostgreSQL with Render PostgreSQL and Supabase. It selected the Vercel + Render Web Service + Neon architecture documented above. The assessment also recorded that call-upload files kept under `./uploads/meetings/` are transient on an ephemeral host; persistent retention requires a persistent disk or object storage. This is a historical design note. Recheck current provider availability, plan limits, and pricing before deployment.

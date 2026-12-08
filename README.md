@@ -71,7 +71,7 @@ See the project documentation in the docs directory.
 - **Backend test suite (`vitest run`)**: `npm test --workspace=backend`
 
 ### Required & Optional Environment Variables (Names Only)
-Refer to `.env.example`, `backend/.env.example`, `frontend/.env.example`, and [External Service Setup](docs/EXTERNAL_SERVICE_SETUP.md) for templates and provider behavior:
+Refer to `.env.example`, `backend/.env.example`, `frontend/.env.example`, and [External Service Setup](docs/engineering/EXTERNAL_SERVICE_SETUP.md) for templates and provider behavior:
 - **Backend core**: `PORT`, `NODE_ENV`, `DATABASE_URL`, `JWT_SECRET`, `FRONTEND_URL`, `API_PUBLIC_URL`, `TRUST_PROXY`, `TRUSTED_DEVICE_DAYS`
 - **Email / OTP**: `EMAIL_PROVIDER`, `EMAIL_FROM`, `SUPPORT_EMAIL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `RESEND_API_KEY`, `GOOGLE_APPS_SCRIPT_URL`, `GOOGLE_APPS_SCRIPT_SECRET`, `DEV_OTP_ENABLED`
 - **Payments (Razorpay Test Mode)**: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_CHECKOUT_CONFIG_ID`, `RAZORPAY_WEBHOOK_SECRET`, `DEMO_PAYMENTS_ENABLED`
@@ -113,7 +113,7 @@ npm exec -- prisma migrate deploy
 | **Silver** | ₹399 | 15 | 450 | 480 minutes | 1080p |
 | **Gold** | ₹699 | Unlimited | Unlimited | Unlimited | 1080p |
 
-Paid plans also offer **Quarterly** (10% discount) and **Yearly** (20% discount) options with manual renewal and invoice receipt generation (see [Subscriptions & Razorpay Status](docs/subscriptions-razorpay.md)).
+Paid plans also offer **Quarterly** (10% discount) and **Yearly** (20% discount) options with manual renewal and invoice receipt generation (see [Subscriptions & Razorpay Status](docs/engineering/subscriptions-razorpay.md)).
 
 ## Security & Privacy Highlights
 - `helmet` security headers (HSTS, `nosniff`, cross-origin resource policy) and strict single-origin HTTPS CORS enforcement in production ([backend/src/config/cors.ts](backend/src/config/cors.ts)).
@@ -122,7 +122,7 @@ Paid plans also offer **Quarterly** (10% discount) and **Yearly** (20% discount)
 
 ## Real-Time Video Calling Architecture
 
-Vidora implements one-to-one and group call flows with LiveKit SFU support and a WebRTC peer-to-peer fallback. LiveKit and TURN require the backend credentials described in [External Service Setup](docs/EXTERNAL_SERVICE_SETUP.md); hosted calling is not verified until two-device checks pass.
+Vidora implements one-to-one and group call flows with LiveKit SFU support and a WebRTC peer-to-peer fallback. LiveKit and TURN require the backend credentials described in [External Service Setup](docs/engineering/EXTERNAL_SERVICE_SETUP.md); hosted calling is not verified until two-device checks pass.
 
 ### 1. Media Architecture
 - **Primary Media Engine (SFU)**: When configured, the backend issues short-lived room-scoped LiveKit grants. The client enables adaptive streaming, dynacast, active speaker detection, device selection, and optional frame encryption for complete invitation links.
@@ -141,10 +141,10 @@ Paid access is verified from the active subscription record before course and me
 
 ## External service setup
 
-See [External Service Setup](docs/EXTERNAL_SERVICE_SETUP.md) for the credentials, webhook URL/event, and TURN/LiveKit settings needed to enable Razorpay test payments and hosted group calls. Store values in the ignored `backend/.env` file; never commit service secrets.
+See [External Service Setup](docs/engineering/EXTERNAL_SERVICE_SETUP.md) for the credentials, webhook URL/event, and TURN/LiveKit settings needed to enable Razorpay test payments and hosted group calls. Store values in the ignored `backend/.env` file; never commit service secrets.
 
 ## Known Limitations
-- **Payments & Auto-Renewal**: Integration uses Razorpay **Test Mode** (`rzp_test_*`) one-time orders with manual renewal; automated recurring mandates are disabled (see [Subscriptions & Razorpay Status](docs/subscriptions-razorpay.md)). Asynchronous `payment.captured` recovery returns `503` unless `RAZORPAY_WEBHOOK_SECRET` is configured in Render.
+- **Payments & Auto-Renewal**: Integration uses Razorpay **Test Mode** (`rzp_test_*`) one-time orders with manual renewal; automated recurring mandates are disabled (see [Subscriptions & Razorpay Status](docs/engineering/subscriptions-razorpay.md)). Asynchronous `payment.captured` recovery returns `503` unless `RAZORPAY_WEBHOOK_SECRET` is configured in Render.
 - **Course Media Upstream Fallback**: An earlier audit observed an HTTP `404` for the Cloudinary asset `01-introduction-to-ui-ux.mp4`. Its current availability has not been rechecked; verify the asset and deployment settings in the Cloudinary and hosting dashboards before relying on it. The repository contains local manifest/rendition assets in `backend/assets/videos/`, and local streaming proxies bytes through the Render backend without dedicated CDN caching.
 - **Calling Topology & NAT Traversal**: Without configured `LIVEKIT_*` credentials, calls use WebRTC peer-to-peer mesh (best for small calls). Restrictive corporate/mobile NATs require Coturn (`TURN_URLS` and `TURN_SHARED_SECRET`).
 - **Single-Instance Runtime & Cold Starts**: Call room state and in-memory rate limiters run in a single Node process (`Map`), so scaling to multiple backend replicas requires externalizing state; Render free-tier sleep causes an initial ~25–30s cold-start delay.

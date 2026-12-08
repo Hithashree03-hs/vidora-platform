@@ -19,7 +19,7 @@
 | **1. Website Hosted URL** | `https://<your-project>.vercel.app` | Enter the live public URL generated after completing the Vercel frontend deployment. |
 | **2. GitHub Repository URL** | `https://github.com/Hithashree03-hs/vidora-platform` | Verified public repository on GitHub. |
 | **3. Active WhatsApp Number** | Submitter's active contact number with country code (e.g. `+91 XXXXX XXXXX`) | Enter your direct WhatsApp number. |
-| **4. Compulsory Demo Video** | Video file upload (`.mp4`, `.webm`, or `.mov`) between **2 and 5 minutes** | Record using `docs/INTERNSHIP_DEMO_VIDEO_SCRIPT.md` and upload directly. |
+| **4. Compulsory Demo Video** | Video file upload (`.mp4`, `.webm`, or `.mov`) between **2 and 5 minutes** | Record using `INTERNSHIP_DEMO_VIDEO_SCRIPT.md` and upload directly. |
 
 ---
 
